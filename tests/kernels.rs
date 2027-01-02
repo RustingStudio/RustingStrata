@@ -2358,6 +2358,38 @@ fn gemv_partial_superblocks_and_q2_0() {
     }
 }
 
+/// The prompt GEMM of a BF16 or MXFP8 matrix over 300 positions (on Vulkan with cooperative matrices `gemm_h`, tiles
+/// of 256 x 128): a full and a partial tile of positions, 136 rows (a partial tile), MXFP8 blocks of 33 bytes at every
+/// offset in a word, BF16 rows of 320 values (K steps of 64 that are not a multiple of 128). f16 inputs as gemm_f.
+#[test]
+fn prompt_gemm_large_tiles_match_reference() {
+    let (rows, m) = (136, 300);
+    for (ty, cols) in [(GgmlType::MXFP8, 384), (GgmlType::BF16, 384), (GgmlType::BF16, 320)] {
+        let mut data = random_tensor(ty, rows, cols, 5);
+        // No E4M3 NaN codes (0x7F, 0xFF): the dequantizers read them as 0, and repacked BF16 holds none.
+        if ty == GgmlType::MXFP8 { for (i, b) in data.iter_mut().enumerate() { if i % 33 != 0 && *b & 0x7F == 0x7F { *b = 0; } } }
+        let t = Tensor { ty, cols, rows, data: &data, scale: 0.5 };
+        let x = xs(m * cols);
+        let mut wr = vec![0f32; cols];
+        for (bk, gpu) in common::backends() {
+            if !ty.gpu(bk) { continue; }
+            let gpu = &*gpu;
+            let mut want = vec![0f32; m * rows];
+            for r in 0..rows {
+                t.row(r, &mut wr);
+                for (i, xv) in x.chunks(cols).enumerate() {
+                    want[i * rows + r] = wr.iter().zip(xv).map(|(a, b)| f16_in(bk, *a / 0.5) * f16_in(bk, *b)).sum::<f32>() * 0.5;
+                }
+            }
+            let w = gpu.upload(&t).unwrap();
+            let (dx, dy) = (up(gpu, &x), gpu.zeros::<f32>(m * rows).unwrap());
+            gpu.gemm_dense(&w, m, dx.addr(), cols, dy.addr(), rows, 0).unwrap();
+            let e = rel_l2(&down::<f32>(gpu, &dy), &want);
+            assert!(e <= 1e-4, "{bk} {} cols {cols}: prompt GEMM rel err {e}", ty.name());
+        }
+    }
+}
+
 /// Q6_K rows of an odd number of super-blocks (768 columns: 630 bytes a row): every other row starts 2 bytes off a
 /// word, where the kernels shift the quants out of three aligned words. The model tensors of the other tests are all
 /// word-aligned. 6146 rows: enough for a dense launch to read several rows a warp, with a partial last block.
@@ -3263,7 +3295,8 @@ fn qsa_chunk_kernels_match_per_row_kernels() {
 /// `idx_scores_cm` (Vulkan with f16 cooperative matrices, a prefill chunk's sparse-attention scores). QSA's against
 /// `qsa_score` (8 rows a call; rounding both inputs to f16 moves a score of these by about 3e-4): rows below and past `top` blocks, a partial last block, more than one dispatch of 64
 /// rows. NemoChonk's against f64 sums: keys on the f16 grid, queries from 1e-6 to 3e5 (past f16's range), weights of both
-/// signs; the error is relative to the magnitude of the products. No score past a row's last visible key is written.
+/// signs; the error is relative to the magnitude of the products, with and without what the rounding of the queries left. No
+/// score past a row's last visible key is written.
 #[test]
 fn idx_scores_cm_match_f32() {
     let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
@@ -3299,34 +3332,42 @@ fn idx_scores_cm_match_f32() {
 
     let (nk, nt, scale) = (3001usize, 70usize, 0.25f32);
     let k: Vec<f32> = rand(nk * 128, 1.0).iter().map(|&x| half::f16::from_f32(x).to_f32()).collect();
-    let kb = up(g, &k);
+    let kb = up(g, &k.iter().map(|&x| half::f16::from_f32(x).to_bits()).collect::<Vec<u16>>());
     for size in [1e-6f32, 1.0, 300.0, 3e5] {
         let q = rand(nt * 512, size);
         let w: Vec<f32> = rand(nt * 4, 0.1).iter().enumerate().map(|(i, x)| (1.0 + x) * [1.0, -1.0][i % 2]).collect();
-        let (qb, wb, out) = (up(g, &q), up(g, &w), up(g, &vec![0u32; nt * nk]));
-        assert!(vk.idx_scores_cm(qb.addr(), Some((wb.addr(), scale)), kb.addr(), out.addr(), 0, nk - nt, nt, nk, 0).unwrap());
-        let got = down::<u32>(g, &out);
-        let mut worst = 0f64;
-        for t in 0..nt {
-            for j in 0..nk {
-                let v = got[t * nk + j];
-                // Key 0 is a NaN's: no score has it.
-                if j > nk - nt + t { assert_eq!(v, 0, "row {t}: key {j} was written"); continue; }
-                let (mut sum, mut mag) = (0f64, 0f64);
-                for h in 0..4 {
-                    let (d, m) = q[(t * 4 + h) * 128..][..128].iter().zip(&k[j * 128..][..128])
-                        .map(|(a, b)| *a as f64 * *b as f64).fold((0f64, 0f64), |(s, m), x| (s + x, m + x.abs()));
-                    let wh = w[t * 4 + h] as f64 * scale as f64;
-                    sum += d.max(0.0) * wh;
-                    mag += m * wh.abs();
+        // With what the rounding of the queries left, and without it (fast mode). Without it a query is off by at most 2^-11 of
+        // itself, and over the 128 products of a head and the 4 heads such errors mostly cancel: an RMS of about 1e-5 of the products.
+        for (int8, limit) in [(false, 1e-6), (true, 1e-4)] {
+            rusting_strata::nemochonk::forward::force_int8(Some(int8));
+            let (qb, wb, out) = (up(g, &q), up(g, &w), up(g, &vec![0u32; nt * nk]));
+            assert!(vk.idx_scores_cm(qb.addr(), Some((wb.addr(), scale)), kb.addr(), out.addr(), 0, nk - nt, nt, nk, 0).unwrap());
+            let got = down::<u32>(g, &out);
+            let mut worst = 0f64;
+            for t in 0..nt {
+                for j in 0..nk {
+                    let v = got[t * nk + j];
+                    // Key 0 is a NaN's: no score has it.
+                    if j > nk - nt + t { assert_eq!(v, 0, "row {t}: key {j} was written"); continue; }
+                    let (mut sum, mut mag) = (0f64, 0f64);
+                    for h in 0..4 {
+                        let (d, m) = q[(t * 4 + h) * 128..][..128].iter().zip(&k[j * 128..][..128])
+                            .map(|(a, b)| *a as f64 * *b as f64).fold((0f64, 0f64), |(s, m), x| (s + x, m + x.abs()));
+                        let wh = w[t * 4 + h] as f64 * scale as f64;
+                        sum += d.max(0.0) * wh;
+                        mag += m * wh.abs();
+                    }
+                    let s = f32::from_bits(if v >> 31 != 0 { v ^ 0x80000000 } else { !v });
+                    worst = worst.max((s as f64 - sum).abs() / mag);
                 }
-                let s = f32::from_bits(if v >> 31 != 0 { v ^ 0x80000000 } else { !v });
-                worst = worst.max((s as f64 - sum).abs() / mag);
             }
+            eprintln!("NemoChonk, queries of {size:e}, int8 {int8}: largest error {worst:.1e} of the products");
+            assert!(worst < limit, "queries of {size:e}, int8 {int8}: error {worst:e}");
+            // The two must differ: else one of them did not run.
+            assert!(!int8 || worst > 1e-6, "queries of {size:e}: as close without the rest as with it");
         }
-        eprintln!("NemoChonk, queries of {size:e}: largest error {worst:.1e} of the products");
-        assert!(worst < 1e-6, "queries of {size:e}: error {worst:e}");
     }
+    rusting_strata::nemochonk::forward::force_int8(None);
 }
 
 /// A deep decode or verify step may select with the backend's multi-block kernels (`par`, HIP's `qsa_sel_*`): the cell

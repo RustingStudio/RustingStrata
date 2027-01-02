@@ -1,0 +1,158 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// NemoChonk recurrent layer, a prompt chunk in blocks of 16 tokens, step 1 (`Backend::nemo_gdp_wy`; the form is that of the CUDA
+// kernels in nemo_wy.cu). A block's 48 Householder updates (3 a token) and 16 reads of one head become one update of rank 48:
+//   U = U0 - W S^T,  O = Q_eff S^T - O0,  S' = g S + U^T K_end    (S [64 values][128 keys] before the block)
+// This kernel solves the block's lower triangular system L for W, U0, Q_eff and O0, which do not depend on S; nemo_gdp_wy_scan goes
+// through the blocks. Block substitution on cooperative matrices (f16 in, f32 sums), 16 updates at a time, with the inverses of L's
+// three diagonal tiles. Workgroup (block, head).
+// `mixed` [nt][ch] is nemo_conv_chunk's output, q and k normalized; al [nt][h] and be [nt][3 * h] the raw alpha and beta.
+// ws, per (block, head) in halves: W [48][128], Q_eff [16][128], K_end [48][128], U0 [48][64], O0 [16][64], then g as f32.
+layout(push_constant) uniform P { F32 mixed; F32 al; F32 be; F32 dtb; F32 a; U32 ws; uint h; uint ch; uint nt; float dmin; uint has_min; float scale; } p;
+const uint DK = 128, DV = 64, B = 16, M = 48, KL = DK / 8 + 1, WSW = 9220;  // WSW: the words of a (block, head) in ws
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MC coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+shared uvec4 kq[(M + B) * KL];   // K, then Q, as halves, a row padded by one against bank conflicts; then W and Q_eff in their place
+shared uvec4 gt[M * (M + B) / 4];  // [K; Q] K^T by columns in f32; then as halves -L by columns [48][64] and V [48][64]
+shared float beta[M], gp[B], gr[B * B];
+uvec4 halves(vec4 a, vec4 b) { f16vec4 x = f16vec4(a), y = f16vec4(b); return uvec4(packFloat2x16(x.xy), packFloat2x16(x.zw), packFloat2x16(y.xy), packFloat2x16(y.zw)); }
+void main() {
+    uint tid = gl_LocalInvocationID.x, w = WARP, h = p.h, hd = gl_WorkGroupID.y, t0 = gl_WorkGroupID.x * B;
+    uint tc = min(B, p.nt - t0), mc = 3u * tc, ws = (gl_WorkGroupID.x * h + hd) * WSW;
+    // Decays: gp[t] = g0 .. gt, gr[t][b] = g(b+1) .. gt.
+    float g = 1.0;
+    if (tid < tc) {
+        g = softplus(p.al.v[(t0 + tid) * h + hd] + p.dtb.v[hd]) * p.a.v[hd];
+        if (p.has_min != 0) g = clamp(g, p.dmin, 0.0);
+        g = expf_(g);
+    }
+    if (tid < B) gp[tid] = g;
+    if (tid < M) beta[tid] = tid < mc ? sigmoid(p.be.v[((t0 + tid / 3u) * 3u + tid % 3u) * h + hd]) : 0.0;
+    barrier();
+    float f = 1.0;
+    if (tid < B) for (int b = int(tid); b >= 0; b--) { gr[tid * B + b] = f; f *= gp[b]; }
+    barrier();
+    if (tid < B) gp[tid] = f;
+    // K and Q as halves; K_end = K times the decay after its token.
+    [[unroll]] for (uint e = 0; e < 4u; e++) {
+        uint i = tid + 256u * e, r = i / 16u, c = i % 16u, tl = r < M ? r / 3u : r - M;
+        uint o = (t0 + min(tl, tc - 1u)) * p.ch + ((r < M ? r % 3u + 1u : 0u) * h + hd) * DK + 8u * c;
+        float s = tl < tc ? r < M ? 1.0 : p.scale : 0.0;
+        vec4 x = vec4(p.mixed.v[o], p.mixed.v[o + 1u], p.mixed.v[o + 2u], p.mixed.v[o + 3u]) * s;
+        vec4 y = vec4(p.mixed.v[o + 4u], p.mixed.v[o + 5u], p.mixed.v[o + 6u], p.mixed.v[o + 7u]) * s;
+        kq[r * KL + c] = halves(x, y);
+        if (e < 3u) {
+            float d = gr[(tc - 1u) * B + min(tl, tc - 1u)];
+            uint q = ws + (M + B) * DK / 2u + r * DK / 2u + 4u * c;
+            uvec4 v = halves(x * d, y * d);
+            p.ws.v[q] = v.x; p.ws.v[q + 1u] = v.y; p.ws.v[q + 2u] = v.z; p.ws.v[q + 3u] = v.w;
+        }
+    }
+    barrier();
+    // [K; Q] K^T, its 9 tiles on and below the diagonal: 8 subgroups, the first takes two.
+    for (uint ti = w; ti < 9u; ti += 8u) {
+        uint m = ti == 0u ? 0u : ti < 3u ? 1u : ti < 6u ? 2u : 3u, n = ti == 0u ? 0u : ti < 3u ? ti - 1u : (ti - 3u) % 3u;
+        ACC s = ACC(0.0);
+        [[unroll]] for (uint k = 0; k < 8u; k++) {
+            MA ma; MB mb;
+            coopMatLoad(ma, kq, m * 16u * KL + 2u * k, KL, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mb, kq, n * 16u * KL + 2u * k, KL, gl_CooperativeMatrixLayoutColumnMajor);
+            s = coopMatMulAdd(ma, mb, s);
+        }
+        coopMatStore(s, gt, n * 16u * 16u + m * 4u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+    }
+    barrier();
+    // -L: beta and the decay between the two tokens on the inner products.
+    vec4 l[3];
+    [[unroll]] for (uint e = 0; e < 3u; e++) {
+        uint i = tid + 256u * e, c = i / 16u, tl = c / 3u, j = (i % 16u) * 4u;
+        l[e] = uintBitsToFloat(gt[i]);
+        [[unroll]] for (uint k = 0; k < 4u; k++) {
+            uint r = j + k;
+            // No tile above the diagonal was written.
+            if (r < M) l[e][k] = r > c ? -l[e][k] * (beta[r] * gr[(r / 3u) * B + tl]) : 0.0;
+            else l[e][k] = r - M >= tl ? -l[e][k] * gr[(r - M) * B + tl] : 0.0;
+        }
+    }
+    [[unroll]] for (uint e = 0; e < 4u; e++) {   // K times beta and Q, both times the decay up to their token
+        uint i = tid + 256u * e, r = i / 16u;
+        uvec4 v = kq[r * KL + i % 16u];
+        float s = r < M ? gp[r / 3u] * beta[r] : gp[r - M];
+        kq[r * KL + i % 16u] = halves(vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y)) * s, vec4(unpackHalf2x16(v.z), unpackHalf2x16(v.w)) * s);
+    }
+    barrier();
+    // Both as halves in the inner products' place: -L by columns [48][64], then V times beta [48][64].
+    [[unroll]] for (uint e = 0; e < 3u; e++) {
+        uint i = tid + 256u * e;
+        uvec2 v = uvec2(packFloat2x16(f16vec2(l[e].xy)), packFloat2x16(f16vec2(l[e].zw)));
+        if ((i & 1u) == 0u) gt[i / 2u].xy = v; else gt[i / 2u].zw = v;
+    }
+    [[unroll]] for (uint e = 0; e < 2u; e++) {
+        uint i = tid + 256u * e;
+        if (i < M * 8u) {
+            uint r = i / 8u, o = (t0 + min(r / 3u, tc - 1u)) * p.ch + 4u * h * DK + ((r % 3u) * h + hd) * DV + 8u * (i % 8u);
+            float s = beta[r];
+            gt[M * 8u + i] = halves(vec4(p.mixed.v[o], p.mixed.v[o + 1u], p.mixed.v[o + 2u], p.mixed.v[o + 3u]) * s, vec4(p.mixed.v[o + 4u], p.mixed.v[o + 5u], p.mixed.v[o + 6u], p.mixed.v[o + 7u]) * s);
+        }
+    }
+    barrier();
+    // The inverses of L's three diagonal tiles, a column a lane.
+    vec4 x[4];
+    if (tid < M) {
+        uint n = tid / 16u, c = tid % 16u;
+        uvec4 u[32];
+        [[unroll]] for (uint i = 0; i < 15u; i++) [[unroll]] for (uint j = (i + 1u) / 8u; j < 2u; j++) u[2u * i + j] = gt[(16u * n + i) * 8u + 2u * n + j];
+        [[unroll]] for (uint j = 0; j < 4u; j++) x[j] = vec4(equal(uvec4(4u * j) + uvec4(0, 1, 2, 3), uvec4(c)));
+        [[unroll]] for (uint i = 0; i < 15u; i++) {
+            float v = x[i / 4u][i % 4u];
+            [[unroll]] for (uint j = (i + 1u) / 4u; j < 4u; j++) {
+                uvec4 a = u[2u * i + j / 2u];
+                uvec2 b = (j & 1u) == 0u ? a.xy : a.zw;
+                x[j] = fma(vec4(unpackHalf2x16(b.x), unpackHalf2x16(b.y)), vec4(v), x[j]);
+            }
+        }
+    }
+    barrier();
+    if (tid < M) {
+        uint n = tid / 16u;
+        gt[tid * 8u + 2u * n] = halves(x[0], x[1]); gt[tid * 8u + 2u * n + 1u] = halves(x[2], x[3]);
+    }
+    barrier();
+    // Block substitution on 16 columns of [K; Q], then of [V; 0]: X_n = D_n (R_n - sum L_nk X_k). The solved rows go where their
+    // right side was, and from there into the next products.
+#define SOLVE(arr, base, st, col, to, width, last) { \
+        MB xs[3]; \
+        [[unroll]] for (uint m = 0; m < 4u; m++) { \
+            ACC s; \
+            if (m == 3u && !last) s = ACC(0.0); else { MC r; coopMatLoad(r, arr, (base) + m * 16u * (st) + 2u * (col), st, gl_CooperativeMatrixLayoutRowMajor); s = ACC(r); } \
+            [[unroll]] for (uint k = 0; k < min(m, 3u); k++) { \
+                MA a; coopMatLoad(a, gt, k * 16u * 8u + 2u * m, 8u, gl_CooperativeMatrixLayoutColumnMajor); \
+                s = coopMatMulAdd(a, xs[k], s); \
+            } \
+            if (m < 3u) { \
+                if (m > 0u) { \
+                    coopMatStore(MC(s), arr, (base) + m * 16u * (st) + 2u * (col), st, gl_CooperativeMatrixLayoutRowMajor); \
+                    subgroupMemoryBarrierShared(); subgroupBarrier(); \
+                } \
+                MA d; MB r; \
+                coopMatLoad(d, gt, m * 16u * 8u + 2u * m, 8u, gl_CooperativeMatrixLayoutColumnMajor); \
+                coopMatLoad(r, arr, (base) + m * 16u * (st) + 2u * (col), st, gl_CooperativeMatrixLayoutRowMajor); \
+                s = coopMatMulAdd(d, r, ACC(0.0)); \
+                subgroupBarrier(); \
+                coopMatStore(MC(s), arr, (base) + m * 16u * (st) + 2u * (col), st, gl_CooperativeMatrixLayoutRowMajor); \
+                subgroupMemoryBarrierShared(); subgroupBarrier(); \
+                coopMatLoad(xs[m], arr, (base) + m * 16u * (st) + 2u * (col), st, gl_CooperativeMatrixLayoutRowMajor); \
+            } \
+            coopMatStore(MC(s), p.ws.v, (to) + m * 16u * (width) / 2u + 8u * (col), (width) / 2u, gl_CooperativeMatrixLayoutRowMajor); \
+        } \
+    }
+    SOLVE(kq, 0u, KL, w, ws, DK, true)
+    // -O0 comes out, as the scan's `d - x` wants it.
+    if (w < 4u) SOLVE(gt, M * 8u, 8u, w, ws + (2u * M + B) * DK / 2u, DV, false)
+    if (tid == 0u) p.ws.v[ws + WSW - 4u] = floatBitsToUint(gp[tc - 1u]);
+}

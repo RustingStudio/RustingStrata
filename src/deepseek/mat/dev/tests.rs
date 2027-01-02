@@ -183,11 +183,21 @@ fn expert_scratch_of_a_chunk_covers_every_routing() {
     odd.extend([nt - 57; 9]);
     odd[0] += nt * k - odd.iter().sum::<usize>();
     for f8 in [false, true] {
-        let room = relu2_room(nt, k, ne, dims, f8);
+        let room = relu2_room(nt, k, ne, dims, f8, None);
         for uses in [&even, &ten, &odd] {
             assert_eq!(uses.iter().sum::<usize>(), nt * k);
             let tiles: usize = uses.iter().flat_map(|&n| (0..n).step_by(MAX_PAIRS).map(move |a| (n - a).min(MAX_PAIRS).div_ceil(crate::backend::GEMM_BM))).sum();
             let took: usize = relu2_sizes(8 * tiles, nt * k, MAX_PAIRS, nt, k, 1, dims, f8, false).iter().map(|s| s.next_multiple_of(16)).sum();
+            assert!(took <= room && room - took < 1 << 20, "{took} of {room}");
+        }
+    }
+    // The int8 kernels: an expert's rows filled up to a multiple of 16, at most MAX_PAIRS of them a unit.
+    for y32 in [false, true] {
+        let room = relu2_room(nt, k, ne, dims, true, Some(y32));
+        for uses in [&even, &ten, &odd] {
+            let runs: Vec<usize> = uses.iter().flat_map(|&n| (0..n).step_by(MAX_PAIRS).map(move |a| (n - a).min(MAX_PAIRS))).collect();
+            let (tiles, rows) = (runs.iter().map(|n| n.div_ceil(256)).sum::<usize>(), runs.iter().map(|n| n.next_multiple_of(16)).sum());
+            let took: usize = relu2_sizes_i8(8 * tiles, rows, nt * k, MAX_PAIRS, nt, k, 1, dims, y32, false).iter().map(|s| s.next_multiple_of(16)).sum();
             assert!(took <= room && room - took < 1 << 20, "{took} of {room}");
         }
     }
@@ -1064,7 +1074,7 @@ fn slots_take_the_lowest_free_address_and_free_ranges_merge() {
     let base = range.addr();
     let tier = std::sync::Arc::new(Mutex::new(SlotArena::new(range, 1 << 20, 0, 0)));
     assert!(tier_slot(&tier, unit, None).is_none(), "nothing is bound yet");
-    tier.lock().unwrap().grow(&*be, 0);
+    tier.lock().unwrap().grow(&*be, 0, false);
     let at = |i: u64| base + i * unit as u64;
     let mut slots: Vec<Option<Buf>> = (0..6).map(|_| tier_slot(&tier, unit, None)).collect();
     assert_eq!(slots.iter().map(|b| b.as_ref().unwrap().addr()).collect::<Vec<_>>(), (0..6).map(at).collect::<Vec<_>>());
@@ -1108,7 +1118,7 @@ fn portions_dev(portion: usize, spare: usize, data: &[Vec<u8>]) -> (Dev, CardMem
         // What lies in a portion that goes, wholly or in part, is lost.
         move |from, to| gone.lock().unwrap().retain(|a, v| a + v.len() as u64 <= from || *a >= to));
     let mut a = SlotArena::new(be.portions(len, portion, false).unwrap().unwrap(), size, 0, keep);
-    a.grow(&*be, 0);
+    a.grow(&*be, 0, false);
     assert_eq!(a.free_bytes(), len, "the whole range is bound");
     tier_set(Some(std::sync::Arc::new(Mutex::new(a))));
     let mut d = Dev { free0: size, ..Default::default() };
@@ -1156,7 +1166,6 @@ fn the_reserve_of_a_prompt_chunk_gives_way_to_plain_weights_and_stays_without_a_
         d
     };
     let mut d = dev();
-    assert_eq!([d.arena_limit(true), d.arena_limit(false)], [7 << 30, 4 << 30]);
     // Plain weights that fit take nothing of the reserve; larger ones what they lack, at most `give`, never past the cap.
     for (weights, give, budget) in [(3 << 30, 2 << 30, 4096), (4300 * mib, 2 << 30, 4300), (9 << 30, 1 << 30, 5120), (9 << 30, 6 << 30, 7168)] {
         let mut d = dev();
@@ -1172,6 +1181,50 @@ fn the_reserve_of_a_prompt_chunk_gives_way_to_plain_weights_and_stays_without_a_
     // A chunk's buffers against what is left of the card beside what stays free (`room_kept`).
     let room = d.room_left();
     assert!(d.chunk_fits(room - 4096, 512, 2048) && !d.chunk_fits(room - 4096, 512, 2049));
+}
+#[test]
+fn the_arena_fills_the_card_gives_way_to_rows_and_grows_back() {
+    // A card with room for 40 experts of 16 MiB beside a decode step's buffers and what stays free.
+    let (unit, n) = (16usize << 20, 40usize);
+    let dev = || {
+        let size = Dev::default().room_kept() + DECODE_ROOM + n * unit;
+        // The default share of the card and the reserve of the prompt's buffers leave the weights less than that.
+        let mut d = Dev { free0: size, cache_limit: size / 2, ..Default::default() };
+        d.parts.push(test_part(crate::expert_cache::tests::vulkan_portions_stub(size), size / 4));
+        d
+    };
+    let d = dev();
+    let all = DECODE_ROOM + n * unit;
+    assert_eq!([d.arena_limit(true), d.arena_limit(false)], [all, 0]);
+    // A budget set by hand holds, less the weights that are up.
+    let mut d = Dev { by_hand: true, ..d };
+    d.parts[0].bytes = unit;
+    assert_eq!(d.arena_limit(true), d.cache_limit - unit);
+    tier_plan(0, true);
+    let mut d = dev();
+    assert!(d.tier_open(unit));
+    let bound = || tier().unwrap().lock().unwrap().range.bound();
+    assert_eq!((d.room_left(), bound(), d.parts[0].budget), (DECODE_ROOM, n * unit, all));
+    let data: Vec<Vec<u8>> = (0..n).map(|_| vec![0u8; unit]).collect();
+    for m in &data { assert!(d.upload_expert(0, m, GgmlType::F32, 1, unit / 4, 1.0).is_some()); }
+    for (i, m) in data.iter().enumerate() {
+        d.ex.insert(m.as_ptr() as usize, i);
+        d.exs.push((i as u32, m.as_ptr() as usize, i as u64, 1.0));
+    }
+    assert!(!d.expert_fits(0, unit), "the card is full");
+    // Rows of 256 MiB fit beside the experts; twice as many take four portions of theirs.
+    let (per, ctx) = (1usize << 20, 1024usize);
+    assert!(d.rows_ensure(&[(7, per, false, 256)], ctx, 0, &mut |_| Some(())).unwrap());
+    assert_eq!((d.room_left(), d.exs.len()), (0, n));
+    assert!(d.rows_ensure(&[(7, per, false, 512)], ctx, 0, &mut |_| Some(())).unwrap());
+    assert_eq!((d.room_left(), d.exs.len(), bound()), (0, n - 16, (n - 16) * unit));
+    // The session ends, its rows go, and the arena is as large as before.
+    d.forget_rows(&[7]);
+    d.tier_grow(false);
+    assert_eq!((bound(), d.room_left()), (n * unit, DECODE_ROOM));
+    assert!(d.expert_fits(0, unit));
+    drop(d);
+    tier_set(None);
 }
 #[test]
 fn what_other_programs_take_of_the_reserve_costs_as_many_experts_and_no_more() {
@@ -1240,10 +1293,10 @@ fn what_other_programs_take_of_the_reserve_costs_as_many_experts_and_no_more() {
     assert!(grow(&mut d, 4).unwrap());
     assert_eq!((d.exs.len(), bound()), (n - 28, 3));
     let t = std::time::Instant::now();
-    d.tier_regrow();
+    d.tier_grow(false);
     assert!(bound() == 3 && t.elapsed() < crate::backend::FREE_SETTLE / 2, "no wait for the other program");
     OTHERS.set(0);
-    for _ in 0..2 { d.tier_regrow(); assert_eq!(bound(), 5); }
+    for _ in 0..2 { d.tier_grow(false); assert_eq!(bound(), 5); }
     assert!(d.expert_fits(0, unit));
     // Too little with the whole cache gone: the error's limit is what fits, and the experts' room comes back as far as it is there.
     let mut d = full();
@@ -1310,18 +1363,62 @@ fn a_prompt_gets_the_arenas_last_portions_and_they_come_back_as_far_as_the_card_
     // the ones used last.
     let rows = big_alloc(&*d.parts[0].be, d.room_left() - DECODE_ROOM - 2 * portion - 4096).unwrap();
     // SAFETY: `data` outlives the restores.
-    assert_eq!(unsafe { d.restore(&[]) }, 3 * unit);
+    assert_eq!(unsafe { d.restore(&[], false, false) }, 3 * unit);
     assert!(!d.lending);
     assert_eq!(bound(), 5 * portion);
     assert_eq!(resident_checked(&d, &mem, &data, &[&rows]), [0, 2, 3, 4, 5, 6, 7]);
     // Without the rows the next restore binds the rest, and the fill takes it.
     drop(rows);
     let one = (data[1].as_ptr() as usize, unit, GgmlType::F32, 1, unit / 4, 1.0);
-    assert_eq!(unsafe { d.restore(&[one]) }, unit);
+    assert_eq!(unsafe { d.restore(&[one], false, false) }, unit);
     assert_eq!((bound(), d.tier_free(), d.parts[0].bytes), (8 * unit, 0, 8 * unit));
     assert_eq!(resident_checked(&d, &mem, &data, &[]).len(), 8);
     drop(d);
     tier_set(None);
+}
+#[test]
+fn a_prompts_experts_come_before_the_lent_ones_and_take_their_numbers() {
+    let (unit, portion) = (1usize << 20, 3usize << 19);
+    let data: Vec<Vec<u8>> = (1..=10u8).map(|i| vec![i; unit]).collect();
+    let (mut d, mem) = portions_dev(portion, DECODE_ROOM + unit, &data[..8]);
+    let numbers = d.parts[0].ts.len();
+    // Four of the eight experts stay; the others are lent to one prompt after the other, each of which wants three the one before did not use.
+    let (keep, mut has) = ([0, 2, 5, 7], (0..8).collect::<Vec<usize>>());
+    for (round, wants) in [[8, 9, 1], [3, 4, 6], [1, 9, 8], [6, 3, 4]].into_iter().enumerate() {
+        let lent: Vec<&[u8]> = has.iter().filter(|i| !keep.contains(i)).map(|&i| &data[i][..]).collect();
+        assert_eq!(d.lend(&lent).len(), 4);
+        d.lent_free();
+        let fill = wants.map(|i: usize| (data[i].as_ptr() as usize, unit, GgmlType::F32, 1, unit / 4, 1.0));
+        // SAFETY: `data` outlives the restores.
+        assert_eq!(unsafe { d.restore(&fill, false, true) }, 4 * unit);
+        has = resident_checked(&d, &mem, &data, &[]);
+        assert!(has.len() == 8 && keep.iter().chain(&wants).all(|i| has.contains(i)), "round {round}: {has:?}");
+        assert_eq!((d.parts[0].ts.len(), d.parts[0].bytes, d.tier_free()), (numbers, 8 * unit, 0), "round {round}");
+    }
+    drop(d);
+    tier_set(None);
+}
+#[test]
+fn a_prompts_picks_count_like_the_tokens_of_an_answer() {
+    let of = |d: &Dev, m: usize| d.looks_of(m).0 / d.look;
+    let (mut one, mut all) = (Dev::default(), Dev::default());
+    for d in [&mut one, &mut all] { for _ in 0..24 { d.note_device_picks(&[7], 1); } }
+    // 40 tokens, all of which chose matrix 1 and every fourth matrix 2.
+    for t in 0..40 { one.note_device_picks(&[1, if t % 4 == 0 { 2 } else { 0 }], 1); }
+    all.note_prompt_picks(&[(1, 40.0), (2, 10.0)], 40.0, &[]);
+    for m in [1, 2, 7] { let (a, b) = (of(&one, m), of(&all, m)); assert!((a / b - 1.0).abs() < 0.15, "matrix {m}: {a} and {b}"); }
+    // Its picks are looked up before the answer's first token, so they can leave for it.
+    all.note_device_picks(&[3], 1);
+    assert!(all.looks_of(1).1 <= all.dev_tok0 && all.looks_of(3).1 > all.dev_tok0);
+    // After a long one only its own count, and no sum runs over.
+    for _ in 0..3 { all.note_prompt_picks(&[(4, 5e5), (5, 1.0)], 5e5, &[]); }
+    assert!((of(&all, 4) - 80.0).abs() < 1e-6 && of(&all, 5) > 0.0 && of(&all, 5) < 1e-3, "{} {}", of(&all, 4), of(&all, 5));
+    assert_eq!(of(&all, 1), 0.0);
+    // The counts it says nothing about stay, after a short one and a long one.
+    all.note_device_picks(&[8, 9, 8], 1);
+    let was = [8, 9].map(|m| of(&all, m));
+    for n in [30.0, 5e5, 700.0] { all.note_prompt_picks(&[(4, n)], n, &[8, 9, 10]); }
+    for (m, w) in [8, 9].into_iter().zip(was) { assert!((of(&all, m) / w - 1.0).abs() < 1e-9, "matrix {m}: {} of {w}", of(&all, m)); }
 }
 #[test]
 fn rows_grow_in_place_into_portions_the_least_used_experts_left() {
@@ -1434,7 +1531,7 @@ fn slots_keep_their_bytes_on(name: &str) {
     let (free0, used0) = (be.mem_info().unwrap().0, be.mem_used().unwrap());
     if free0 < 1 << 30 { eprintln!("skipping: no room on the card"); return; }
     let arena = std::sync::Arc::new(Mutex::new(SlotArena::new(range.clone(), free0, used0, 0)));
-    arena.lock().unwrap().grow(&*be, 0);
+    arena.lock().unwrap().grow(&*be, 0, false);
     assert_eq!(range.bound(), n * unit);
     let bytes = |seed: usize| -> Vec<u8> { (0..unit).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8 ^ seed as u8).collect() };
     let fill = |seed: usize| { let b = tier_slot(&arena, unit, None).expect("a free slot"); be.htod(&bytes(seed), &b, 0).unwrap(); b };
@@ -1448,7 +1545,7 @@ fn slots_keep_their_bytes_on(name: &str) {
     let gone = arena.lock().unwrap().give_back(usize::MAX);
     assert_eq!((gone, range.bound()), (n * unit - 2 * PORTION, 2 * PORTION));
     for (i, b) in slots.iter().enumerate() { check(b, i); }
-    arena.lock().unwrap().grow(&*be, 0);
+    arena.lock().unwrap().grow(&*be, 0, false);
     assert_eq!(range.bound(), n * unit);
     for i in 40..n { slots.push(fill(i + 100)); }
     for (i, b) in slots.iter().enumerate() { check(b, if i < 40 { i } else { i + 100 }); }
@@ -1491,7 +1588,7 @@ fn a_loan_on_hip_comes_back_whole() {
         let other = d.parts[0].be.alloc(2 * PORTION).unwrap();
         drop(other);
         // SAFETY: `data` outlives the cache.
-        assert_eq!(unsafe { d.restore(&[]) }, n / 2 * unit);
+        assert_eq!(unsafe { d.restore(&[], false, false) }, n / 2 * unit);
         assert_eq!((bound(), slots(&d)), (n * unit, (n, 0)), "round {round}");
     }
     drop(d);
@@ -1510,7 +1607,7 @@ fn rows_count_as_written_only_once_their_attention_has_its_scratch() {
     let (ikey, kvkey, p0, hd, id) = (1usize, 2usize, 300_000usize, 2usize, 128usize);
     let (ib, kb, vb) = (0x4000_0000_0000u64, 0x5000_0000_0000u64, 0x6000_0000_0000u64);
     // The caches hold the rows before the token and have room for the ones after it.
-    d.kv.insert(ikey, (Buf::new(ib, (p0 + 8) * 4 * id, ()), p0));
+    d.kv.insert(ikey, (Buf::new(ib, (p0 + 8) * 2 * id, ()), p0));
     for (key, at) in [(kvkey, kb), (v_key(kvkey), vb)] { d.kv.insert(key, (Buf::new(at, (p0 + 8) * 2 * hd, ()), p0)); }
     let (k, v, ik) = (vec![0f32; (p0 + 1) * hd], vec![0f32; (p0 + 1) * hd], vec![0f32; (p0 + 1) * id]);
     let src = |n: usize| KvSrc { k_at: 16, v_at: 32, ik_at: 48, iq_at: 64, w_at: 80, nw: 96, nb: 112, eps: 1e-5, wscale: 1.0,
@@ -1522,7 +1619,7 @@ fn rows_count_as_written_only_once_their_attention_has_its_scratch() {
     // The host ran it and holds its row. The next token on the card brings that row up first: the indexer key and
     // the K and V rows at row `p0` of their buffers.
     assert!(d.idx_attn_card(ikey, kvkey, p0 + 1, 1, &src(p0 + 1), 8, 24, 1, hd, 4, id, 2048).is_none());
-    assert_eq!(*up.lock().unwrap(), [(ib + (p0 * 4 * id) as u64, 4 * id), (kb + (p0 * 2 * hd) as u64, 2 * hd), (vb + (p0 * 2 * hd) as u64, 2 * hd)]);
+    assert_eq!(*up.lock().unwrap(), [(ib + (p0 * 2 * id) as u64, 2 * id), (kb + (p0 * 2 * hd) as u64, 2 * hd), (vb + (p0 * 2 * hd) as u64, 2 * hd)]);
     assert_eq!((d.rows_held(ikey), d.rows_held(kvkey)), (p0 + 1, p0 + 1));
     drop(d);
     tier_set(None);
@@ -1656,4 +1753,72 @@ fn stage_range_only_joins_adjacent_bytes_in_the_same_block() {
     stage_range(&mut copies, &a[60..70], 58, Some(&a[..60])); // outside block
     stage_range(&mut copies, &a[70..80], 68, None);
     assert_eq!(copies, [(&a[..30], 0), (&a[40..50], 30), (&a[50..60], 48), (&a[60..70], 58), (&a[70..80], 68)]);
+}
+
+/// The routed experts of a prompt chunk in 8-bit integers, all in one call, against a call for each expert, to the bit: experts of 1 to 17
+/// tokens, around a tile's rows, and one of every token, over `MAX_PAIRS`; the outputs as halves and as
+/// floats, the weights on the card and streamed.
+#[test]
+fn int8_experts_do_not_depend_on_their_units() {
+    let Ok(vk) = crate::vulkan::Vk::new(0) else { return eprintln!("SKIP: no Vulkan device") };
+    if !vk.moe_i8_ok() || !vk.moe_f8_cols_ok() { return eprintln!("SKIP: no 8-bit cooperative matrices"); }
+    let mut d = Dev::default();
+    d.parts.push(test_part(Box::new(vk), 0));
+    let (nl, nf, k, ne) = (768usize, 4096usize, 3usize, 48usize);
+    let mut s = 11u64;
+    let mut next = || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 40) as usize };
+    let up = |d: &Dev, v: &[u8]| { let (be, n) = (&d.parts[0].be, v.len()); let b = be.alloc(n).unwrap(); be.htod(v, &b, 0).unwrap(); b };
+    // Scale exponents first in a block (by row) or in a run of the matrix's rows (by column).
+    let len = nf * nl / 32 * 17;
+    let mut w = |cols: bool| { let v: Vec<u8> = (0..len).map(|i| { let r = next(); if if cols { i % (17 * nl) < nl } else { i % 17 == 0 } { (118 + r % 6) as u8 } else { r as u8 } }).collect(); v };
+    let host: Vec<(Vec<u8>, Vec<u8>)> = (0..ne).map(|_| (w(false), w(true))).collect();
+    let bufs: Vec<(Buf, Buf)> = host.iter().map(|(u, v)| (up(&d, u), up(&d, v))).collect();
+    let mat = |ty, rows, cols| Mat { data: &[], ty, rows, cols, cpu: false, gpu: None, scale: 1.0 };
+    let (um, dm) = (mat(GgmlType::MXFP4, nf, nl), mat(GgmlType::MXFP4Cols, nl, nf));
+    let at: Vec<(u64, u64)> = bufs.iter().map(|(u, d)| (u.addr(), d.addr())).collect();
+    crate::nemochonk::forward::force_int8(Some(true));
+    for nt in [5usize, 9000] {
+        let x: Vec<f32> = (0..nt * nl).map(|i| (next() % 2001) as f32 / 1000.0 - if i / nl == 3 { 0.0 } else { 1.0 }).collect();
+        let xb = up(&d, bytes_of(&x));
+        // Slot 0 is expert 0's for every token, the others' tokens lie apart.
+        let mut of: Vec<usize> = (1..ne).flat_map(|e| std::iter::repeat_n(e, match e { 1..=17 => e, 18..=23 => [255, 256, 257, 511, 512, 513][e - 18], _ => 0 })).collect();
+        while of.len() < 2 * nt { of.push(24 + next() % (ne - 24)); }
+        let step = (1..).map(|i| 7919 + i).find(|p| of.len() % p != 0 && (2..100).all(|q| p % q != 0)).unwrap();
+        let mut pairs: Vec<Vec<(usize, usize, f32)>> = vec![vec![]; ne];
+        for t in 0..nt {
+            let [a, b] = [0, 1].map(|j| of[(2 * t + j) * step % of.len()]);
+            // No expert twice for a token.
+            let b = if a == b { 24 + (b + 1) % (ne - 24) } else { b };
+            for (j, e) in [0, a, b].into_iter().enumerate() { pairs[e].push((t, j, [0.25, 0.5, 1.0, 2.0][next() % 4])); }
+        }
+        let run = |d: &Dev, es: &[usize]| -> Vec<f32> {
+            let be = &d.parts[0].be;
+            let out = be.alloc(4 * nt * nl).unwrap();
+            let ps: Vec<_> = es.iter().map(|&e| pairs[e].clone()).collect();
+            d.relu2_stream_at(&vec![um; es.len()], &vec![dm; es.len()], &es.iter().map(|&e| at[e]).collect::<Vec<_>>(), &ps, xb.addr(), nt, k, 16.0, &out).expect("refused");
+            be.get(&out, 0, nt * nl).unwrap()
+        };
+        let all: Vec<usize> = (0..ne).filter(|&e| !pairs[e].is_empty()).collect();
+        let mut sums = vec![];
+        for reach in [Some(1.0), None] {
+            d.down_reach = reach;
+            let got = run(&d, &all);
+            // The slots of a token add up in their order.
+            let mut want = vec![0f32; nt * nl];
+            let one: Vec<Vec<f32>> = all.iter().map(|&e| run(&d, &[e])).collect();
+            for j in 0..k { for (y, &e) in one.iter().zip(&all) { for &(t, ..) in pairs[e].iter().filter(|p| p.1 == j) {
+                for (a, b) in want[t * nl..][..nl].iter_mut().zip(&y[t * nl..]) { *a += b; }
+            } } }
+            for t in 0..nt { assert!(got[t * nl..][..nl] == want[t * nl..][..nl], "{nt} tokens: token {t}"); }
+            // The same experts streamed from host memory through the staging slots.
+            let out = d.parts[0].be.alloc(4 * nt * nl).unwrap();
+            let staged = |m: Mat<'static>, side: usize| -> Vec<Mat> { all.iter().map(|&e| Mat { data: if side == 0 { &host[e].0 } else { &host[e].1 }, gpu: Some(STAGED), ..m }).collect() };
+            let ps: Vec<_> = all.iter().map(|&e| pairs[e].clone()).collect();
+            d.relu2_stream_dev(&staged(um, 0), &staged(dm, 1), &ps, xb.addr(), nt, k, 16.0, &out, None).expect("refused");
+            assert!(d.parts[0].be.get::<f32>(&out, 0, nt * nl).unwrap() == got, "{nt} tokens: staged experts give other bits");
+            sums.push(got);
+        }
+        for (i, (h, f)) in sums[0].iter().zip(&sums[1]).enumerate() { assert!((h - f).abs() <= 2f32.powi(-9) * f.abs().max(64.0), "{nt} tokens: value {i}: {h} from halves, {f} from floats"); }
+    }
+    crate::nemochonk::forward::force_int8(None);
 }

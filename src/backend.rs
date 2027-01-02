@@ -66,12 +66,15 @@ pub struct GpuTensor {
     pub scale: f32,
     /// LoRA factors whose step every product with this matrix adds (`Backend::adapter_steps`).
     pub adapter: Option<std::sync::Arc<Adapter>>,
+    /// A Q8_0 or BF16 matrix whose prompt products run in int8 with one factor a row, like those of a `GgmlType::MXFP8Tiles` (false) or
+    /// `MXFP8Cols` (true) one. It stays in VRAM as the file has it. None for MXFP8 too: its type says which.
+    pub i8x: Option<bool>,
     _buf: Buf,
 }
 
 impl GpuTensor {
     /// `rows` x `cols` of `ty` stored in `buf` from its start.
-    pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, adapter: None, _buf: buf } }
+    pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, adapter: None, i8x: None, _buf: buf } }
     pub fn with_scale(mut self, scale: f32) -> GpuTensor { self.scale = scale; self }
     pub fn with_adapter(mut self, adapter: Option<std::sync::Arc<Adapter>>) -> GpuTensor { self.adapter = adapter; self }
     /// The buffer that holds the tensor.
@@ -169,6 +172,11 @@ pub const SAME_X: i32 = 4;
 pub const BATCHED: i32 = 8;
 /// Cache a MoE layer's gate/up input separately from the staged down projections on CUDA.
 pub const MOE_GATE_X: i32 = 16;
+/// `gemm_dense` `act` flag: W is unchanged since an earlier call on it in the same sequence of launches, so a backend that turned its weights into
+/// another format for that call may still use them.
+pub const SAME_W: i32 = 32;
+/// What `Backend::nemo_scan_chunk` reads and writes, as in `nemo_conv_chunk` and `nemo_gdp_wy`; ws lies behind what the convolution of one run writes to `mixed`.
+pub struct NemoScan { pub qkv: u64, pub conv: u64, pub conv_w: u64, pub mixed: u64, pub al: u64, pub be: u64, pub gt: u64, pub dtb: u64, pub a: u64, pub norm: u64, pub state: u64, pub o: u64, pub ws: u64 }
 
 /// Runs of `pos` (M-RoPE positions, one a token) in which each section stays or moves by one a token: (first token,
 /// tokens, whether section s moves). One row of an image grid is one run.
@@ -372,6 +380,29 @@ pub type SignalWaiter = std::sync::Arc<dyn Fn(HostSignal) -> anyhow::Result<()> 
 /// RX 9070 XT). Memory asked for before that can land in system memory without an error.
 pub const FREE_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// The VRAM this process freed that the driver does not count as free yet. The driver's free bytes and this process's own
+/// use have one sum whatever the process takes or frees, since its own use falls at once. What the sum lacks against its
+/// value before the free is still to come, and what other programs held by then is not in it.
+#[derive(Default)]
+pub struct Returning(std::sync::Mutex<Option<(std::time::Instant, usize)>>);
+
+impl Returning {
+    /// Called before a free, with the sum of the driver's free bytes and this process's use. While an earlier free is still
+    /// to come, the sum before that one stays.
+    pub fn free(&self, sum: impl Fn() -> usize) {
+        let (mut last, now) = (self.0.lock().unwrap(), sum());
+        let before = last.filter(|x| x.0.elapsed() < FREE_SETTLE && x.1 > now).map_or(now, |x| x.1);
+        *last = Some((std::time::Instant::now(), before));
+    }
+    /// The bytes still to come. None any more `FREE_SETTLE` after the last free: another program took them.
+    pub fn out(&self, sum: impl Fn() -> usize) -> usize {
+        let mut last = self.0.lock().unwrap();
+        let out = last.filter(|x| x.0.elapsed() < FREE_SETTLE).map_or(0, |x| x.1.saturating_sub(sum()));
+        if out == 0 { *last = None; }
+        out
+    }
+}
+
 /// An address range with memory bound under it from its start, in portions (`Backend::portions`).
 /// An address past `bound` has no memory. The range and its memory go when the last clone drops.
 pub trait Portions: Send + Sync {
@@ -393,6 +424,9 @@ pub trait Portions: Send + Sync {
     /// what is left.
     fn unbind_from(&self, keep: usize) -> anyhow::Result<()>;
 }
+
+/// Most logits `Backend::logits_near` returns (`logits_near.comp`).
+pub const LOGITS_NEAR: usize = 256;
 
 pub trait Backend: Send {
     /// Direct CUDA stream access for the Qwen4 cache codec.
@@ -429,9 +463,14 @@ pub trait Backend: Send {
     /// fails as out of memory, so the caller's fallback runs instead of the desktop losing its framebuffer. 0, the
     /// default, sets no floor. Backends that do not check it ignore it.
     fn set_vram_margin(&self, _bytes: usize) {}
+    /// Whether a prompt chunk may run on the kernels of `vulkan::nemo_chunk`, where the card takes them: off until a model asks.
+    fn set_chunk_kernels(&self, _on: bool) {}
     /// Pre-allocate the growable int8 activation scratch for `bytes` at load time so the first full-chunk prompt
     /// does not hit `--vram-margin` after other processes lower free VRAM while idle. Returns `true` if reserved.
     fn reserve_q8(&self, _bytes: usize) -> anyhow::Result<bool> { Ok(false) }
+    /// The VRAM this backend has yet to take for its own scratch, made at first use, when a prompt chunk of `rows` tokens multiplies
+    /// matrices of up to `cols` columns: a plan that fills the card leaves that much.
+    fn chunk_scratch_left(&self, _rows: usize, _cols: usize) -> usize { 0 }
     /// Zeroed buffer of `bytes` in host RAM the device reads over PCIe (CUDA: mapped pinned memory). Backends
     /// without it fall back to device memory.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc(bytes) }
@@ -473,6 +512,8 @@ pub trait Backend: Send {
     fn freed_recent(&self) -> usize { 0 }
     /// Free device memory as the kernel driver counts it now, memory freed a moment ago still in use; None when unknown.
     fn free_now(&self) -> Option<usize> { None }
+    /// The VRAM this process freed that `free_now` does not count yet (`Returning`).
+    fn returning(&self) -> usize { 0 }
     /// Dump and reset per-kernel GPU profiling timestamps if enabled (`STRATA_VK_PROF=1`).
     fn dump_prof(&self) {}
     /// Wait for all queued device work.
@@ -624,6 +665,8 @@ pub trait Backend: Send {
     /// Zeroed host memory of `words` u32 that kernels read and write at the `Buf` address. The host pointer is
     /// valid while the `Buf` lives.
     fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)>;
+    /// `host_mailbox` that the host reads far more of than the kernels do, one of whose invocations polls at a time.
+    fn host_mailbox_read(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> { self.host_mailbox(words) }
     /// Register an optional async GPU<->CPU event pair covering the host mailbox `[mb_addr, mb_addr + bytes)`.
     fn moe_sync_for(&self, _mb_addr: u64, _bytes: usize) -> Option<std::sync::Arc<dyn MoeSync>> { None }
     /// Host memory of `bytes` that `dtod`, `get` and `put` reach, for state the device copies in and out rarely (the
@@ -759,6 +802,12 @@ pub trait Backend: Send {
     }
     /// out[r] = argmax of row r of x (`rows` rows of n floats), first index on ties.
     fn argmax_rows(&self, x: u64, n: usize, rows: usize, out: u64) -> anyhow::Result<()>;
+    /// The logits of the row `x` within `range` of the best, queued without a readback: the device address of their number and, up to
+    /// `LOGITS_NEAR` of them, the pairs (value bits, index) in no order, there until the next op that takes quantized-x scratch. None without it.
+    fn logits_near(&self, _x: u64, _n: usize, _range: f32) -> anyhow::Result<Option<u64>> { Ok(None) }
+    /// The greatest of the `n` logits at `x`, the first of equals, and its probability, queued: the address of its index and the probability (a
+    /// u32, an f32) in the backend's scratch. None where it has no such kernel.
+    fn nemo_guess(&self, _x: u64, _n: usize) -> anyhow::Result<Option<u64>> { Ok(None) }
     /// Top-`k` `(index, value)` pairs per row (descending; first index on ties) from `rows` contiguous rows of `n`
     /// f32s at `x`. Returns `Ok(None)` when unsupported or outside device kernel bounds so callers fall back to CPU.
     fn topk_rows(&self, _x: u64, _n: usize, _rows: usize, _k: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
@@ -856,6 +905,8 @@ pub trait Backend: Send {
     #[allow(clippy::too_many_arguments)]
     fn nemo_gdp_wy(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64,
                    _scratch: u64, _h: usize, _nt: usize, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<bool> { Ok(false) }
+    /// Tokens `nemo_gdp_wy` wants at a time in a long chunk, with the convolution before it. 0: the whole chunk, or no blocked scan.
+    fn nemo_gdp_wy_rows(&self) -> usize { 0 }
 
     /// `nemo_gdp_scan` with each token's decay, betas and inner products of the keys and the query computed ahead of the
     /// serial steps, into `rec` [nt][h][16] (scratch). Rounds differently from `nemo_gdp_scan`. `mid` (0: none): the state
@@ -865,11 +916,52 @@ pub trait Backend: Send {
                      _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_gdp_ring not implemented", self.name())
     }
+    /// `nemo_conv_chunk`, `nemo_conv_state` and `nemo_gdp_ring` for `nt` tokens (1 to 4) in one launch (their bits: `nemo_gdp_token_exact`): projections `qkv`, conv state
+    /// `conv` and weights `w`, the rest as there. No scratch. The conv state and the state after each token but the last go to `snaps`, one
+    /// after another; `from` are the states before the first token, `conv` and `s` or among `snaps`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp_token(&self, _qkv: u64, _conv: u64, _w: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64, _snaps: (u64, u64), _from: (u64, u64),
+                      _h: usize, _nt: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_gdp_token not implemented", self.name())
+    }
+    /// Whether `nemo_gdp_token` has the bits of the kernels it stands for; everywhere it has the same for a token alone and among others.
+    fn nemo_gdp_token_exact(&self) -> bool { false }
+    /// Whether `nemo_gdp_token` runs, for heads of this shape.
+    fn nemo_gdp_token_ok(&self, _dk: usize, _dv: usize, _r: usize) -> bool { false }
     /// NemoChonk block input of one token: `o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm` over the three streams `x`
     /// (`n` floats each).
     fn nemo_read(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read not implemented", self.name()) }
     /// NemoChonk block output of one token: the three streams `x` become `mix x + wr u` (`mix` 3x3 row-major).
     fn nemo_write(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write not implemented", self.name()) }
+    /// The stream write and the reads after it in one launch, the same bits: `add` (0: none) into `u` as `add` does, though `u` itself stays,
+    /// `nemo_write` with it, then `nemo_read` for each of `reads` (weights, norm, output, floats from one token's output to the next), one or two.
+    /// For `rows` tokens as `nemo_write_rows`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_streams(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _add: u64, _reads: &[(u64, u64, u64, usize)], _n: usize, _eps: f32, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_streams not implemented", self.name()) }
+    /// NemoChonk's Q, K, V, alpha, beta and gate of a prompt chunk of `n` rows side by side, their adapters in the weights. `again`: the weights of the call before;
+    /// `half`: Q, K and V as rows of halves (`nemo_halves_ok`). False: nothing done.
+    fn nemo_mixer_chunk(&self, _ws: &[&GpuTensor; 6], _n: usize, _x: u64, _xs: usize, _outs: &[(u64, usize); 6], _again: bool, _half: bool) -> anyhow::Result<bool> { Ok(false) }
+    /// `gemm_dense` and `relu_sqr` on its result in one launch, with `half` into rows of halves. False: nothing done.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_relu_sqr(&self, _w: &GpuTensor, _n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _lim: f32, _half: bool) -> anyhow::Result<bool> { Ok(false) }
+    /// `nemo_streams` with one read, which leaves only as the int8 rows of the product with `up` that comes next, its floats nowhere. False: nothing done.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_streams_i8(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _read: (u64, u64, u64, usize), _n: usize, _eps: f32, _rows: usize, _up: &GpuTensor, _half: bool) -> anyhow::Result<bool> { Ok(false) }
+    /// Convolution and blocked scan of a recurrent mixer's `nt` tokens, `run` at a time; `half`: Q, K and V are halves. False: nothing done.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_scan_chunk(&self, _at: &NemoScan, _half: bool, _h: usize, _nt: usize, _run: usize, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<bool> { Ok(false) }
+    /// Whether the streams and block outputs of a prompt chunk, `n` floats wide, can be rows of halves (f16): then the three kernels below and `half` above run.
+    fn nemo_halves_ok(&self, _n: usize) -> bool { false }
+    /// Whether `gemm_dense` of `w` over a prompt chunk can write rows of halves, with `x` from rows of them too.
+    fn gemm_writes_halves(&self, _w: &GpuTensor, _x: bool) -> bool { false }
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_streams_f16(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _uf: bool, _add: u64, _reads: &[(u64, u64, u64, usize)], _n: usize, _eps: f32, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: no streams of halves", self.name()) }
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_read_f16(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32, _keep: bool, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: no streams of halves", self.name()) }
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_conv_chunk_f16(&self, _qkv: u64, _st: u64, _w: u64, _y: u64, _ch: usize, _nt: usize, _nn: usize) -> anyhow::Result<()> { anyhow::bail!("{}: no streams of halves", self.name()) }
+    /// Whether `nemo_streams` runs.
+    fn nemo_streams_ok(&self) -> bool { false }
     /// `nemo_read` on `rows` tokens: token r reads the streams at `x + r * 3n` and writes `o + r * n`.
     #[allow(clippy::too_many_arguments)]
     fn nemo_read_rows(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read_rows not implemented", self.name()) }
@@ -880,6 +972,9 @@ pub trait Backend: Send {
     fn nemo_kv(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_kv not implemented", self.name())
     }
+    /// Bytes of a value of the indexer keys `nemo_select` reads and `nemo_kv_rows` writes: 4 (f32) or 2 (f16; the keys
+    /// are f16 values, so both hold the same).
+    fn idx_key_bytes(&self) -> usize { 4 }
     /// Nano's four 128-wide index heads. Write the best min(2048, nk-nt+t+1)
     /// causal key positions in ascending order to ids[t][2048]. Scratch is nt*nk words.
     #[allow(clippy::too_many_arguments)]
@@ -897,7 +992,7 @@ pub trait Backend: Send {
 
     /// NemoChonk attention layer, `nt` tokens of a prompt chunk: token t's K and V rows (`hd` floats at `k`, `v` + t hd)
     /// into the f16 caches `kc`, `vc` (row t, as `nemo_kv` rounds them) and its indexer key (`id` floats, layer-normed
-    /// with `nw`, `nb`) into the f32 cache `ic`; with `hk` nonzero the same rounded values as f32 to `hk`, `hv`, `hi`
+    /// with `nw`, `nb`) into the cache `ic` (`idx_key_bytes`); with `hk` nonzero the same rounded values as f32 to `hk`, `hv`, `hi`
     /// as well. The `ih` indexer weights a token at `wi` go to `wo` times `ws`.
     #[allow(clippy::too_many_arguments)]
     fn nemo_kv_rows(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _wi: u64, _wo: u64, _hk: [u64; 3],
@@ -932,10 +1027,12 @@ pub trait Backend: Send {
         self.relu_sqr(x, n * cols, lim)?;
         self.gemm(ty, rows, cols, tiles, n_tiles, x, cols, n, 0, y, rows, 0)
     }
+    /// The most tokens a decode step of NemoChonk takes on kernels that give each the bits it has alone (`k` picks of a latent of `nl`).
+    fn nemo_step_rows(&self, k: usize, _nl: usize) -> usize { if 2 * k <= 32 { 2 } else { 1 } }
     /// Whether NemoChonk's decode token with the experts chosen on the card runs here (`nemo_moe_route`,
     /// `nemo_experts_1_f8_dev`, `nemo_moe_combine`).
     fn nemo_dev_route_ok(&self) -> bool { false }
-    /// NemoChonk's router of a decode token, or of a token and its draft (`rows`, at most 2; every buffer holds them one after
+    /// NemoChonk's router of a decode token, or of a token and its drafts (`rows`; every buffer holds them one after
     /// another), and the lookup of its picks, in one launch: the top `k` of `n_expert` experts
     /// as `ink_route` picks them (`ids`, `wts`), each with its resident flag from `res` (`slots`, -1 for the CPU) and its
     /// weight for the card's sum (`wh`, 0 for the CPU's picks). The picks go into the layer's mailbox `mb` too; when one
@@ -950,9 +1047,9 @@ pub trait Backend: Send {
     /// at `ids[j]`, its address from the layer's table `tab[2 * id + side]` (side 0 in the up table, 1 the down one),
     /// skipped when `slots[j] < 0` (CPU). `x`: the E4M3 rows of `quant_f8` (hi then lo, `2 * cols` bytes a row), pick j's own when
     /// `per_slot`, else row 0, with its scale at `s`. `act` writes the clamped squared ReLU (`lim`) as halves into `y` (`k` x
-    /// `rows`), else floats.
+    /// `rows`), else floats. The picks are those of `nt` tokens, `k / nt` each: the bits of a pick do not depend on `nt`.
     #[allow(clippy::too_many_arguments)]
-    fn nemo_experts_1_f8_dev(&self, _rows: usize, _cols: usize, _tab: u64, _ids: u64, _slots: u64, _k: usize, _x: u64, _s: u64, _y: u64,
+    fn nemo_experts_1_f8_dev(&self, _rows: usize, _cols: usize, _tab: u64, _ids: u64, _slots: u64, _k: usize, _nt: usize, _x: u64, _s: u64, _y: u64,
                              _side: u32, _act: bool, _per_slot: bool, _lim: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_experts_1_f8_dev not implemented", self.name())
     }
@@ -963,6 +1060,31 @@ pub trait Backend: Send {
     fn nemo_moe_combine(&self, _x: u64, _ye: u64, _wh: u64, _slots: u64, _mb: u64, _abort: u64, _k: usize, _nl: usize, _y_off: usize, _seq: u32, _rows: usize, _rnorm: u64, _eps: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_moe_combine not implemented", self.name())
     }
+    /// Whether `nemo_report` and `nemo_table` work here, in memory the card does not cache.
+    fn nemo_report_ok(&self) -> bool { false }
+    /// `n` words from `src` into the mailbox `mb` at word `at`, then `seq` into its word `flag`: how far a decode step is, for the
+    /// host to see while the card goes on.
+    fn nemo_report(&self, _mb: u64, _flag: usize, _src: u64, _at: usize, _n: usize, _seq: u32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_report not implemented", self.name()) }
+    /// The `n` changed entries listed in the mailbox `mb` from word `at` on into the expert tables at `tab` (`nemo_table.comp`).
+    fn nemo_table(&self, _mb: u64, _at: usize, _n: usize, _tab: u64) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_table not implemented", self.name()) }
+    /// Whether a decode step can be submitted before its token is known (`nemo_token_wait`).
+    fn nemo_ahead_ok(&self) -> bool { false }
+    /// Queue a wait for the host to put `n` floats (the token's embedding) into the mailbox `mb` at word `at` and then `id` into its
+    /// word `go`; they go into the three streams at `x`. The ops queued after it, up to `nemo_token_end`, are skipped when no token comes:
+    /// the host raises `stop`, which its next wait for the card does by itself, and the kernel leaves `id` in word `left`. `words`: `go`,
+    /// `stop`, `left` and `at`; `host`: the mailbox in host memory.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_token_wait(&self, _mb: u64, _host: usize, _words: [usize; 4], _x: u64, _n: usize, _id: u32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_token_wait not implemented", self.name()) }
+    /// What is queued from here on runs whether the token comes or not.
+    fn nemo_token_end(&self) {}
+    /// The token comes (the caller raises `go` next), and what is queued from here on is the rest of its step: skipped where the kernel gave
+    /// up a moment before (`stalled`). False when the wait was given up.
+    fn nemo_token_go(&self) -> anyhow::Result<bool> { Ok(false) }
+    /// A decode step is queued and the next one follows without a wait for the card: submit, and use the command buffers of the step before
+    /// the one just queued, which the card is done with, again.
+    fn step_turn(&self) -> anyhow::Result<()> { Ok(()) }
+    /// Whether a kernel gave up waiting (`stalled`) in work the host has not waited for yet.
+    fn gave_up(&self) -> bool { false }
     /// Hy4 flash attention with compressed KV (512+64), rotated queries (192+64)
     /// and one sink per head. idx holds nt+1 absolute offsets followed by row
     /// numbers, between 1 and 2048 per token. Output is [nt, nh, 512].
@@ -971,7 +1093,7 @@ pub trait Backend: Send {
         anyhow::bail!("Hy4 attention unavailable")
     }
     fn swiglu_clamp(&self, _g: u64, _u: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: swiglu_clamp not implemented", self.name()) }
-    /// Whether `quant_f8` and `moe_f8` run (E4M3 x E5M2 cooperative matrices).
+    /// Whether `moe_f8` runs (E4M3 x E5M2 cooperative matrices). `quant_f8` runs without them on Vulkan.
     fn moe_f8_ok(&self) -> bool { false }
     /// `n` rows of `cols` floats (or halves, `f16`) to E4M3 rows (row r at q + qs r bytes): output row r from input row
     /// idx[r] (idx 0: r) at x + xs idx[r] values, scaled by a power of two that brings its largest |value| into
@@ -999,13 +1121,49 @@ pub trait Backend: Send {
     fn moe_f8_cols(&self, _tiles: u64, _n_tiles: usize, _big: bool, _rows: usize, _cols: usize, _x: u64, _xs: usize, _s: u64, _xrow: u64, _y: u64, _ys: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: moe_f8_cols not implemented", self.name())
     }
+    /// Whether `quant_i8`, `moe_i8_up` and `moe_i8_down` run: a prompt chunk's routed experts in fast mode, in 8-bit integers in place
+    /// of `quant_f8` and `moe_f8`.
+    fn moe_i8_ok(&self) -> bool { false }
+    /// `quant_f8` to int8: each row over a factor of its own that brings its largest |value| to 127, to s.
+    #[allow(clippy::too_many_arguments)]
+    fn quant_i8(&self, _x: u64, _xs: usize, _idx: u64, _cols: usize, _n: usize, _q: u64, _qs: usize, _s: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: quant_i8 not implemented", self.name())
+    }
+    /// `moe_f8` with the squared ReLU of `lim` for `moe_i8_rows` rows, tiles of up to 256 rows, or 512 with `big`: [weights, first x row (a multiple
+    /// of 16) | rows << 16 | first y row of the down << 32]: y in uint8 in tile order, `ys` bytes a row, each 64 values over a power of two of
+    /// their own, whose exponent goes to `e` (rows / 64 bytes a row). `rows` a multiple of 128.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_i8_up(&self, _tiles: u64, _n_tiles: usize, _big: bool, _rows: usize, _cols: usize, _x: u64, _xs: usize, _s: u64, _y: u64, _ys: usize, _e: u64, _lim: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: moe_i8_up not implemented", self.name())
+    }
+    /// The rows of `moe_i8_up` for tokens `idx`: from `nt` rows of `xs` bytes that `quant_i8` rounded with their factors right behind them, in tile
+    /// order (16 rows x 16 bytes), the factors to s.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_i8_rows(&self, _x: u64, _idx: u64, _q: u64, _s: u64, _xs: usize, _nt: usize, _rows: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: moe_i8_rows not implemented", self.name())
+    }
+    /// `moe_combine_seq` without a shared expert for the f16 rows of `moe_i8_down`, n a multiple of 256.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_combine_f16(&self, _x: u64, _ye: u64, _wts: u64, _inv: u64, _k: usize, _n: usize, _t: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: moe_combine_f16 not implemented", self.name())
+    }
+    /// `moe_f8_cols` for the rows and exponents `moe_i8_up` stored, y in f16 or (`y32`) f32.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_i8_down(&self, _tiles: u64, _n_tiles: usize, _big: bool, _rows: usize, _cols: usize, _x: u64, _xs: usize, _e: u64, _y: u64, _ys: usize, _y32: bool) -> anyhow::Result<()> {
+        anyhow::bail!("{}: moe_i8_down not implemented", self.name())
+    }
     /// The down side (`side` 1, an x row a pick, no activation) of `nemo_experts_1_f8_dev` for weights stored by column
     /// (`GgmlType::MXFP4Cols`), at most 4096 columns: the columns of a zero in x are not read: the
     /// same bits.
     #[allow(clippy::too_many_arguments)]
-    fn nemo_down_cols(&self, _rows: usize, _cols: usize, _tab: u64, _ids: u64, _slots: u64, _k: usize, _x: u64, _s: u64, _y: u64) -> anyhow::Result<()> {
+    fn nemo_down_cols(&self, _rows: usize, _cols: usize, _tab: u64, _ids: u64, _slots: u64, _k: usize, _nt: usize, _x: u64, _s: u64, _y: u64) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_down_cols not implemented", self.name())
     }
+    /// Whether `gemm_dense` and `gemvn` take `GgmlType::MXFP8Tiles`. `gemm_dense` multiplies in 8-bit integers, both factors rounded,
+    /// and does so for Q8_0 and BF16 with `GpuTensor::i8x` too.
+    fn mxfp8_tiles_ok(&self) -> bool { false }
+    /// The same for `GgmlType::MXFP8Cols`: `gemvn` does not read the columns whose x is zero, `gemm_dense` takes an x without a value below 0.
+    fn mxfp8_cols_ok(&self) -> bool { false }
     /// DeepSeek-V4.1 query (or de-roped output) rows for `mla_attn`: x rows (hd, `xs` apart) times `scale` into y rows
     /// (`ow` wide, `ys` apart), the last `n_rot` dims rotated in adjacent pairs by `cs` (cos, sin a pair; `inverse`
     /// de-ropes); dims hd..ow are zero but `sink + row % nh`, which is 1 (`sink` 0: none).
@@ -1639,6 +1797,10 @@ pub trait Backend: Send {
     /// The steps of the products with adapters (`GpuTensor::adapter`): `gemv`, `gemvn`, `gemvq`, `gemvq2` and `gemm_dense` add them,
     /// from x itself, also where `xq` is given; what else fuses a product with more refuses such a matrix. None: no adapters here.
     fn adapter_steps(&self) -> Option<&AdapterSteps> { None }
+    /// The products of `f` in order, the steps of their adapters together behind them: nothing in `f` may read a product's output.
+    fn adapters_after(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        match self.adapter_steps() { Some(s) => s.held(self, f), None => f() }
+    }
     /// y[t] += B z[t] for t < nt (1 to `TMAX`), B [rows][cols] in F32 with only its first `rank` columns in use, the rows of z `b.cols` floats
     /// apart. `live`: nt zeros on the device.
     #[allow(clippy::too_many_arguments)]

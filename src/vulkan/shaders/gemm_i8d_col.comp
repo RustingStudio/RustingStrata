@@ -1,0 +1,64 @@
+#version 460
+// gemm_i8d for `GgmlType::MXFP8Cols` weights (layout: gemv_f8c.comp) and an x without a value below 0: uint8, a factor a row, nothing
+// turned. A tile of W is read with the 16 rows in a piece and the K steps 256 bytes apart. A workgroup takes whole columns of a chunk, 128 positions x 256 weight rows: with half of them
+// (gemm_i8d's 256 x 128) it is 14 % slower. Subgroup: 64 x 32 of it. The workgroups are a row's halves of 256 positions, and go 12
+// abreast (half of 3072 rows) over all positions before the next 12, so that more of W is still in the cache when it is asked for again.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 512) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer UV4 { uvec4 v[]; };
+layout(push_constant) uniform P { uint64_t w; uint64_t x; F32 y; F32 xs; uint nd; uint ys; uint rows; uint nk; float sc; } p;
+const uint C = 256, BM = 128, BN = C, KS = 64, PS = KS / 4 + 4, XT = 4, WT = 2;
+shared uint xa[4096];  // x: BM * PS; at the end 256 a subgroup
+#define ACC coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<uint8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+void main() {
+    uint lin = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x, ny = gl_NumWorkGroups.y;
+    uint g0 = lin / (12 * ny) * 12, ab = min(12u, gl_NumWorkGroups.x - g0), at = lin - g0 * ny;  // the last ones may be fewer abreast
+    uint gx = g0 + at % ab, gy = at / ab;
+    uint tid = gl_LocalInvocationID.x, w = WARP, cols = p.nk * KS, n0 = (gx >> 1) * BN, m0 = gy * 256u + (gx & 1u) * BM;
+    uint xr = tid >> 2, xh = tid & 3, bm = (w >> 3) * XT * 16, bn = (w & 7) * WT * 16;
+    // Rows past the last position read it again; their results are not stored.
+    uint64_t xp = p.x + uint64_t(min(m0 + xr, p.nd - 1)) * cols + 16 * xh;
+    U32 wp = U32(p.w + uint64_t(n0) * cols + bn);
+    F32 ws = F32(p.w + uint64_t(p.rows) * cols);
+    ACC c[XT][WT];
+    [[unroll]] for (uint i = 0; i < XT; i++) [[unroll]] for (uint j = 0; j < WT; j++) c[i][j] = ACC(0);
+    uvec4 xv;
+    MB b[4][WT], bb[4][WT];
+    #define LOADX(kb) xv = UV4(xp + KS * (kb)).v[0];
+    #define LOADW(m, kb) [[unroll]] for (uint h = 0; h < 4; h++) [[unroll]] for (uint j = 0; j < WT; j++) \
+        coopMatLoad(m[h][j], wp.v, (16 * j + C * (KS * (kb) + 16 * h)) / 4, C / 4, gl_CooperativeMatrixLayoutRowMajor);
+    LOADX(0u) LOADW(b, 0u)
+    for (uint kb = 0; kb < p.nk; kb++) {
+        uint o = xr * PS + 4 * xh; xa[o] = xv.x; xa[o + 1] = xv.y; xa[o + 2] = xv.z; xa[o + 3] = xv.w;
+        barrier();
+        uint nx = min(kb + 1, p.nk - 1);
+        LOADX(nx) LOADW(bb, nx)
+        [[unroll]] for (uint h = 0; h < 4; h++) {
+            MA a[XT];
+            [[unroll]] for (uint i = 0; i < XT; i++) coopMatLoad(a[i], xa, (bm + 16 * i) * PS + 4 * h, PS, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint i = 0; i < XT; i++) [[unroll]] for (uint j = 0; j < WT; j++) c[i][j] = coopMatMulAdd(a[i], b[h][j], c[i][j]);
+        }
+        barrier();
+        b = bb;
+    }
+    // Each 16 x 16 sum through the subgroup's 1 KB of the (now free) x buffer, then 8 adjacent floats of a row at once.
+    uint lane = LANE, rr = lane >> 1, cc = 8 * (lane & 1), so = w * 256;
+    [[unroll]] for (uint i = 0; i < XT; i++) [[unroll]] for (uint j = 0; j < WT; j++) {
+        coopMatStore(c[i][j], xa, so, 16, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared(); subgroupBarrier();
+        uint r = m0 + bm + 16 * i + rr, n = n0 + bn + 16 * j + cc;
+        float v[8];
+        [[unroll]] for (uint q = 0; q < 8; q++) v[q] = float(int(xa[so + rr * 16 + cc + q]));
+        subgroupBarrier();
+        if (r >= p.nd) continue;
+        float s = p.xs.v[r] * p.sc;
+        [[unroll]] for (uint q = 0; q < 8; q++) v[q] *= s * ws.v[n + q];
+        UV4 yp = UV4(uint64_t(p.y) + 4 * (uint64_t(r) * p.ys + n));
+        yp.v[0] = floatBitsToUint(vec4(v[0], v[1], v[2], v[3])); yp.v[1] = floatBitsToUint(vec4(v[4], v[5], v[6], v[7]));
+    }
+}

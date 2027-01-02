@@ -1,0 +1,17 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_KHR_memory_scope_semantics : require
+// Changed entries of NemoChonk's expert tables, from the mailbox: 8 words each from `at` on: the entry's word in `tab` (two addresses), the
+// word of its resident flag, the up and the down matrix's address, the flag.
+layout(local_size_x = 64) in;
+#include "common.glsl"
+#include "mailbox.glsl"
+layout(push_constant) uniform P { MB mb; U32 tab; uint at; uint n; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) return;
+    uint w[7], a = p.at + 8 * i;
+    [[unroll]] for (uint j = 0; j < 7; j++) w[j] = p.mb.v[a + j];
+    [[unroll]] for (uint j = 0; j < 4; j++) p.tab.v[w[0] + j] = w[2 + j];
+    p.tab.v[w[1]] = w[6];
+}

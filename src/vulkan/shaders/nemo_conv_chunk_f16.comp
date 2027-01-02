@@ -1,0 +1,59 @@
+#version 460
+#pragma use_vulkan_memory_model
+layout(local_size_x = 128) in;
+#include "common.glsl"
+// nemo_conv_chunk and nemo_conv_state with the chunk's rows as halves; the state stays floats.
+// NemoChonk recurrent layer, a chunk of nt tokens, step 1: the causal conv (4 taps) and SiLU over [3 state rows, the
+// chunk's rows], then the l2 norm of the first `nn` groups of 128 channels (q, then the r updates of k), as nemo_gdp
+// does for one token: x / sqrt(sum x^2 + 1e-6). qkv and y are [nt][ch], ch a multiple of 128; the state is [3][ch], oldest row first.
+// mode 0: y = conv(qkv). Workgroup (x, y) = channels 128 * x .., tokens 16 * y .., so that each input is read once, not for 4 tokens. Reads the state only.
+// mode 1: the state becomes the last three input rows. Run after mode 0; workgroup x = channels.
+layout(push_constant) uniform P { F32 qkv; F32 state; F32 w; F32 y; uint ch; uint nt; uint nn; uint mode; } p;
+shared vec4 sums[16], norms[4];
+#define QV(i) U16_TO_F32(U16(uint64_t(p.qkv)).v[i])
+float inp(uint i, uint c) { return i < 3 ? p.state.v[i * p.ch + c] : QV((i - 3) * p.ch + c); }
+float sqr(float a) { return uintBitsToFloat(floatBitsToUint(a * a) ^ p.mode); }  // mode is 0 here, which the compiler cannot know: never fused
+void main() {
+    uint c = gl_GlobalInvocationID.x, ch = p.ch;
+    if (p.mode == 1) {
+        if (c >= ch) return;
+        float a = inp(p.nt, c), b = inp(p.nt + 1, c), d = inp(p.nt + 2, c);
+        p.state.v[c] = a; p.state.v[ch + c] = b; p.state.v[2 * ch + c] = d;
+        return;
+    }
+    // All inputs first. The 16 tokens' sums are folded together in block_sum's order (16 shuffles for 80), and each norm is taken once, a token a lane.
+    {
+        uint b = gl_WorkGroupID.y * 16;
+// A row's address once for all lanes; a lane adds its channel.
+#define ROWQ(t) U16_TO_F32(U16(uint64_t(p.qkv) + uint64_t(t) * (2 * ch) + uint64_t(2 * c)).v[0])
+        float w[4], x[19], v[16];
+        [[unroll]] for (uint k = 0; k < 4; k++) w[k] = p.w.v[c * 4 + k];
+        if (b == 0) { [[unroll]] for (uint k = 0; k < 3; k++) x[k] = p.state.v[k * ch + c]; } else { [[unroll]] for (uint k = 0; k < 3; k++) x[k] = ROWQ(b + k - 3); }
+        [[unroll]] for (uint k = 3; k < 19; k++) x[k] = ROWQ(min(b + k - 3, p.nt - 1));
+        [[unroll]] for (uint t = 0; t < 16; t++) {
+            float acc = 0.0;
+            acc += w[0] * x[t]; acc += w[1] * x[t + 1]; acc += w[2] * x[t + 2]; acc += w[3] * x[t + 3];
+            v[t] = silu(acc);
+        }
+        if (gl_WorkGroupID.x < p.nn) {
+            float f[16];
+            [[unroll]] for (uint t = 0; t < 16; t++) f[t] = sqr(v[t]);
+            uint l = gl_SubgroupInvocationID;
+            // Lanes with bit 2 n set keep the upper n of the 2 n sums left.
+            [[unroll]] for (uint n = 8; n > 0; n >>= 1) {
+                bool hi = (l & (2 * n)) != 0;
+                [[unroll]] for (uint t = 0; t < n; t++) { float keep = hi ? f[t + n] : f[t], give = hi ? f[t] : f[t + n]; f[t] = keep + subgroupShuffleXor(give, 2 * n); }
+            }
+            float one = f[0] + subgroupShuffleXor(f[0], 1);
+            uint tk = l >> 1;  // bits 16, 8, 4, 2 of the lane: the token
+            if ((l & 1) == 0) sums[tk][gl_SubgroupID] = one;
+            barrier();
+            if ((l & 1) == 0 && (tk & 3) == gl_SubgroupID) { vec4 a = sums[tk]; norms[tk >> 2][tk & 3] = fdiv(1.0, sqrt_(((a.x + a.z) + (a.y + a.w)) + 1e-6)); }
+            barrier();
+            [[unroll]] for (uint i = 0; i < 4; i++) { vec4 a = norms[i]; [[unroll]] for (uint k = 0; k < 4; k++) v[4 * i + k] *= a[k]; }
+        }
+        [[unroll]] for (uint t = 0; t < 16; t++) if (b + t < p.nt) {
+            F32(uint64_t(p.y) + uint64_t(b + t) * (4 * ch) + uint64_t(4 * c)).v[0] = v[t];
+        }
+    }
+}

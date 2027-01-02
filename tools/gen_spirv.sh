@@ -21,3 +21,4 @@ for n in attn_decode attn_decode_llama attn_prefill_dp attn_prefill_gather attn_
     "$glslc" --target-env=vulkan1.3 -O -DNO_FP16 $extra -o "$out/${n}_nofp16.spv" "$n.comp"
 done
 "$glslc" --target-env=vulkan1.3 -O -DF16_ACC -o "$out/gemm_f_mm_f16.spv" gemm_f_mm.comp
+"$glslc" --target-env=vulkan1.3 -O -DSOFT -o "$out/quant_f8_soft.spv" quant_f8.comp

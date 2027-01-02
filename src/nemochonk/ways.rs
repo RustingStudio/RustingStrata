@@ -68,7 +68,8 @@ impl Ways {
     pub fn plan(&self, nt: usize, off: usize, lent: bool) -> Plan {
         if self.rate == 0.0 { return Plan::default(); }
         let n = (nt as f64).sqrt();
-        let ahead = self.ahead * (self.sweep / self.rate).max(compute(nt)) + if lent { 0.0 } else { self.loan };
+        // A loan's first chunk may have copied experts that stayed: what is left is what goes ahead.
+        let ahead = self.ahead * (if lent { off as f64 } else { self.sweep } / self.rate).max(compute(nt)) + if lent { 0.0 } else { self.loan };
         let cpu = if lent { 0.0 } else { (self.cpu / n).min(0.75) };
         let after = self.after * (compute(nt) + (1.0 - (-self.need * n).exp()) * (1.0 - cpu) * off as f64 / self.rate);
         Plan { routed: after < ahead, after, ahead }
@@ -156,6 +157,14 @@ mod tests {
         for nt in [50, 100, 200, 500, 1000] { assert!(routed(&w, nt), "{nt}"); }
         assert!(w.plan(100, OFF * EXPERT, true).routed, "the short end of a long prompt");
         for nt in [4096, 8192] { assert!(!routed(&w, nt) && !w.plan(nt, OFF * EXPERT, true).routed, "{nt}"); }
+    }
+
+    /// A loan whose first chunk copied more than the later ones have to: the choice is the same as if it had copied as much as they do.
+    #[test]
+    fn experts_that_stayed_count_for_neither_way() {
+        let w = warm();
+        let left = Ways { sweep: 0.5 * w.sweep, ..w.clone() };
+        for nt in [100, 1000, 2000, 4096] { assert_eq!(w.plan(nt, OFF * EXPERT / 2, true), left.plan(nt, OFF * EXPERT / 2, true), "{nt}"); }
     }
 
     /// The way after the routing takes three times the computed time: the choice turns after a few chunks, not after one,

@@ -92,6 +92,10 @@ impl Adapter {
     /// Whether the factors are of a `rows` x `cols` matrix.
     pub fn fits(&self, rows: usize, cols: usize) -> bool { (self.b.rows, self.a.w.cols) == (rows, cols) }
 
+    /// Where A [rank][cols] and B [rows][the floats from one row to the next] lie, both F32, the rank, that stride, and the factor of B A: for a backend that
+    /// adds B A to a copy of the weights instead of a step behind the product.
+    pub fn factors(&self) -> (u64, u64, usize, usize, f32) { (self.a.w.ptr, self.b.ptr, self.a.w.rows, self.b.cols, self.b.scale) }
+
     /// The factors of matrices of (rows, cols) in one allocation (HIP rounds each up to 2 MiB). Returns them in order and its bytes.
     pub fn upload(be: &dyn Backend, list: &[(usize, usize, &Factors)]) -> anyhow::Result<(Vec<Arc<Adapter>>, usize)> {
         ensure!(be.adapter_steps().is_some(), "the {} backend runs no LoRA adapters", be.name());
@@ -135,7 +139,7 @@ impl Adapter {
 struct Step { f: Arc<Adapter>, x: u64, xs: usize, y: u64, ys: usize, nt: usize }
 
 /// The steps of a backend's products with adapters. A product outside a group is followed by its step at once; in a group (`held`:
-/// `Backend::batch`, whose launches have no order among them) they come together behind it, every A x first, once where matrices share A
+/// `Backend::batch`, whose launches have no order among them, and `Backend::adapters_after`) they come together behind it, every A x first, once where matrices share A
 /// and x, then every B. `z`: the places for A x of more rows, by rank, so that those of one rank never write the padding of another.
 #[derive(Default)]
 pub struct AdapterSteps { held: AtomicUsize, todo: Mutex<Vec<Step>>, z: Mutex<HashMap<usize, Buf>>, gated: Mutex<Vec<(u64, u64, usize)>>, up: Mutex<Option<Buf>> }

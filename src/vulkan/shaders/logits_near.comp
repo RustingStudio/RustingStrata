@@ -1,0 +1,35 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// The logits within `range` of the best: how many into o[0], then up to CAP pairs (value bits, index) in no order. NaN counts as absent.
+// FINAL = false: grid = PARTS; the best of each workgroup's share into `part`. FINAL = true: grid = PARTS; every share again against the best of all.
+layout(constant_id = 1) const bool FINAL = false;
+const uint PARTS = 64, CAP = 256;
+layout(push_constant) uniform P { F32 x; F32 part; U32 o; uint n; float range; } p;
+const float NONE = -1.0 / 0.0;
+shared float sv[8];
+void main() {
+    uint t = gl_LocalInvocationID.x, first = gl_WorkGroupID.x * 256 + t;
+    if (!FINAL) {
+        float b = NONE;
+        for (uint i = first; i < p.n; i += 256 * PARTS) { float v = p.x.v[i]; if (!isnan(v)) b = max(b, v); }
+        b = warp_max(b);
+        if (LANE == 0) sv[WARP] = b;
+        barrier();
+        if (t == 0) {
+            for (uint w = 1; w < 8; w++) b = max(b, sv[w]);
+            p.part.v[gl_WorkGroupID.x] = b;
+            if (gl_WorkGroupID.x == 0) p.o.v[0] = 0;
+        }
+        return;
+    }
+    float b = max(p.part.v[LANE], p.part.v[LANE + 32]);
+    float lo = warp_max(b) - p.range;
+    for (uint i = first; i < p.n; i += 256 * PARTS) {
+        float v = p.x.v[i];
+        if (v >= lo) {
+            uint at = atomicAdd(p.o.v[0], 1u);
+            if (at < CAP) { p.o.v[1 + 2 * at] = floatBitsToUint(v); p.o.v[2 + 2 * at] = i; }
+        }
+    }
+}

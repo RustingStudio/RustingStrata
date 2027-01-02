@@ -1,0 +1,15 @@
+#version 460
+// A unit's rows of x for `moe_i8_up` from the tokens' rows `quant_i8` rounded (768 bytes each, the nt factors behind them): row r is token idx[r]'s, in tile
+// order (16 rows x 16 bytes), its factor to s[r]. Groups: [rows / 16].
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer UV4 { uvec4 v[]; };
+layout(push_constant) uniform P { uint64_t x; U32 idx; UV4 q; U32 s; uint xs; uint nt; uint rows; } p;
+void main() {
+    uint b = gl_WorkGroupID.x, r = gl_LocalInvocationID.x & 15, c0 = gl_LocalInvocationID.x >> 4;
+    if (16 * b + r >= p.rows) return;
+    uint t = p.idx.v[16 * b + r];
+    uvec4 v[3]; [[unroll]] for (uint i = 0; i < 3; i++) v[i] = UV4(p.x + uint64_t(t * p.xs + 16 * (c0 + 16 * i))).v[0];
+    if (c0 == 0) p.s.v[16 * b + r] = U32(p.x + uint64_t(p.nt) * p.xs + uint64_t(4 * t)).v[0];
+    [[unroll]] for (uint i = 0; i < 3; i++) p.q.v[b * p.xs + 16 * (c0 + 16 * i) + r] = v[i];
+}

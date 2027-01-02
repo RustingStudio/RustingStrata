@@ -1,0 +1,81 @@
+#version 460
+// `dense_i8` of a matrix with a LoRA adapter: W + ls B A to int8 (dense_lora.glsl), in the same layout. A block of 1024 columns at a time, whose B A the workgroup has in
+// shared memory; twice, for the largest values and to round. The values are the real ones here, the scale of a MXFP8 row in them.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define LORA uint64_t la; uint64_t lb; uint rank; uint bs; float ls;
+#define TILES 8
+#include "dense_i8.glsl"
+#include "dense_lora.glsl"
+void main() {
+    uint tid = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID, w = gl_SubgroupID, r0 = 16 * gl_WorkGroupID.x, rb = SRC == BF16 ? 2 * p.cols : p.cols / 32 * 34;
+    F32 so = F32(p.q + uint64_t(p.rows) * p.cols);
+    uint64_t wr = p.w + uint64_t(r0) * rb;
+    lora_table();
+    barrier();
+    if (BYCOL == 1) {
+        uint64_t o = uint64_t(r0 & ~255u) * p.cols + (r0 & 255u);
+        vec4 m[4], s[4], t[4][4];
+        [[unroll]] for (uint i = 0; i < 4; i++) { m[i] = vec4(0.0); [[unroll]] for (uint k = 0; k < 4; k++) s[i][k] = scale(r0 + 4 * i + k); }
+        for (uint pass = 0; pass < 2; pass++) {
+            for (uint b = 0; b < (p.cols + 1023) / 1024; b++) {
+                lora(r0, 1024 * b);
+                barrier();
+                uint g = 256 * b + tid;
+                if (g < p.cols / 4) {
+                    load(wr, o, rb, g, t);
+                    [[unroll]] for (uint c = 0; c < 4; c++) {
+                        uvec4 u;
+                        uint d = 8 * (4 * tid + c);
+                        [[unroll]] for (uint i = 0; i < 4; i++) {
+                            vec4 v = t[c][i] * s[i] + p.ls * vec4(unpackHalf2x16(dd[d + 2 * i]), unpackHalf2x16(dd[d + 2 * i + 1]));
+                            if (pass == 0) m[i] = max(m[i], abs(v)); else u[i] = pack32(i8vec4(roundEven(v * m[i])));
+                        }
+                        if (pass == 1) UV4(p.q + o + 256 * (4 * g + c)).v[0] = u;
+                    }
+                }
+                barrier();
+            }
+            if (pass == 1) break;
+            [[unroll]] for (uint i = 0; i < 4; i++) { m[i] = subgroupMax(m[i]); if (lane == 0) [[unroll]] for (uint k = 0; k < 4; k++) red[16 * w + 4 * i + k] = m[i][k]; }
+            barrier();
+            [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint k = 0; k < 4; k++) {
+                float a = 0.0;
+                for (uint g = 0; g < gl_NumSubgroups; g++) a = max(a, red[16 * g + 4 * i + k]);
+                if (tid == 0) so.v[r0 + 4 * i + k] = a / 127.0;
+                m[i][k] = a > 0.0 ? 127.0 / a : 0.0;
+            }
+        }
+        return;
+    }
+    float m[2] = {0.0, 0.0}, s[2] = {scale(r0 + w), scale(r0 + w + 8)};
+    for (uint pass = 0; pass < 2; pass++) {
+        for (uint b = 0; b < p.cols / 1024; b++) {
+            lora(r0, 1024 * b);
+            barrier();
+            [[unroll]] for (uint h = 0; h < 2; h++) {
+                uint r = w + 8 * h;
+                uint64_t o = uint64_t(r0) * p.cols + 512 * lane + 16 * r + 16384 * b, a = wr + r * rb;
+                vec4 v[8];
+                if (SRC == MXFP8) {
+                    UV4 d = UV4(p.w + o);
+                    uvec4 u[2];
+                    u[0] = d.v[0]; u[1] = d.v[16];
+                    [[unroll]] for (uint i = 0; i < 8; i++) v[i] = e4m3(u[i >> 2][i & 3]);
+                } else [[unroll]] for (uint i = 0; i < 8; i++) v[i] = four(a, 256 * b + 8 * lane + i);
+                [[unroll]] for (uint i = 0; i < 8; i++) { uint c = 32 * lane + 4 * i; v[i] = v[i] * s[h] + p.ls * vec4(lora_at(r, c), lora_at(r, c + 1), lora_at(r, c + 2), lora_at(r, c + 3)); }
+                hadamard(v);
+                if (pass == 0) [[unroll]] for (uint i = 0; i < 8; i++) m[h] = max(m[h], top(v[i]));
+                else {
+                    uvec4 u[2];
+                    [[unroll]] for (uint i = 0; i < 8; i++) u[i >> 2][i & 3] = pack32(i8vec4(roundEven(v[i] * m[h])));
+                    UV4 d = UV4(p.q + o);
+                    d.v[0] = u[0]; d.v[16] = u[1];
+                }
+            }
+            barrier();
+        }
+        if (pass == 0) [[unroll]] for (uint h = 0; h < 2; h++) { m[h] = subgroupMax(m[h]); if (lane == 0) so.v[r0 + w + 8 * h] = m[h] / (127.0 * 1024.0); m[h] = m[h] > 0.0 ? 127.0 / m[h] : 0.0; }
+    }
+}

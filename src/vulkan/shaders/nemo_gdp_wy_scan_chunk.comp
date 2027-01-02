@@ -1,0 +1,85 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+layout(local_size_x = 128) in;
+#include "common.glsl"
+// NemoChonk recurrent layer, a prompt chunk in blocks of 16 tokens, step 2: 16 value rows of one head go through the blocks of
+// nemo_gdp_wy_prep, which has the formulas and the layout of ws. o [nt][h * 64] gets the gated reads (gt: the raw gate); the RMS norm
+// is nemo_gdp_norm's. Workgroup (head, 16 value rows). The state stays in f32 accumulators, 32 keys a subgroup; the products read it,
+// U and the block's matrices as f16.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer R4 { uvec4 v[]; };
+layout(push_constant) uniform P { U32 ws; F32 gt; F32 state; F32 o; uint h; uint nt; } p;
+const uint DK = 128, DV = 64, B = 16, M = 48, WSW = 9220;
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MC coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+// Both by columns, so that a lane loads 4 or 8 values at once; a column padded against bank conflicts.
+const uint SL = DK / 8 + 1, UL = M / 8 + 1;
+shared uvec4 sh[2][16 * SL];    // S^T [128 keys][16 values] as halves, before the block and after it in turns
+shared uvec4 uh[2][16 * UL];    // U [48][16] as halves, in turns too
+shared vec4 ds[64];             // the block's outputs
+// The address of a block a subgroup, the same offsets in it for all: no 64-bit sums a lane.
+#define AT(o) R4(uint64_t(p.ws) + 4ul * uint64_t(ws + (o))).v
+void main() {
+    uint tid = gl_LocalInvocationID.x, w = WARP, l = tid % 32u, h = p.h, hd = gl_WorkGroupID.x, v0 = gl_WorkGroupID.y * 16u;
+    uint nb = (p.nt + B - 1u) / B, s0 = (hd * DV + v0) * DK;
+    ACC st[2];
+    [[unroll]] for (uint m = 0; m < 2u; m++) {
+        coopMatLoad(st[m], p.state.v, s0 + 32u * w + 16u * m, DK, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatStore(MC(st[m]), sh[0], 4u * w + 2u * m, SL, gl_CooperativeMatrixLayoutColumnMajor);
+    }
+    barrier();
+    // A block's matrices are loaded while the block before it is computed.
+    MA wa[2][8], ka[2][2][3]; MC xu[2]; vec4 gs[2][2]; float gg[2];
+#define LOAD(blk, z) { \
+        uint b_ = min(blk, nb - 1u), ws = (b_ * h + hd) * WSW; \
+        [[unroll]] for (uint k = 0; k < 8u; k++) coopMatLoad(wa[z][k], AT(16u * k * 32u + 8u * w), 0, 8u, gl_CooperativeMatrixLayoutColumnMajor); \
+        coopMatLoad(xu[z], AT((2u * M + B) * DK / 2u + v0 * 32u + 8u * w), 0, 8u, gl_CooperativeMatrixLayoutColumnMajor); \
+        if (w == 3u) [[unroll]] for (uint e = 0; e < 2u; e++) { \
+            uint i = l + 32u * e; \
+            F32 q = F32(uint64_t(p.gt) + 4ul * uint64_t((b_ * B * h + hd) * DV + v0)); uint o = (min(i / 4u, p.nt - 1u - b_ * B) * h) * DV + 4u * (i % 4u); \
+            gs[z][e] = vec4(q.v[o], q.v[o + 1u], q.v[o + 2u], q.v[o + 3u]); \
+        } \
+        gg[z] = uintBitsToFloat(p.ws.v[ws + WSW - 4u]); \
+        [[unroll]] for (uint m = 0; m < 2u; m++) [[unroll]] for (uint k = 0; k < 3u; k++) \
+            coopMatLoad(ka[z][m][k], AT((M + B) * DK / 2u + 16u * k * DK / 2u + (32u * w + 16u * m) / 2u), 0, DK / 8u, gl_CooperativeMatrixLayoutColumnMajor); \
+    }
+#define STEP(blk, z) { \
+        uint t0 = (blk) * B, tc = min(B, p.nt - t0); \
+        ACC d = ACC(0.0); \
+        [[unroll]] for (uint k = 0; k < 8u; k++) { \
+            MB mb; coopMatLoad(mb, sh[z], 2u * k, SL, gl_CooperativeMatrixLayoutColumnMajor); \
+            d = coopMatMulAdd(wa[z][k], mb, d); \
+        } \
+        if (w < 3u) coopMatStore(MC(ACC(xu[z]) - d), uh[z], 2u * w, UL, gl_CooperativeMatrixLayoutColumnMajor); \
+        else { \
+            coopMatStore(d - ACC(xu[z]), ds, 0u, 4u, gl_CooperativeMatrixLayoutRowMajor); \
+            subgroupMemoryBarrierShared(); subgroupBarrier(); \
+            F32 q = F32(uint64_t(p.o) + 4ul * uint64_t((t0 * h + hd) * DV + v0)); \
+            [[unroll]] for (uint e = 0; e < 2u; e++) { \
+                uint i = l + 32u * e, r = i / 4u, o = r * h * DV + 4u * (i % 4u); \
+                vec4 x = ds[i]; \
+                if (r < tc) [[unroll]] for (uint k = 0; k < 4u; k++) q.v[o + k] = x[k] * silu(gs[z][e][k]); \
+            } \
+        } \
+        barrier(); \
+        [[unroll]] for (uint m = 0; m < 2u; m++) { \
+            st[m] = st[m] * gg[z]; \
+            [[unroll]] for (uint k = 0; k < 3u; k++) { \
+                MB mb; coopMatLoad(mb, uh[z], 2u * k, UL, gl_CooperativeMatrixLayoutColumnMajor); \
+                st[m] = coopMatMulAdd(ka[z][m][k], mb, st[m]); \
+            } \
+            coopMatStore(MC(st[m]), sh[1 - z], 4u * w + 2u * m, SL, gl_CooperativeMatrixLayoutColumnMajor); \
+        } \
+        barrier(); \
+    }
+    LOAD(0u, 0)
+    for (uint b = 0; b < nb; b += 2u) {
+        LOAD(b + 1u, 1)
+        STEP(b, 0)
+        LOAD(b + 2u, 0)
+        if (b + 1u < nb) STEP(b + 1u, 1)
+    }
+    [[unroll]] for (uint m = 0; m < 2u; m++) coopMatStore(st[m], p.state.v, s0 + 32u * w + 16u * m, DK, gl_CooperativeMatrixLayoutColumnMajor);
+}

@@ -111,14 +111,15 @@ fn graph_records_once_and_replays() {
 fn host_mailbox_is_shared_with_kernels() {
     for (bk, g) in common::backends() {
         eprintln!("backend {bk}");
-        let (mb, host) = g.host_mailbox(4).unwrap();
         let ones = g.zeros::<f32>(4).unwrap();
         g.put(&[1.0f32; 4], &ones, 0).unwrap();
-        unsafe { host.cast::<f32>().write_volatile(2.0) };
-        g.add(mb.addr(), ones.addr(), 4).unwrap(); // the kernel reads and writes host memory
-        g.sync().unwrap();
-        let got: Vec<f32> = (0..4).map(|i| unsafe { host.cast::<f32>().add(i).read_volatile() }).collect();
-        assert_eq!(got, [3.0, 1.0, 1.0, 1.0]);
+        for (mb, host) in [g.host_mailbox(4).unwrap(), g.host_mailbox_read(4).unwrap()] {
+            unsafe { host.cast::<f32>().write_volatile(2.0) };
+            g.add(mb.addr(), ones.addr(), 4).unwrap(); // the kernel reads and writes host memory
+            g.sync().unwrap();
+            let got: Vec<f32> = (0..4).map(|i| unsafe { host.cast::<f32>().add(i).read_volatile() }).collect();
+            assert_eq!(got, [3.0, 1.0, 1.0, 1.0]);
+        }
     }
 }
 
@@ -135,8 +136,8 @@ fn shared_memory_matches_the_committed_spirv() {
     assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes("gemmi", &q2k, 0).unwrap(), 49152, "gemmi with Q2_K");
     assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes("gemmi_16", &q2k, 0).unwrap(), 40960, "gemmi_16 with Q2_K");
     assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes("gemmi_s_16", &q2k, 0).unwrap(), 20992, "gemmi_s_16 with Q2_K");
-    // NemoChonk's 8-bit float expert GEMM: the larger, with 256-row tiles, is what `moe_f8_ok` asks of the device.
-    for (name, bytes) in [("moe_f8", 31876), ("moe_f8_256", 52868)] {
+    // NemoChonk's 8-bit float expert GEMM: the larger, with 256-row tiles, is what `moe_f8_ok` asks of the device; of the int8 ones the down with 512-row tiles.
+    for (name, bytes) in [("moe_f8", 31876), ("moe_f8_256", 52868), ("moe_i8_up", 29184), ("moe_i8_up_512", 48640), ("moe_i8_down", 29696), ("moe_i8_down_512", 49152)] {
         assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes(name, &[], 0).unwrap(), bytes, "{name}");
     }
 }

@@ -17,10 +17,33 @@ rustingstrata serve --model MODEL.gguf --lora ADAPTER.gguf:0.8 --ctx 32768
 - It works on the CPU and the GPU (CUDA, Vulkan, HIP and Metal), in `generate`, `chat`, `serve`, `bench`, `perplexity` and `score`.
   `calibrate` accepts the flag and ignores it.
 - Windows paths with a drive letter (`C:\adapters\a.gguf`) work with and without a scale.
-- Only the Qwen-family models take adapters: `qwen3`, `qwen3moe`, `qwen3next`, `qwen35`, `qwen35moe`, `qwen4exp`.
+- The Qwen-family models take adapters: `qwen3`, `qwen3moe`, `qwen3next`, `qwen35`, `qwen35moe`, `qwen4exp`. So does
+  `nemochonk` ([below](#nemochonk)).
   `gemma4`, `glm5-next`, `deepseek41`, `hy_v4_flash`, `kolibri1`, `gigachat4`, `inkling2_loop`, `inkling2` and `raon1`
   do not apply `--lora`: the run warns and goes on without it. To use an adapter with them, merge it into the model
   first with llama.cpp's `llama-export-lora`.
+
+## NemoChonk
+
+`nemochonk` adds the adapter at run time, y = W x + m B (A x), and leaves the weights as they are. It does so at every product
+with an adapted matrix, on CUDA, Vulkan, HIP and the CPU, with and without `STRATA_NEMO_FAST=1`, and also for matrices that
+stay in host RAM. Vulkan's kernels for long prompts on RDNA 4 copy the weights into another format for every chunk, and there
+m B A goes into that copy.
+
+```bash
+rustingstrata serve --model NEMOCHONK.gguf --gpu --lora ADAPTER.gguf:1.0
+```
+
+- Every dense matrix can be a target: the projections of recurrent and attention blocks, the indexer's, the dense FFN, the router,
+  the latent projections, the shared expert and the output head. The routed experts, the token embedding and the
+  MTP head cannot.
+- A target the model does not have or that is not of its shape, or anything in the file beside A and B (DoRA), stops the load with an
+  error. No target is left out.
+- Several adapters add up. Strength 0 gives the replies of the model without an adapter.
+- The factors stay in VRAM as F32, with the rank rounded up to 64, and the expert cache gets that much less. The load prints the
+  size.
+- `tools/convert_nemochonk_lora.py ADAPTER_DIR MODEL.gguf OUT.gguf` converts a PEFT adapter, with the checkpoint's names or those of
+  transformers, rsLoRA included.
 
 ## Adapter format
 
@@ -31,7 +54,7 @@ and an optional `adapter.lora.alpha`. The adapter must be made for the same base
 W' = W + m * B * A      m = scale * alpha / rank, or scale when the adapter has no alpha
 ```
 
-These lines on stderr mean a target is left out:
+With the Qwen-family models these lines on stderr mean a target is left out:
 
 ```
 lora: target NAME not found, skipping
@@ -43,6 +66,8 @@ The last line is for per-expert tensors other than `blk.N.ffn_down_exps.weight`,
 slice for that tensor is applied to every expert.
 
 ## Cost and limits
+
+For the Qwen-family models:
 
 - With `--fast-cpu` an adapter costs almost nothing.
 - With `--gpu` on CUDA, Vulkan and HIP an adapter is added at run time and the matrix keeps its quantization. The load

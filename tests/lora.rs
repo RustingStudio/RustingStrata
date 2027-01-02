@@ -26,6 +26,8 @@ fn matrix(ty: GgmlType, rows: usize, cols: usize, seed: u64) -> Vec<u8> {
         }).collect(),
         // Blocks of a power of two and 32 E4M3 values of 1/8 to 2.
         GgmlType::MXFP8 => v.chunks_exact(32).flat_map(|b| std::iter::once(122u8).chain(b.iter().map(|v| 32 + (v.abs() * 319.0) as u8 | ((*v < 0.0) as u8) << 7)).collect::<Vec<_>>()).collect(),
+        // 256 values in 192 bytes of codes, 16 scales, an f16 scale.
+        GgmlType::Q6K => v.chunks_exact(256).flat_map(|b| b.iter().take(192).map(|v| (v.to_bits() >> 9) as u8).chain([32u8; 16]).chain(half::f16::from_f32(1e-4).to_le_bytes()).collect::<Vec<_>>()).collect(),
         _ => unreachable!(),
     }
 }
@@ -144,7 +146,43 @@ fn products_add_the_adapter() {
     }
 }
 
-/// In a batch the steps come behind all the products: two matrices share A and x, and the A of the first also
+/// The MXFP8 matrices that Vulkan's fast mode stores as tiles or by column have GEMVs and a GEMM of their own, and so has
+/// the prompt's GEMM of a Q8_0 or BF16 matrix with `GpuTensor::i8x`.
+#[test]
+fn products_of_tiles_and_columns_add_the_adapter() {
+    let _gpu = common::gpu_lock();
+    let (rows, cols) = (256, 4096);
+    for (name, g) in backends() {
+        let g = &*g;
+        for (ty, i8x) in [(GgmlType::MXFP8Tiles, None), (GgmlType::MXFP8Cols, None), (GgmlType::Q8_0, Some(false)), (GgmlType::Q8_0, Some(true)), (GgmlType::BF16, Some(false)), (GgmlType::BF16, Some(true))] {
+            let by_col = i8x.unwrap_or(ty == GgmlType::MXFP8Cols);
+            if !(if by_col { g.mxfp8_cols_ok() } else { g.mxfp8_tiles_ok() }) { eprintln!("SKIP: {name} has no kernels for {ty:?}, i8x {i8x:?}"); continue; }
+            let data = if i8x.is_some() {
+                matrix(ty, rows, cols, 50)
+            } else {
+                let mut t = rusting_strata::quant::mxfp8_tiles(&matrix(GgmlType::MXFP8, rows, cols, 50), rows, cols);
+                if by_col { rusting_strata::quant::mxfp8_cols(&mut t, rows, cols); }
+                t
+            };
+            let f = Factors::new(5, rnd(5 * cols, 11, 3.0), rnd(rows * 5, 12, 2e-3)).unwrap();
+            let mut plain = g.upload(&Tensor { ty, cols, rows, data: &data, scale: 1.0 }).unwrap();
+            plain.i8x = i8x;
+            let w = plain.clone().with_adapter(Adapter::upload(g, &[(rows, cols, &f)]).unwrap().0.pop());
+            for n in [1, TMAX, 300] {
+                let xv = rnd(n * cols, 3, 1.0);
+                let x = up(g, &xv);
+                let out = |w: &GpuTensor| {
+                    let y = sevens(g, n, rows);
+                    if n <= TMAX { g.gemvn(w, x.addr(), cols, y.addr(), rows, n).unwrap() } else { g.gemm_dense(w, n, x.addr(), cols, y.addr(), rows, 0).unwrap() }
+                    down::<f32>(g, &y)
+                };
+                check(&format!("{name} {ty:?}, i8x {i8x:?}: {n} rows"), 1.0, &f, rows, &xv, cols, cols, &out(&w), &out(&plain), rows);
+            }
+        }
+    }
+}
+
+/// In a batch and in `adapters_after` the steps come behind all the products: two matrices share A and x, and the A of the first also
 /// has another input, which needs its own A x. A recorded graph replays them.
 #[test]
 fn grouped_products_add_their_adapters() {
@@ -166,6 +204,8 @@ fn grouped_products_add_their_adapters() {
                 match how {
                     0 => f().unwrap(),
                     1 => g.batch(&mut f).unwrap(),
+                    2 => g.adapters_after(&mut f).unwrap(),
+                    3 => g.adapters_after(&mut || g.batch(&mut f)).unwrap(),
                     _ => {
                         for _ in 0..2 {
                             for y in &ys { g.put(&vec![0f32; y.len() / 4], y, 0).unwrap(); }
@@ -178,7 +218,7 @@ fn grouped_products_add_their_adapters() {
                 ys.iter().map(|y| down::<f32>(g, y)).collect()
             };
             let want = run(&plain, 0);
-            for how in 0..if nt <= 4 { 3 } else { 2 } {
+            for how in 0..if nt <= 4 { 5 } else { 4 } {
                 let got = run(&c.w, how);
                 for (j, &(i, _, x)) in jobs.iter().enumerate() {
                     check(&format!("{name}, {nt} rows, way {how}, product {j}"), 1.0, &c.f[i], rows[i], x, cols, cols, &got[j], &want[j], rows[i]);
@@ -212,5 +252,131 @@ fn fused_products_refuse_an_adapter() {
         }
         assert!(!g.hc_up_mix_q(&c.w[0], x.addr(), x.addr(), y.addr(), cols, 4, 1, z.addr()).unwrap(), "{name}: the mix in the GEMV");
         assert!(down::<f32>(g, &y).iter().chain(&down::<f32>(g, &z)).all(|v| *v == 7.0), "{name}: something ran");
+    }
+}
+
+/// The kernels of a prompt chunk in fast mode (`Backend::set_chunk_kernels`) multiply with weights that took the adapter when they were turned for it: they are as
+/// far from W x + B (A x) on the CPU as the same kernels are with W + B A for their weights, for every format and with rows of floats and of halves.
+#[test]
+fn prompt_kernels_take_the_adapter_into_the_weights() {
+    use rusting_strata::vulkan::nemo_chunk::{HALF_X, HALF_Y, KEEP_W};
+    use rayon::prelude::*;
+    let _gpu = common::gpu_lock();
+    let Some((_, g)) = backends().into_iter().find(|b| b.0 == "vulkan") else { return eprintln!("SKIP: no Vulkan device") };
+    let g = &*g;
+    g.set_chunk_kernels(true);
+    if !g.nemo_halves_ok(3072) { return eprintln!("SKIP: the card does not take the kernels"); }
+    // 300 positions: a full tile of each kernel and a part of one.
+    const N: usize = 300;
+    struct M { ty: GgmlType, on: GpuTensor, plain: GpuTensor, sum: GpuTensor, v: Vec<f32>, f: Factors }
+    // Its adapter moves the products about as much as W makes them.
+    let make = |ty: GgmlType, i8x: Option<bool>, rows: usize, cols: usize, rank: usize, seed: u64| {
+        let from = if matches!(ty, GgmlType::MXFP8Tiles | GgmlType::MXFP8Cols) { GgmlType::MXFP8 } else { ty };
+        let mut data = matrix(from, rows, cols, seed);
+        let mut v = vec![0f32; rows * cols];
+        v.par_chunks_exact_mut(cols).zip(data.par_chunks_exact(data.len() / rows)).for_each(|(v, d)| rusting_strata::quant::dequant_row(from, d, v));
+        if from != ty {
+            data = rusting_strata::quant::mxfp8_tiles(&data, rows, cols);
+            if ty == GgmlType::MXFP8Cols { rusting_strata::quant::mxfp8_cols(&mut data, rows, cols); }
+        }
+        let f = Factors::new(rank, rnd(rank * cols, seed + 1, 1.0), rnd(rows * rank, seed + 2, 0.1 / (rank as f32).sqrt())).unwrap();
+        let mut plain = g.upload(&Tensor { ty, cols, rows, data: &data, scale: 0.75 }).unwrap();
+        plain.i8x = i8x;
+        let on = plain.clone().with_adapter(Adapter::upload(g, &[(rows, cols, &f)]).unwrap().0.pop());
+        v.iter_mut().for_each(|v| *v *= 0.75);
+        // W + B A as a matrix of its own, for the same kernel: BF16 for the int8 ones, F32 for those of halves.
+        let mut sum = v.clone();
+        sum.par_chunks_exact_mut(cols).zip(f.b.par_chunks_exact(rank)).for_each(|(w, b)| for (b, a) in b.iter().zip(f.a.chunks_exact(cols)) { for (w, a) in w.iter_mut().zip(a) { *w += b * a; } });
+        let int8 = i8x.or(match ty { GgmlType::MXFP8Tiles => Some(false), GgmlType::MXFP8Cols => Some(true), _ => None });
+        let (ty_sum, data): (_, Vec<u8>) = if int8.is_some() { (GgmlType::BF16, sum.iter().flat_map(|v| half::bf16::from_f32(*v).to_le_bytes()).collect()) } else { (GgmlType::F32, sum.iter().flat_map(|v| v.to_le_bytes()).collect()) };
+        let mut sum = g.upload(&Tensor { ty: ty_sum, cols, rows, data: &data, scale: 1.0 }).unwrap();
+        sum.i8x = int8;
+        M { ty, on, plain, sum, v, f }
+    };
+    // The product on the CPU, with and without the adapter.
+    let cpu = |m: &M, x: &[f32], with: bool| -> Vec<f32> {
+        let (rows, cols) = (m.on.rows, m.on.cols);
+        let mut y = vec![0f32; N * rows];
+        y.par_chunks_exact_mut(rows).zip(x.par_chunks_exact(cols)).for_each(|(y, x)| {
+            for (y, w) in y.iter_mut().zip(m.v.chunks_exact(cols)) { *y = rusting_strata::weights::dot(w, x); }
+            if with { m.f.add(x, y); }
+        });
+        y
+    };
+    let off = |got: &[f32], want: &[f32]| {
+        let sq = |v: &mut dyn Iterator<Item = f32>| v.map(|v| v as f64 * v as f64).sum::<f64>();
+        (sq(&mut got.iter().zip(want).map(|(a, b)| a - b)) / sq(&mut want.iter().copied())).sqrt()
+    };
+    let halves = |b: &Buf| -> Vec<f32> { down::<u16>(g, b).into_iter().map(|v| half::f16::from_bits(v).to_f32()).collect() };
+    let held = |what: String, got: [&[f32]; 2], want: [&[f32]; 2]| {
+        let (with, sum, step) = (off(got[0], want[0]), off(got[1], want[0]), off(want[1], want[0]));
+        eprintln!("adapters: {what}: {with:.1e} from the CPU, the kernel with the sum for its weights {sum:.1e}, the adapter itself {step:.2}");
+        assert!(got[0].iter().all(|v| v.is_finite()) && with < 1.2 * sum + 2e-4 && step > 0.2 && sum < 0.03, "{what}: {with:.2e}, the sum {sum:.2e}");
+    };
+    let cases = [(GgmlType::MXFP8Tiles, None, 512, 2048, 70), (GgmlType::MXFP8Cols, None, 256, 4096, 64), (GgmlType::Q8_0, Some(false), 256, 2048, 3), (GgmlType::Q8_0, Some(true), 256, 4096, 20),
+        (GgmlType::BF16, Some(false), 256, 1024, 64), (GgmlType::BF16, Some(true), 256, 4096, 5), (GgmlType::MXFP8, None, 512, 768, 64), (GgmlType::BF16, None, 768, 384, 130), (GgmlType::F32, None, 512, 384, 7),
+        (GgmlType::Q8_0, None, 512, 384, 64), (GgmlType::Q8_0, None, 768, 1536, 5)];
+    for (i, (ty, i8x, rows, cols, rank)) in cases.into_iter().enumerate() {
+        let m = make(ty, i8x, rows, cols, rank, 100 + 10 * i as u64);
+        let by_col = i8x.unwrap_or(ty == GgmlType::MXFP8Cols);
+        // By column the kernel takes the squares of a ReLU, never below zero. As halves, so that both forms of x hold the same.
+        let xv: Vec<f32> = rnd(N * cols, 3, 1.0).into_iter().map(|v| half::f16::from_f32(if by_col { v.abs() } else { v }).to_f32()).collect();
+        let xh: Vec<u16> = xv.iter().map(|&v| half::f16::from_f32(v).to_bits()).collect();
+        let (x, xh, want) = (up(g, &xv), up(g, &xh), [cpu(&m, &xv, true), cpu(&m, &xv, false)]);
+        // Q8_0 outside int8 has a kernel of these only for rows of halves.
+        for flags in if by_col { &[0, HALF_Y, HALF_X | HALF_Y][..] } else if ty == GgmlType::Q8_0 && i8x.is_none() { &[HALF_Y][..] } else { &[0, HALF_Y][..] } {
+            let [on, sum, plain] = [&m.on, &m.sum, &m.plain].map(|w| {
+                let y = g.zeros::<f32>(N * rows).unwrap();
+                g.gemm_dense(w, N, if flags & HALF_X != 0 { xh.addr() } else { x.addr() }, cols, y.addr(), rows, *flags).unwrap();
+                if flags & HALF_Y != 0 { halves(&y)[..N * rows].to_vec() } else { down::<f32>(g, &y) }
+            });
+            held(format!("{ty:?}, i8x {i8x:?}, rank {rank}, flags {flags:x}"), [&on, &sum], [&want[0], &want[1]]);
+            let (plain, sum) = (off(&plain, &want[1]), off(&sum, &want[0]));
+            assert!(plain < 1.2 * sum + 2e-4, "{ty:?}, i8x {i8x:?}, flags {flags:x}, no adapter: {plain:.2e}, the sum {sum:.2e}");
+        }
+        if by_col || i8x.is_none() && ty != GgmlType::MXFP8Tiles { continue; }
+        // The squared ReLU belongs behind the adapter.
+        let act = |y: &[f32]| y.iter().map(|y| (40.0 * (y / 40.0).tanh()).max(0.0).powi(2)).collect::<Vec<f32>>();
+        for half in [false, true] {
+            let got = [&m.on, &m.sum].map(|w| {
+                let y = g.zeros::<f32>(N * rows).unwrap();
+                assert!(g.gemm_relu_sqr(w, N, x.addr(), cols, y.addr(), rows, 40.0, half).unwrap(), "{ty:?}: no squared ReLU");
+                if half { halves(&y)[..N * rows].to_vec() } else { down::<f32>(g, &y) }
+            });
+            held(format!("{ty:?}, i8x {i8x:?}, squared ReLU, halves {half}"), [&got[0], &got[1]], [&act(&want[0]), &act(&want[1])]);
+        }
+    }
+    // A mixer's six projections side by side, alpha and beta (few rows, a step of their own behind the product) among them: an adapter on all, or on some. Then the
+    // same once more on the weights that lie there, and without the adapters: what was turned with them must not be taken for the plain ones.
+    let cols = 1024;
+    let ms: Vec<M> = [(GgmlType::MXFP8Tiles, 256), (GgmlType::MXFP8Tiles, 512), (GgmlType::MXFP8Tiles, 256), (GgmlType::BF16, 24), (GgmlType::BF16, 72), (GgmlType::MXFP8Tiles, 256)].into_iter().enumerate()
+        .map(|(i, (ty, rows))| make(ty, None, rows, cols, 16, 300 + 10 * i as u64)).collect();
+    let xv = rnd(N * cols, 4, 1.0);
+    let x = up(g, &xv);
+    let want: Vec<[Vec<f32>; 2]> = ms.iter().map(|m| [cpu(m, &xv, true), cpu(m, &xv, false)]).collect();
+    for (half, again, on) in [(true, false, [true; 6]), (true, true, [true; 6]), (true, true, [false; 6]), (false, false, [false, true, false, true, false, true]), (false, true, [true, false, true, false, true, false])] {
+        let ws: [&GpuTensor; 6] = std::array::from_fn(|i| if on[i] { &ms[i].on } else { &ms[i].plain });
+        let ys: Vec<Buf> = ms.iter().map(|m| g.zeros::<f32>(N * m.on.rows).unwrap()).collect();
+        assert!(g.nemo_mixer_chunk(&ws, N, x.addr(), cols, &std::array::from_fn(|i| (ys[i].addr(), ms[i].on.rows)), again, half).unwrap(), "no mixer");
+        for (i, m) in ms.iter().enumerate() {
+            let got = if half && i < 3 { halves(&ys[i])[..N * m.on.rows].to_vec() } else { down::<f32>(g, &ys[i]) };
+            let (at, other) = (off(&got, &want[i][!on[i] as usize]), off(&got, &want[i][on[i] as usize]));
+            assert!(at < 0.03 && other > 0.2, "mixer, halves {half}, again {again}, adapters {on:?}: matrix {i} ({:?}) is {at:.2e} off, {other:.2e} from the product {} its adapter", m.ty, if on[i] { "without" } else { "with" });
+        }
+    }
+    // `gemm_writes_halves`, by which a model decides on halves, says what `gemm_dense` then does.
+    for (ty, i8x, rows, cols, there) in [(GgmlType::BF16, None, 512, 1536, true), (GgmlType::MXFP8Tiles, None, 512, 1024, true), (GgmlType::Q8_0, Some(false), 512, 1024, true), (GgmlType::BF16, None, 256, 1024, false),
+        (GgmlType::Q8_0, None, 512, 1536, true), (GgmlType::Q6K, None, 512, 1536, false)] {
+        let m = make(ty, i8x, rows, cols, 4, 500);
+        let (x, y) = (g.zeros::<f32>(N * cols).unwrap(), g.zeros::<f32>(N * rows).unwrap());
+        for w in [&m.on, &m.plain] {
+            assert_eq!((g.gemm_writes_halves(w, false), g.gemm_dense(w, N, x.addr(), cols, y.addr(), rows, HALF_Y).is_ok()), (there, there), "{ty:?}, i8x {i8x:?}, {rows} x {cols}");
+        }
+    }
+    // Weights that stay from one chunk part to the next.
+    let (a, y) = (&ms[0], g.zeros::<f32>(N * 256).unwrap());
+    for (w, k) in [(&a.on, 0), (&a.plain, 1), (&a.on, 0)] {
+        g.gemm_dense(w, N, x.addr(), cols, y.addr(), 256, KEEP_W | rusting_strata::backend::SAME_W).unwrap();
+        assert!(off(&down::<f32>(g, &y), &want[0][k]) < 0.03, "weights that lay there from another product");
     }
 }

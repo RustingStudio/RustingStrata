@@ -10,7 +10,7 @@
 //! against the CPU reference (`cargo test --release hip`). Everything not yet ported returns an error naming the op,
 //! so a run says exactly which kernel is missing instead of computing silently wrong numbers.
 
-use crate::backend::{ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, GEMM_BM, HostSignal, MOE_GATE_X, SAME_X, SignalWaiter};
+use crate::backend::{ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, GEMM_BM, HostSignal, MOE_GATE_X, SAME_W, SAME_X, SignalWaiter};
 use crate::cuda::{AMAX_PARTS, TOPK_MAX_K, TOPK_MAX_ROWS, TOPK_PARTS, FA_BK, attn_prefill_smem_bk, dyn_shmem_need, kname, rpw_from, gemv_block_from, tuned};
 use crate::quant::GgmlType;
 use anyhow::{Context, bail};
@@ -2162,7 +2162,7 @@ impl Backend for Gpu {
         if act & 3 == 1 && w.adapter.is_some() { return self.adapters.swiglu(self, w, n, x, x_stride, y, y_stride, act); }
         let (rows, cols) = (w.rows, w.cols);
         let weight_ok = rows.checked_mul(cols).and_then(|v| v.checked_mul(2)).is_some_and(|b| b <= BLAS_W_BYTES);
-        let act_ok = (act & 3) <= 2 && act & !(3 | SAME_X) == 0;
+        let act_ok = (act & 3) <= 2 && act & !(3 | SAME_X | SAME_W) == 0;
         let take = *DENSE_ON && !DENSE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) && !DENSE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed)
             && self.blas.is_some() && n >= DENSE_MIN && act_ok && weight_ok && !(self.int8_gemm(w.ty) && cols % 128 == 0)
             && w.ty.block_elems() >= 32 && cols % 8 == 0 && rows % 4 == 0 && x_stride % 4 == 0 && y_stride % 4 == 0
@@ -2543,7 +2543,7 @@ impl Backend for Gpu {
                 (cols / 64) as i32, 0i32, 0.0f32);
         Ok(())
     }
-    fn nemo_down_cols(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, x: u64, s: u64, y: u64) -> anyhow::Result<()> {
+    fn nemo_down_cols(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, _nt: usize, x: u64, s: u64, y: u64) -> anyhow::Result<()> {
         anyhow::ensure!(rows % 128 == 0 && cols % 256 == 0 && k > 0 && k <= 65535, "nemo_down_cols: {rows} x {cols}, {k} picks");
         let split = down_split(rows, cols, k);
         launch!(self, "nemo_down_col", cfg((rows.div_ceil(8 / split * 4) as u32, k as u32), 256, 0), tab, ids, slots, x, s, y,
@@ -2596,7 +2596,8 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn nemo_experts_1_f8_dev(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, x: u64, s: u64, y: u64,
+    /// `_nt`, the tokens the picks belong to: the kernel takes each pick alone, so it does not matter here (nor in `nemo_down_cols`).
+    fn nemo_experts_1_f8_dev(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, _nt: usize, x: u64, s: u64, y: u64,
                              side: u32, act: bool, per_slot: bool, lim: f32) -> anyhow::Result<()> {
         anyhow::ensure!(cols % 64 == 0 && rows % 8 == 0 && k > 0 && k <= 65535 && side <= 1, "nemo_experts_1_f8_dev: {rows} x {cols}, {k} picks");
         let split = down_split(rows, cols, k);

@@ -660,6 +660,12 @@ pub fn trim_working_set() {
     }
 }
 
+/// Reads mapped bytes p..p + n in and maps them, waiting for the drive (MADV_POPULATE_READ, Linux 5.14; elsewhere, and where it fails, nothing).
+/// The pages stay reclaimable, but count as used: the kernel takes pages that were only read ahead first.
+pub fn populate(p: usize, n: usize) {
+    if cfg!(target_os = "linux") { madvise(p & !4095, p + n - (p & !4095), 22); }
+}
+
 /// Starts reading mapped bytes p..p + n into the page cache without waiting (MADV_WILLNEED).
 pub fn will_need(p: usize, n: usize) {
     // Windows has no madvise: PrefetchVirtualMemory (Windows 8+) queues the reads of the whole range at once. Without
@@ -1318,6 +1324,26 @@ mod preload_tests {
         if let Some(bits) = restored_bits {
             assert_eq!(bits, expected_bits);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn populate_maps_the_pages_of_a_file() {
+        unsafe extern "C" { fn mincore(addr: *mut std::ffi::c_void, len: usize, v: *mut u8) -> i32; }
+        let path = std::env::temp_dir().join(format!("strata-populate-test-{}", std::process::id()));
+        std::fs::write(&path, vec![0x5Au8; (3 << 20) + 123]).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        let m = unsafe { memmap2::Mmap::map(&f) }.unwrap();
+        // From an address inside a page, as a tensor starts in its file.
+        let (p, n) = (m.as_ptr() as usize + 100, m.len() - 100);
+        super::populate(p, n);
+        let mut v = vec![0u8; m.len().div_ceil(4096)];
+        assert_eq!(unsafe { mincore(m.as_ptr() as *mut _, m.len(), v.as_mut_ptr()) }, 0);
+        assert!(v.iter().all(|x| x & 1 != 0));
+        drop(m);
+        // Unmapped: nothing happens, no fault.
+        super::populate(p, n);
+        std::fs::remove_file(&path).ok();
     }
 
     #[cfg(target_os = "linux")]

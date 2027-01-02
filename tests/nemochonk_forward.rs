@@ -7,8 +7,14 @@
 //! mapped file, with `--arena`, where the prompt borrows the expert cache, and with `--arena` on a device that binds no
 //! memory in portions, where nothing is lent.
 //! The tests set process-wide environment variables and share the GPU path: they take turns (`ENV_LOCK`).
+#[path = "common/nemo_lora.rs"]
+mod nemo_lora;
+mod common;
 use rusting_strata::gguf::Gguf;
 use rusting_strata::nemochonk::forward::NemoModel;
+use rusting_strata::quant::GgmlType;
+use nemo_lora::write_lora;
+use std::collections::HashMap;
 use std::io::Write;
 
 const N: usize = 256;
@@ -49,6 +55,26 @@ enum Exps {
     DenseBf16,
     /// `DenseBf16` with the matrices `STRATA_NEMO_FP8` = this rounds rounded already.
     DenseRounded(u8),
+    /// F32 experts, the dense matrices BF16, and those that write the block outputs (`output_type`) of the first type in blocks 0 and 1, of the second in the rest.
+    Outputs([GgmlType; 2]),
+}
+
+/// The type `Exps::Outputs` gives the matrix `name`, if it writes a block output.
+fn output_type(name: &str, types: [GgmlType; 2]) -> Option<GgmlType> {
+    let (il, part) = name.strip_prefix("blk.")?.split_once('.')?;
+    matches!(part, "attn_output.weight" | "ffn_down.weight" | "ffn_down_shexp.weight" | "ffn_latent_up.weight").then(|| types[(il.parse::<usize>().unwrap() > 1) as usize])
+}
+
+/// Bytes of a block output's matrix: `vals` in BF16 or Q8_0, or in Q6_K random codes with scales that give values of their size.
+fn outputs(ty: GgmlType, vals: &[f32]) -> Vec<u8> {
+    let size = vals.iter().fold(0f32, |m, v| m.max(v.abs()));
+    match ty {
+        GgmlType::BF16 => vals.iter().flat_map(|&v| half::bf16::from_f32(v).to_le_bytes()).collect(),
+        GgmlType::Q8_0 => vals.chunks_exact(32).flat_map(|b| half::f16::from_f32(size / 127.0).to_le_bytes().into_iter().chain(b.iter().map(|v| (v / size * 127.0) as i8 as u8)).collect::<Vec<_>>()).collect(),
+        // 256 values in 128 low nibbles and 64 pairs of bits, 16 scales, an f16 scale.
+        GgmlType::Q6K => vals.chunks_exact(256).flat_map(|b| b.iter().take(192).map(|v| (v.to_bits() >> 9) as u8).chain([32u8; 16]).chain(half::f16::from_f32(size / 1024.0).to_le_bytes()).collect::<Vec<_>>()).collect(),
+        _ => unreachable!(),
+    }
 }
 
 /// The matrices `STRATA_NEMO_FP8` = `level` rounds, of these models (blocks 0 and 2 are recurrent).
@@ -110,18 +136,36 @@ fn mxfp4(vals: &[f32]) -> Vec<u8> {
 
 #[allow(clippy::too_many_arguments)]
 fn build_impl(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: usize, lat: usize, nfe: usize, mtp: bool) {
+    build_with(path, seed0, exps, ne, nused, lat, nfe, mtp, false, &HashMap::new())
+}
+
+/// `v` on the FP8 grid: a sign, three bits after the leading one, and a power of two for the whole matrix (`size` is its largest value).
+fn on_grid(v: f32, size: f32) -> f32 { ((v / size).abs() * 8.0).floor().min(7.0).mul_add(0.125, 1.0).copysign(v) * 2f32.powi(size.log2().floor() as i32 - 1) }
+
+/// `build_impl` with the dense matrices of `grid` in BF16 on the FP8 grid, as the real file has them (`repack_fp8`), and with `add` added to
+/// the matrices it names, which are F32 then.
+#[allow(clippy::too_many_arguments)]
+fn build_with(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: usize, lat: usize, nfe: usize, mtp: bool, grid: bool, add: &HashMap<String, Vec<f32>>) {
+    build_wide(path, N, seed0, exps, ne, nused, lat, nfe, mtp, grid, add)
+}
+
+/// `build_with`, the embedding `width` wide.
+#[allow(clippy::too_many_arguments)]
+fn build_wide(path: &std::path::Path, width: usize, seed0: u64, exps: Exps, ne: usize, nused: usize, lat: usize, nfe: usize, mtp: bool, grid: bool, add: &HashMap<String, Vec<f32>>) {
+    // Wider: FFN inputs that the kernels by column take, and whole blocks of a K format a row for the recurrent layers' output.
+    let (nf, heads) = if width == N { (NF, NH_GDP) } else { (4096, 4) };
     let (mut kv, mut n_kv) = (Vec::new(), 0u64);
     let mut key = |buf: &mut Vec<u8>, k: &str, ty: u32| { write_str(buf, &format!("nemochonk.{k}")); buf.extend_from_slice(&ty.to_le_bytes()); n_kv += 1; };
     write_str(&mut kv, "general.architecture");
     kv.extend_from_slice(&8u32.to_le_bytes());
     write_str(&mut kv, "nemochonk");
     let mut n_kv0 = 1u64;
-    for (k, v) in [("block_count", 4u32), ("context_length", 32768), ("embedding_length", N as u32), ("attention.head_count", NH as u32),
+    for (k, v) in [("block_count", 4u32), ("context_length", 32768), ("embedding_length", width as u32), ("attention.head_count", NH as u32),
                    ("attention.key_length", HD as u32), ("expert_count", ne as u32), ("expert_used_count", nused as u32),
                    ("expert_shared_count", 1), ("expert_gating_func", 2), ("expert_weights_norm", 1), ("moe_latent_size", lat as u32),
                    ("attention.indexer.head_count", IH as u32), ("attention.indexer.key_length", ID as u32), ("attention.indexer.top_k", TOP as u32),
-                   ("ssm.group_count", NH_GDP as u32), ("ssm.state_size", DK as u32), ("ssm.inner_size", (NH_GDP * DV) as u32),
-                   ("ssm.conv_kernel", 4), ("ssm.time_step_rank", NH_GDP as u32), ("hyper_connection.count", 3)] {
+                   ("ssm.group_count", heads as u32), ("ssm.state_size", DK as u32), ("ssm.inner_size", (heads * DV) as u32),
+                   ("ssm.conv_kernel", 4), ("ssm.time_step_rank", heads as u32), ("hyper_connection.count", 3)] {
         key(&mut kv, k, 4);
         kv.extend_from_slice(&v.to_le_bytes());
     }
@@ -129,7 +173,7 @@ fn build_impl(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: 
         key(&mut kv, k, 6);
         kv.extend_from_slice(&v.to_le_bytes());
     }
-    for (k, v) in [("attention.head_count_kv", [0u32, 1, 0, 1]), ("feed_forward_length", [NF as u32, 0, 0, 0]), ("expert_feed_forward_length", [0, nfe as u32, nfe as u32, nfe as u32])] {
+    for (k, v) in [("attention.head_count_kv", [0u32, 1, 0, 1]), ("feed_forward_length", [nf as u32, 0, 0, 0]), ("expert_feed_forward_length", [0, nfe as u32, nfe as u32, nfe as u32])] {
         key(&mut kv, k, 9);
         kv.extend_from_slice(&4u32.to_le_bytes());
         kv.extend_from_slice(&4u64.to_le_bytes());
@@ -151,20 +195,20 @@ fn build_impl(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: 
         tensors.push((name, dims.iter().map(|&d| d as u64).collect(), vals));
     };
     let w = |fan_in: usize| 1.7 / (fan_in as f32).sqrt();
-    t("token_embd.weight".into(), &[N, VOCAB], 1.0, 0.0);
-    t("output_norm.weight".into(), &[N], 0.1, 1.0);
-    t("output.weight".into(), &[N, VOCAB], w(N), 0.0);
+    t("token_embd.weight".into(), &[width, VOCAB], 1.0, 0.0);
+    t("output_norm.weight".into(), &[width], 0.1, 1.0);
+    t("output.weight".into(), &[width, VOCAB], w(width), 0.0);
     t("hc_head_read.weight".into(), &[3], 1.0, 0.0);
     // Block 4 is the MTP head: an attention layer and a MoE FFN without stream weights.
     for il in 0..if mtp { 5 } else { 4 } {
         let b = |n: &str| format!("blk.{il}.{n}");
         let (head, il) = (il == 4, if il == 4 { 3 } else { il });
         if head {
-            t(b("nextn.eh_proj.weight"), &[2 * N, N], w(2 * N), 0.0);
-            for n in ["enorm", "hnorm", "shared_head_norm"] { t(b(&format!("nextn.{n}.weight")), &[N], 0.1, 1.0); }
+            t(b("nextn.eh_proj.weight"), &[2 * width, width], w(2 * width), 0.0);
+            for n in ["enorm", "hnorm", "shared_head_norm"] { t(b(&format!("nextn.{n}.weight")), &[width], 0.1, 1.0); }
         }
-        t(b("attn_norm.weight"), &[N], 0.1, 1.0);
-        t(b("ffn_norm.weight"), &[N], 0.1, 1.0);
+        t(b("attn_norm.weight"), &[width], 0.1, 1.0);
+        t(b("ffn_norm.weight"), &[width], 0.1, 1.0);
         for site in if head { &[][..] } else { &["attn", "ffn"][..] } {
             t(b(&format!("hc_{site}_read.weight")), &[3], 1.0, 0.0);
             t(b(&format!("hc_{site}_write.weight")), &[3], 1.0, 0.0);
@@ -172,47 +216,47 @@ fn build_impl(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: 
         }
         if il % 2 == 0 {
             // Block 2's q and k projections are so small that the conv's q and k have a norm of about 1e-3.
-            let qk = if il == 2 { 1e-5 } else { w(N) };
-            let ch = NH_GDP * (DK + 3 * (DK + DV));
-            t(b("attn_q.weight"), &[N, NH_GDP * DK], qk, 0.0);
-            t(b("attn_k.weight"), &[N, 3 * NH_GDP * DK], qk, 0.0);
-            t(b("attn_v.weight"), &[N, 3 * NH_GDP * DV], w(N), 0.0);
-            t(b("attn_gate.weight"), &[N, NH_GDP * DV], w(N), 0.0);
-            t(b("attn_output.weight"), &[NH_GDP * DV, N], w(NH_GDP * DV), 0.0);
-            t(b("ssm_alpha.weight"), &[N, NH_GDP], w(N), 0.0);
-            t(b("ssm_beta.weight"), &[N, 3 * NH_GDP], w(N), 0.0);
+            let qk = if il == 2 { 1e-5 } else { w(width) };
+            let ch = heads * (DK + 3 * (DK + DV));
+            t(b("attn_q.weight"), &[width, heads * DK], qk, 0.0);
+            t(b("attn_k.weight"), &[width, 3 * heads * DK], qk, 0.0);
+            t(b("attn_v.weight"), &[width, 3 * heads * DV], w(width), 0.0);
+            t(b("attn_gate.weight"), &[width, heads * DV], w(width), 0.0);
+            t(b("attn_output.weight"), &[heads * DV, width], w(heads * DV), 0.0);
+            t(b("ssm_alpha.weight"), &[width, heads], w(width), 0.0);
+            t(b("ssm_beta.weight"), &[width, 3 * heads], w(width), 0.0);
             t(b("ssm_conv1d.weight"), &[4, ch], 0.5, 0.0);
-            t(b("ssm_a.weight"), &[NH_GDP], 0.3, -1.0);
-            t(b("ssm_dt.bias"), &[NH_GDP], 0.5, -2.0);
-            t(b("ssm_norm.weight"), &[NH_GDP * DV], 0.1, 1.0);
+            t(b("ssm_a.weight"), &[heads], 0.3, -1.0);
+            t(b("ssm_dt.bias"), &[heads], 0.5, -2.0);
+            t(b("ssm_norm.weight"), &[heads * DV], 0.1, 1.0);
         } else {
-            t(b("attn_q.weight"), &[N, NH * HD], w(N), 0.0);
-            t(b("attn_k.weight"), &[N, HD], w(N), 0.0);
-            t(b("attn_v.weight"), &[N, HD], w(N), 0.0);
-            t(b("attn_output.weight"), &[NH * HD, N], w(NH * HD), 0.0);
-            t(b("indexer.attn_k.weight"), &[N, ID], w(N), 0.0);
-            t(b("indexer.attn_q_b.weight"), &[N, IH * ID], w(N), 0.0);
-            t(b("indexer.proj.weight"), &[N, IH], w(N), 0.0);
-            t(b("indexer.q_norm.weight"), &[N], 0.1, 1.0);
-            t(b("indexer.q_norm.bias"), &[N], 0.1, 0.0);
+            t(b("attn_q.weight"), &[width, NH * HD], w(width), 0.0);
+            t(b("attn_k.weight"), &[width, HD], w(width), 0.0);
+            t(b("attn_v.weight"), &[width, HD], w(width), 0.0);
+            t(b("attn_output.weight"), &[NH * HD, width], w(NH * HD), 0.0);
+            t(b("indexer.attn_k.weight"), &[width, ID], w(width), 0.0);
+            t(b("indexer.attn_q_b.weight"), &[width, IH * ID], w(width), 0.0);
+            t(b("indexer.proj.weight"), &[width, IH], w(width), 0.0);
+            t(b("indexer.q_norm.weight"), &[width], 0.1, 1.0);
+            t(b("indexer.q_norm.bias"), &[width], 0.1, 0.0);
             t(b("indexer.k_norm.weight"), &[ID], 0.1, 1.0);
             t(b("indexer.k_norm.bias"), &[ID], 0.1, 0.0);
         }
         if il == 0 {
-            t(b("ffn_up.weight"), &[N, NF], w(N), 0.0);
-            t(b("ffn_down.weight"), &[NF, N], w(NF), 0.0);
+            t(b("ffn_up.weight"), &[width, nf], w(width), 0.0);
+            t(b("ffn_down.weight"), &[nf, width], w(nf), 0.0);
         } else {
             if !head { t(b("hc_moe_read.weight"), &[3], 1.0, 0.0); }
-            t(b("ffn_pre_exp_norm.weight"), &[N], 0.1, 1.0);
-            t(b("ffn_gate_inp.weight"), &[N, ne], 3.0 * w(N), 0.0);
+            t(b("ffn_pre_exp_norm.weight"), &[width], 0.1, 1.0);
+            t(b("ffn_gate_inp.weight"), &[width, ne], 3.0 * w(width), 0.0);
             t(b("exp_probs_b.bias"), &[ne], 0.05, 0.0);
-            t(b("ffn_latent_down.weight"), &[N, lat], w(N), 0.0);
-            t(b("ffn_latent_up.weight"), &[lat, N], w(lat), 0.0);
+            t(b("ffn_latent_down.weight"), &[width, lat], w(width), 0.0);
+            t(b("ffn_latent_up.weight"), &[lat, width], w(lat), 0.0);
             t(b("ffn_routed_norm.weight"), &[lat], 0.1, 1.0);
             t(b("ffn_up_exps.weight"), &[lat, nfe, ne], w(lat), 0.0);
             t(b("ffn_down_exps.weight"), &[nfe, lat, ne], w(nfe), 0.0);
-            t(b("ffn_up_shexp.weight"), &[N, nfe], w(N), 0.0);
-            t(b("ffn_down_shexp.weight"), &[nfe, N], w(nfe), 0.0);
+            t(b("ffn_up_shexp.weight"), &[width, nfe], w(width), 0.0);
+            t(b("ffn_down_shexp.weight"), &[nfe, width], w(nfe), 0.0);
         }
     }
     let mut hdr = Vec::new();
@@ -231,6 +275,10 @@ fn build_impl(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: 
             (16, iq2xxs(vals))
         } else if exps == Exps::Mxfp4 && name.contains("_exps") {
             (39, mxfp4(vals))
+        } else if let Exps::Outputs(types) = exps && let Some(ty) = output_type(name, types) {
+            (match ty { GgmlType::BF16 => 30, GgmlType::Q8_0 => 8, _ => 14 }, outputs(ty, vals))
+        } else if matches!(exps, Exps::Outputs(_)) && dims.len() == 2 && dims[0] % 32 == 0 {
+            (30, vals.iter().flat_map(|&v| half::bf16::from_f32(v).to_le_bytes()).collect())
         } else if matches!(exps, Exps::DenseFp8 | Exps::DenseBf16 | Exps::DenseRounded(_)) && dims.len() == 2 && dims[0] % 32 == 0 && name != "token_embd.weight" {
             let raw: Vec<u8> = vals.iter().flat_map(|&v| half::bf16::from_f32(v).to_le_bytes()).collect();
             (30, match exps {
@@ -243,6 +291,15 @@ fn build_impl(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: 
                 }
                 _ => raw,
             })
+        } else if grid && is_target(name, dims) {
+            let size = vals.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let vals = vals.iter().map(|&v| on_grid(v, size));
+            match add.get(name) {
+                Some(d) => (0, vals.zip(d).flat_map(|(v, d)| (v + d).to_le_bytes()).collect()),
+                None => (30, vals.flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect()),
+            }
+        } else if let Some(d) = add.get(name) {
+            (0, vals.iter().zip(d).flat_map(|(v, d)| (v + d).to_le_bytes()).collect())
         } else {
             (0, vals.iter().flat_map(|v| v.to_le_bytes()).collect())
         };
@@ -414,7 +471,9 @@ fn fresh() -> std::sync::MutexGuard<'static, ()> {
 fn iq2xxs_prompt_path_matches_host() {
     if std::env::var_os("NEMO_TEST_IQ2XXS").is_none() {
         if !backend_open() { return; }
-        // The expert cache of the tests before holds the card's free memory; the runs below need some of it.
+        // The expert cache of the tests before holds the card's free memory; the runs below need some of it, and the tests after
+        // must not take it meanwhile.
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         rusting_strata::deepseek::mat::dev_free();
         for mode in ["all", "staged", "arena", "mixed"] {
             if backend_name() == "cuda" && matches!(mode, "arena" | "mixed") { continue; }  // CUDA lends no expert cache
@@ -490,11 +549,16 @@ fn both_ways_to_the_experts_give_the_same_logits() {
         if card().is_none() { return; }
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         rusting_strata::deepseek::mat::dev_free();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "both_ways_to_the_experts_give_the_same_logits", "--nocapture"]).env("NEMO_TEST_WAYS", "1").output().unwrap();
-        let err = String::from_utf8_lossy(&out.stderr);
-        eprintln!("{err}");
-        assert!(out.status.success() && (err.contains("some experts on the CPU: max diff") || err.contains("SKIP")), "the run in the child process failed");
+        // Fast mode as it is, then without its rounding. The first leaves out the runs that share a chunk with the CPU, whose products are not
+        // rounded: in this small model that chooses another key for a query, which shows in all that follows.
+        for (way, last) in [("fast", "into the loan: max diff"), ("fast, mxfp4", "into the loan: max diff"), ("exact", "some experts on the CPU: max diff")] {
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", "both_ways_to_the_experts_give_the_same_logits", "--nocapture"]).env("NEMO_TEST_WAYS", way);
+            let out = c.output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            eprintln!("{way}: {err}");
+            assert!(out.status.success() && (err.contains(last) || err.contains("SKIP")), "the {way} run in the child process failed");
+        }
         return;
     }
     let Some(bk) = card() else { return };
@@ -505,7 +569,11 @@ fn both_ways_to_the_experts_give_the_same_logits() {
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_ways_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("tiny_ways.gguf");
-    build_impl(&path, 7, Exps::F32, 128, 2, LAT, NFE, false);
+    // MXFP4 experts in shapes that the int8 kernels take.
+    let ways = std::env::var("NEMO_TEST_WAYS").unwrap();
+    let (mxfp4, exact) = (ways.contains("mxfp4"), ways == "exact");
+    if exact { rusting_strata::nemochonk::forward::force_int8(Some(false)); }
+    if mxfp4 { build_impl(&path, 7, Exps::Mxfp4, 128, 2, 128, 256, false) } else { build_impl(&path, 7, Exps::F32, 128, 2, LAT, NFE, false) }
     let g = Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap();
     let (mut plain, mut exps) = (0usize, 0usize);
     for t in g.tensors.values() { if t.name.contains("_exps") { exps += g.bytes(t).len() } else { plain += g.bytes(t).len() } }
@@ -538,6 +606,7 @@ fn both_ways_to_the_experts_give_the_same_logits() {
     assert!(old.missed > 0 && old.missed < old.off && old.on_cpu == 0, "{old:?}");
     let mut given = vec![];
     for (cpu, what) in [(Some("0"), "every expert on the card"), (Some("1"), "those of one token on the CPU"), (Some("1"), "the same again"), (None, "some experts on the CPU")] {
+        if !exact && cpu != Some("0") { continue; }
         let (ran, got, then) = run(true, false, cpu).unwrap();
         let used = got.iter().flatten().all(|x| x.is_finite());
         eprintln!("after the routing, {what}: max diff {:.2e} of the logits' range over 200 tokens, {:.2e} over 8 more one by one; {ran:?}", far(&got, &want), far(&then, &steps));
@@ -547,7 +616,7 @@ fn both_ways_to_the_experts_give_the_same_logits() {
         else { assert!((cpu.is_none() || ran.on_cpu > 0) && ran.on_cpu < ran.missed && far(&got, &want) <= 0.002, "{ran:?}"); }
         assert!(far(&then, &steps) <= 0.002, "the tokens after the chunk");
     }
-    assert!(given[0] == given[1], "a given `STRATA_NEMO_CPUMIN` does not follow the times");
+    assert!(!exact || given[0] == given[1], "a given `STRATA_NEMO_CPUMIN` does not follow the times");
     // Into the loan of the chunk before: against the way ahead behind the same tokens.
     let (_, got, then) = run(true, true, Some("0")).unwrap();
     let (ran, want, steps) = run(false, true, Some("0")).unwrap();
@@ -555,8 +624,55 @@ fn both_ways_to_the_experts_give_the_same_logits() {
     assert!(got == want && far(&then, &steps) <= 0.002);
     let fell = rusting_strata::nemochonk::forward::dev_chunk_fallbacks();
     assert!(fell.is_empty(), "the on-card chunks ran {fell:?} through the host");
+    let groups = rusting_strata::deepseek::mat::BY_COL[0].load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!("{groups} groups of experts by column");
+    // Only a backend with the 8-bit float kernels for weights by column runs groups on them.
+    let by_col = rusting_strata::backend::open(Some(bk), 0).unwrap().moe_f8_cols_ok();
+    assert!(!(mxfp4 && by_col) || groups > 0, "no group ran on the kernels for weights by column");
     drop(m);
     drop(g);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A prompt chunk in fast mode keeps its streams as halves only where each matrix that writes a block output has a kernel for that: with Q6_K, which has none,
+/// in some blocks they stay floats. The model is as wide as the real one, since only that width has the kernels. Against the same tokens in chunks too
+/// short for halves.
+#[test]
+fn streams_are_halves_only_with_a_kernel_for_every_output() {
+    let _env = fresh();
+    if backend_name() != "vulkan" { return eprintln!("SKIP: the kernels are Vulkan's"); }
+    if card().is_none() { return; }
+    // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
+    unsafe { for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"), ("STRATA_NEMO_FAST", "1")] { std::env::set_var(k, v); } }
+    let be = rusting_strata::backend::open(Some("vulkan"), 0).unwrap();
+    be.set_chunk_kernels(true);
+    if !be.nemo_halves_ok(3072) { return eprintln!("SKIP: the card does not take the kernels"); }
+    drop(be);
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_halves_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for types in [[GgmlType::BF16; 2], [GgmlType::Q8_0; 2], [GgmlType::BF16, GgmlType::Q6K]] {
+        let path = dir.join("wide.gguf");
+        build_wide(&path, 3072, 7, Exps::Outputs(types), 4, NUSED, 256, 4096, false, false, &HashMap::new());
+        let g = Gguf::open(&path).unwrap();
+        let mut m = NemoModel::new(&g).unwrap();
+        let t = toks(1000, 3);
+        let whole = m.prefill_all(&t).unwrap();
+        assert_eq!((whole.len(), m.chunk_halves()), (1000, !types.contains(&GgmlType::Q6K)), "{types:?}");
+        m.reset();
+        let parts: Vec<Vec<f32>> = t.chunks(400).flat_map(|t| { let l = m.prefill_all(t).unwrap(); assert!(!m.chunk_halves()); l }).collect();
+        let mut far: Vec<f32> = whole.iter().zip(&parts).map(|(a, b)| {
+            let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
+            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / range
+        }).collect();
+        far.sort_by(f32::total_cmp);
+        eprintln!("outputs: {types:?}: diff of the logits' range, median {:.2e}, 90 % {:.2e}, most {:.2e} over {} tokens", far[500], far[900], far[999], parts.len());
+        // Not the most: in this small model another expert for a token shows in all its logits, also between chunks of floats.
+        assert!(whole.iter().flatten().all(|v| v.is_finite()) && parts.len() == 1000 && far[900] < 0.1, "{types:?}");
+        let fell = rusting_strata::nemochonk::forward::dev_chunk_fallbacks();
+        assert!(fell.is_empty(), "{types:?}: the on-card chunks ran {fell:?} through the host");
+    }
+    // SAFETY: ENV_LOCK held.
+    unsafe { std::env::remove_var("STRATA_NEMO_FAST"); }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -947,6 +1063,9 @@ fn rows_grow_in_place_and_read_as_on_the_host() {
         std::env::set_var("STRATA_DS_BACKEND", bk);
         std::env::set_var("STRATA_NEMO_NOADMIT", "1");
         std::env::set_var("STRATA_NEMO_CHUNK", "2100");
+        // This test is about rows that grow. The blocked recurrent scan on Vulkan rounds differently from the host's, which turns a
+        // close choice in this model of random weights and shows as a jump in a decode step (`nemo_wy_prompt_and_state` checks the scan).
+        std::env::set_var("STRATA_NEMO_WY", "0");
     }
     let g = Gguf::open(&path).unwrap();
     let run = |n: usize, card: bool| {
@@ -979,7 +1098,7 @@ fn rows_grow_in_place_and_read_as_on_the_host() {
     rusting_strata::vulkan::NO_PORTIONS.store(false, std::sync::atomic::Ordering::Relaxed);
     assert!(before.iter().all(|r| r.1 == 4096) && after.iter().all(|r| r.1 > 4102 && r.2 == 4102), "{after:?} after {before:?}");
     // SAFETY: ENV_LOCK held.
-    unsafe { for v in ["STRATA_NEMO_NOADMIT", "STRATA_NEMO_CHUNK", "STRATA_NEMO_FAST"] { std::env::remove_var(v); } }
+    unsafe { for v in ["STRATA_NEMO_NOADMIT", "STRATA_NEMO_CHUNK", "STRATA_NEMO_FAST", "STRATA_NEMO_WY"] { std::env::remove_var(v); } }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1211,6 +1330,9 @@ fn the_chunk_follows_the_option_and_the_room_on_the_card() {
     let (size, l) = read(&mut m);
     assert!(size == 16384 && dev_chunk_lent() > before, "with --arena: {size}, {} layers borrowed", dev_chunk_lent() - before);
     same(&l, "dynamic with --arena");
+    // The prompt's first chunk found the cache empty. Experts it copied stay for the second, where the card has room.
+    eprintln!("with --arena: {} experts copied for the second chunk", m.chunk_ran().off);
+    assert!(m.chunk_ran().lent && m.chunk_ran().off < m.cfg.n_expert * m.cfg.n_layer / 2, "{:?}", m.chunk_ran());
     leave(tightest(100));
     let (size, l) = read(&mut m);
     margin(0);
@@ -1221,5 +1343,275 @@ fn the_chunk_follows_the_option_and_the_room_on_the_card() {
     set_chunk(Chunk::Unset);
     // SAFETY: ENV_LOCK held.
     unsafe { std::env::remove_var("STRATA_NEMO_FAST") };
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Whether `--lora` takes the tensor: the matrices the model multiplies with, outside the routed experts.
+fn is_target(name: &str, dims: &[u64]) -> bool {
+    dims.len() == 2 && !["hc_", "conv1d", "token_embd"].iter().any(|s| name.contains(s))
+}
+
+/// What a session ran on the card: prompt chunks, those of them that copied their experts after the routing, MoE layers of decode steps that
+/// chose their experts there, and the MTP head's drafts and prompt rows.
+type OnCard = [u64; 5];
+
+const LORA_LONG: usize = 5;
+
+/// The logits after every kind of step: a prompt of several chunks past the indexer's top-k, a piece below the on-card minimum, a few
+/// tokens, single tokens; then a short prompt and tokens within the top-k, which decode on the card where it can, and a chunk that copies
+/// its experts after the routing where there is an arena. With an MTP head also a token and its draft in one step, the token that takes
+/// the draft's place, and more such pairs. Then the head's guesses, and what of all this ran on the card. Without `long` it leaves out
+/// the first `LORA_LONG` steps, the ones past the top-k.
+fn lora_session(m: &mut NemoModel, long: bool) -> (Vec<(&'static str, Vec<f32>)>, Vec<u32>, OnCard) {
+    use rusting_strata::nemochonk::forward::{dev_chunks, routed};
+    let at = || { let r = routed(); [dev_chunks() as u64, 0, r.layers, r.head_drafts, r.head_rows] };
+    let (from, mut drafts) = (at(), vec![]);
+    let mut out = vec![];
+    if long {
+        out.extend([("prompt of 2300 tokens", m.prefill(&toks(2300, 5)).unwrap()), ("piece of 30 tokens", m.prefill(&toks(30, 8)).unwrap()),
+            ("piece of 3 tokens", m.prefill(&toks(3, 7)).unwrap()), ("token", m.step(5).unwrap()), ("token", m.step(9).unwrap())]);
+        assert_eq!(out.len(), LORA_LONG);
+        m.reset();
+    }
+    out.push(("prompt of 50 tokens", m.prefill(&toks(50, 5)).unwrap()));
+    out.push(("token after it", m.step(11).unwrap()));
+    out.push(("second token after it", m.step(12).unwrap()));
+    m.force_way(Some(true));
+    out.push(("chunk of 50 tokens", m.prefill(&toks(50, 6)).unwrap()));
+    let late = m.chunk_ran().routed as u64;
+    m.force_way(None);
+    out.push(("token after the chunk", m.step(15).unwrap()));
+    if m.has_mtp() {
+        drafts.push(m.draft(13).unwrap());
+        let (a, b) = m.verify(13, 20).unwrap();
+        out.extend([("token with a draft", a), ("its draft", b), ("token in the draft's place", m.rollback(Some(24)).unwrap())]);
+        for (t, d) in [(31, 7), (50, 66), (2, 41), (77, 18)] {
+            drafts.push(m.draft(t).unwrap());
+            let (a, b) = m.verify(t, d).unwrap();
+            m.accept();
+            out.extend([("another token with a draft", a), ("its draft", b)]);
+        }
+    }
+    let mut ran = at();
+    for (n, from) in ran.iter_mut().zip(from) { *n -= from; }
+    ran[1] = late;
+    (out, drafts, ran)
+}
+
+/// `--lora` (`nemochonk::lora`) against the same change made in the weights, W + m B A in F32, on the same backend, with random factors on every
+/// dense matrix: on the CPU, and on every GPU backend here in fast mode, without it, and in fast mode with half of the matrices on the host and a
+/// part of the experts on the CPU. The kernels have their own test in `lora.rs`, over all types and shapes. The dense matrices are F32, and BF16 on the FP8 grid as in the real file, this one with MXFP4 experts in an arena and the MTP head, so that a
+/// card that can chooses the experts of a decode step itself. Two adapters add up, strength 0 gives the bits of no adapter, and so does the
+/// model loaded after one with an adapter. With an adapter every step runs where it runs without. Each way of running is a process: it opens
+/// the GPU path once. The CPU's are one a file and run beside those on a card, which follow one another.
+/// `STRATA_TEST_BACKENDS` or `NEMO_TEST_BACKEND` leaves the other backends out; the CPU always runs.
+#[test]
+fn lora_at_run_time_matches_changed_weights() {
+    const NAME: &str = "lora_at_run_time_matches_changed_weights";
+    use rusting_strata::nemochonk::lora::set_loras;
+    let Some(dir) = std::env::var_os("NEMO_TEST_LORA").map(std::path::PathBuf::from) else {
+        let dir = std::env::temp_dir().join(format!("strata_nemochonk_lora_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |n: String| dir.join(n);
+        let (mut dense, mut all) = (0, 0);
+        // Seeds and prompts under which no expert choice is near a tie: another rounding of the weights alone can turn one.
+        for (f, grid, seed) in [("f32", false, [11, 12]), ("fp8", true, [22, 122])] {
+            let make = |p: &std::path::Path, add: &HashMap<String, Vec<f32>>| build_with(p, 7, if grid { Exps::Mxfp4 } else { Exps::F32 }, NE, NUSED, LAT, NFE, true, grid, add);
+            let base = file(format!("{f}.gguf"));
+            make(&base, &HashMap::new());
+            let g = Gguf::open(&base).unwrap();
+            let mut names: Vec<String> = g.tensors.values().filter(|t| is_target(&t.name, &t.dims) && !t.name.starts_with("blk.4.")).map(|t| t.name.clone()).collect();
+            names.sort();
+            assert_eq!(names.len(), 46, "{names:?}");
+            if !grid { dense = names.iter().map(|n| g.bytes(&g.tensors[n]).len()).sum(); }
+            all = all.max(g.tensors.values().map(|t| g.bytes(t).len()).sum::<usize>());
+            // One adapter on every matrix and one on a few, of ranks that are no multiple of anything.
+            let mut d = write_lora(&file(format!("{f}-all.lora")), &g, &names, 5, 0.3, seed[0]);
+            let few: Vec<String> = names.iter().step_by(3).cloned().collect();
+            for (n, e) in write_lora(&file(format!("{f}-few.lora")), &g, &few, 70, 0.4, seed[1]) { for (d, e) in d.get_mut(&n).unwrap().iter_mut().zip(e) { *d += 0.5 * e; } }
+            make(&file(format!("{f}-changed.gguf")), &d);
+        }
+        let mut ways: Vec<(String, Vec<(&str, String)>)> = ["f32", "fp8"].map(|f| (format!("cpu, {f}"), vec![("STRATA_DS_GPU", "0".into()), ("NEMO_TEST_FILE", f.into())])).into();
+        // The runs on a card take their turn with the other tests of this file, as those do among themselves.
+        let env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        rusting_strata::deepseek::mat::dev_free();
+        let only = common::selected_backends().or_else(|| std::env::var("NEMO_TEST_BACKEND").ok().map(|b| vec![b]));
+        for bk in ["vulkan", "hip", "cuda"] {
+            if only.as_ref().is_some_and(|o| !o.iter().any(|b| b == bk)) { eprintln!("SKIP: {bk} (filtered)"); continue; }
+            let route = match rusting_strata::backend::open(Some(bk), 0) { Ok(g) => g.nemo_dev_route_ok(), Err(e) => { eprintln!("SKIP: {bk}: {e:#}"); continue; } };
+            let on = |more: &[(&'static str, String)]| [&[("STRATA_DS_GPU", "1".to_string()), ("STRATA_DS_BACKEND", bk.to_string())], more].concat();
+            // Room for the whole model. Without a budget the expert cache takes most of the card's free memory.
+            let room = ("STRATA_DS_GPU_EXPERTS", format!("{}", (all + (64 << 20)) as f64 / 1e9));
+            ways.push((format!("{bk}, fast"), on(&[room.clone(), ("STRATA_NEMO_FAST", "1".into()), ("NEMO_TEST_ROUTE", (route as u8).to_string())])));
+            ways.push((bk.into(), on(&[room])));
+            // The budget bounds the routed experts alone.
+            ways.push((format!("{bk}, fast, half of the matrices and a part of the experts on the CPU"), on(&[("STRATA_NEMO_FAST", "1".into()), ("NEMO_TEST_HOST", "2".into()), ("STRATA_DS_GPU_EXPERTS", format!("{}", dense as f64 / 2e9))])));
+        }
+        let command = |vars: Vec<(&str, String)>| {
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", NAME, "--nocapture"]).env("NEMO_TEST_LORA", &dir).env("STRATA_NEMO_CHUNK", "512").env("STRATA_FIXED_EXPERTS", "1").env("STRATA_NEMO_MTP_MIN_P", "0");
+            // Two threads, as the servers in tests/serve.rs: these matrices are too small for more, and other tests run beside this one.
+            c.env("RAYON_NUM_THREADS", "2");
+            for v in ["STRATA_DS_BACKEND", "STRATA_NEMO_FAST", "STRATA_DS_GPU_EXPERTS", "NEMO_TEST_FILE"] { c.env_remove(v); }
+            c.envs(vars);
+            c
+        };
+        let mut bad = vec![];
+        let mut done = |way: String, out: std::process::Output| {
+            let err = String::from_utf8_lossy(&out.stderr);
+            eprintln!("== {way}\n{err}");
+            if !(out.status.success() && err.contains("lora: compared")) { bad.push(way); }
+        };
+        let (host, card): (Vec<_>, Vec<_>) = ways.into_iter().partition(|w| w.0.starts_with("cpu"));
+        let beside: Vec<_> = host.into_iter().map(|(way, vars)| {
+            let mut c = command(vars);
+            (way, std::thread::spawn(move || c.output().unwrap()))
+        }).collect();
+        for (way, vars) in card { done(way, command(vars).output().unwrap()); }
+        drop(env);
+        for (way, run) in beside { done(way, run.join().unwrap()); }
+        let _ = std::fs::remove_dir_all(&dir);
+        return assert!(bad.is_empty(), "failed: {bad:?}");
+    };
+    let gpu = std::env::var("STRATA_DS_GPU").as_deref() == Ok("1");
+    let file = |n: &str| dir.join(n);
+    let spec = |n: &str, s: f32| (file(n).to_str().unwrap().to_string(), s);
+    let run = |f: &str, loras: Vec<(String, f32)>, long: bool| {
+        set_loras(loras);
+        let g = Gguf::open_with_moe_options(&file(&format!("{f}.gguf")), rusting_strata::gguf::MoeOptions { arena: gpu && f.starts_with("fp8"), ..Default::default() }).unwrap();
+        let mut m = NemoModel::new(&g).unwrap();
+        if f.starts_with("fp8") { m.attach_mtp(&g).unwrap(); }
+        let out = lora_session(&mut m, long);
+        drop(m);
+        rusting_strata::deepseek::mat::dev_free();
+        out
+    };
+    let far = |a: &[f32], b: &[f32]| {
+        let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / range
+    };
+    let same = |what: &str, a: &[(&str, Vec<f32>)], b: &[(&str, Vec<f32>)]| for ((step, a), (_, b)) in a.iter().zip(b) {
+        assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "{step}: {what} changes the logits");
+    };
+    let mut bad: Vec<String> = vec![];
+    // The first five steps are past the indexer's top-k. There a single step can be 0.005 off, a key at the border of the selection; the same
+    // step is within 0.001 with a top-k that takes every key. Where the CPU runs MXFP4 experts, on 8-bit inputs, another rounding of these
+    // moves a step as much, and with less room the model with F32 weights has other experts there.
+    let most = |step: usize, on_cpu: bool| if step < 5 || on_cpu { 0.01 } else { 0.002 };
+    let on_host = std::env::var("NEMO_TEST_HOST").map_or(0, |n| n.parse().unwrap());
+    rusting_strata::nemochonk::forward::leave_on_host(on_host);
+    let roomy = on_host == 0;
+    // The steps past the top-k take seconds on the host and run only in fast mode, which has them on the card.
+    let long = gpu && on_host == 0 && std::env::var_os("STRATA_NEMO_FAST").is_some();
+    let first = if long { 0 } else { LORA_LONG };
+    let only = std::env::var("NEMO_TEST_FILE").ok();
+    for f in ["f32", "fp8"].into_iter().filter(|f| only.as_deref().is_none_or(|o| o == *f)) {
+        let (plain, _, plain_ran) = run(f, vec![], long);
+        if on_host == 0 { same("strength 0", &run(f, vec![spec(&format!("{f}-all.lora"), 0.0)], long).0, &plain); }
+        let (got, drafts, ran) = run(f, vec![spec(&format!("{f}-all.lora"), 1.0), spec(&format!("{f}-few.lora"), 0.5)], long);
+        if on_host == 0 { same("an adapter that is gone", &run(f, vec![], long).0, &plain); }
+        let (here, here_drafts, _) = run(&format!("{f}-changed"), vec![], long);
+        eprintln!("lora {f}: on the card {ran:?}, without an adapter {plain_ran:?}; the head guesses {drafts:?}, with the changed weights {here_drafts:?}");
+        assert_eq!(ran, plain_ran, "{f}: an adapter moves steps to or from the card");
+        // The three MoE layers of all eleven decode steps, and the head's five drafts.
+        assert!(f != "fp8" || std::env::var("NEMO_TEST_ROUTE").as_deref() != Ok("1") || ran[1..4] == [1, 33, 5] && ran[0] > 0 && ran[4] > 0, "a way on the card did not run");
+        assert!(on_host == 0 || ran == [0; 5], "{f}: steps all on the card, with matrices that are not");
+        if drafts != here_drafts { bad.push(format!("{f}, the head's guesses")); }
+        for (i, ((what, l), (_, here))) in got.iter().zip(&here).enumerate() {
+            let (err, moved) = (far(l, here), far(&plain[i].1, here));
+            eprintln!("lora {f}, {what}: {err:.5} of the logits' range from the changed weights, which moved them by {moved:.3}");
+            if !(l.iter().all(|x| x.is_finite()) && err <= most(i + first, f == "fp8" && !(roomy && ran[2] > 0)) && moved > 10.0 * err) { bad.push(format!("{f}, {what}")); }
+        }
+    }
+    assert!(bad.is_empty(), "too far from the changed weights: {bad:?}");
+    // What cannot be applied is refused, with its name.
+    let g = Gguf::open(&file("f32.gguf")).unwrap();
+    let refused = |loras: Vec<(String, f32)>| { set_loras(loras); let e = format!("{:#}", NemoModel::new(&g).err().expect("an adapter that cannot be applied loads")); eprintln!("lora: refused: {e}"); e };
+    write_lora(&file("one.lora"), &g, &["blk.1.ffn_up_shexp.weight".into()], 2, 0.1, 3);
+    let bytes = std::fs::read(file("one.lora")).unwrap();
+    let edited = |from: &str, to: &str| {
+        assert_eq!(from.len(), to.len());
+        let mut b = bytes.clone();
+        for i in 0..b.len() - from.len() { if b[i..].starts_with(from.as_bytes()) { b[i..i + from.len()].copy_from_slice(to.as_bytes()); } }
+        std::fs::write(file("bad.lora"), b).unwrap();
+        vec![spec("bad.lora", 1.0)]
+    };
+    let target = "blk.1.ffn_up_shexp.weight";
+    assert!(refused(edited(target, "blk.1.ffn_up_wrong.weight")).contains("blk.1.ffn_up_wrong.weight"));
+    assert!(refused(edited(target, "blk.01.ffn_up_exps.weight")).contains("routed experts"));
+    assert!(refused(edited(target, "blk.00.ssm_conv1d.weight_")).contains("no matrix named"));
+    // The MTP head has no adapters.
+    assert!(refused(edited(target, "blk.4.ffn_up_shexp.weight")).contains("blk.4.ffn_up_shexp.weight"));
+    // Another matrix's shape, and at strength 0 too: a wrong file is a wrong file.
+    assert!(refused(edited(target, "blk.1.ffn_dn_shexp.weight")).contains("blk.1.ffn_dn_shexp.weight"));
+    let wrong = edited("blk.1.ffn_up_shexp.weight", "blk.1.indexer.proj.weight");
+    assert!(refused(vec![(wrong[0].0.clone(), 0.0)]).contains("the adapter's"));
+    // Something beside A and B: a magnitude, as DoRA has it.
+    assert!(!refused(edited("lora_b", "lora_m")).is_empty());
+    set_loras(vec![]);
+    drop(g);
+    eprintln!("lora: compared");
+}
+
+/// `tools/convert_nemochonk_lora.py` on a PEFT adapter with names of both kinds: every target of the model gets the change the adapter makes
+/// in the checkpoint, whose k, v and beta of a recurrent block have their rows by [head][update] where the GGUF has them by [update][head].
+/// rsLoRA, and a target with an alpha and one with a rank of its own.
+#[test]
+fn a_peft_adapter_converts() {
+    let tool = concat!(env!("CARGO_MANIFEST_DIR"), "/tools/convert_nemochonk_lora.py");
+    if !std::process::Command::new("python3").args(["-c", "import numpy"]).output().is_ok_and(|o| o.status.success()) { return eprintln!("skip: no python3 with numpy"); }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_peft_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (model, out) = (dir.join("m.gguf"), dir.join("out.gguf"));
+    build(&model);
+    // (module, rank, alpha, its matrices with their rows and, by [head][update], the rows a head has in an update).
+    type Parts = &'static [(&'static str, usize, Option<usize>)];
+    let modules: [(&str, usize, f32, Parts); 4] = [
+        ("model.layers.0.mixer.in_proj_qkv", 2, 6.0, &[("blk.0.attn_q", NH_GDP * DK, None), ("blk.0.attn_k", 3 * NH_GDP * DK, Some(DK)), ("blk.0.attn_v", 3 * NH_GDP * DV, Some(DV))]),
+        // The checkpoint counts the mixer and the FFN of a block as a layer each.
+        ("layers.2.attention.wq", 2, 3.0, &[("blk.1.attn_q", NH * HD, None)]),
+        ("layers.3.shared_experts.w1", 2, 6.0, &[("blk.1.ffn_up_shexp", NFE, None)]),
+        ("layers.4.attention.w_beta", 3, 6.0, &[("blk.2.ssm_beta", 3 * NH_GDP, Some(1))]),
+    ];
+    std::fs::write(dir.join("adapter_config.json"), r#"{"peft_type": "LORA", "r": 2, "lora_alpha": 6, "use_rslora": true, "alpha_pattern": {"attention.wq": 3}, "rank_pattern": {"attention.w_beta": 3}}"#).unwrap();
+    let value = |k: usize, i: usize| ((i * 37 + k * 11 + i / 7) % 101) as f32 / 50.0 - 1.0;
+    let (mut head, mut data, mut want) = (serde_json::Map::new(), Vec::<u8>::new(), HashMap::new());
+    for (k, (module, rank, alpha, parts)) in modules.iter().enumerate() {
+        let rows: usize = parts.iter().map(|p| p.1).sum();
+        let (a, b): (Vec<f32>, Vec<f32>) = ((0..rank * N).map(|i| value(k, i)).collect(), (0..rows * rank).map(|i| value(k + 9, i)).collect());
+        for (n, shape, v) in [("A", [*rank, N], &a), ("B", [rows, *rank], &b)] {
+            let at = data.len();
+            data.extend(v.iter().flat_map(|v| v.to_le_bytes()));
+            head.insert(format!("base_model.model.{module}.lora_{n}.weight"), serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [at, data.len()]}));
+        }
+        let m = alpha / (*rank as f32).sqrt();
+        let change = |row: usize| -> Vec<f32> { (0..N).map(|c| m * (0..*rank).map(|r| b[row * rank + r] * a[r * N + c]).sum::<f32>()).collect() };
+        let mut first = 0;
+        for &(name, rows, each) in *parts {
+            let from = |row: usize| match each { None => row, Some(d) => { let (u, h) = (row / d / NH_GDP, row / d % NH_GDP); (h * 3 + u) * d + row % d } };
+            want.insert(format!("{name}.weight"), (0..rows).flat_map(|r| change(first + from(r))).collect::<Vec<f32>>());
+            first += rows;
+        }
+    }
+    let write = |head: &serde_json::Map<String, serde_json::Value>| {
+        let h = serde_json::Value::from(head.clone()).to_string();
+        std::fs::write(dir.join("adapter_model.safetensors"), [&(h.len() as u64).to_le_bytes(), h.as_bytes(), &data].concat()).unwrap();
+        std::process::Command::new("python3").arg(tool).args([&dir, &model, &out]).output().unwrap()
+    };
+    let o = write(&head);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let l = rusting_strata::model::load_lora(out.to_str().unwrap(), 1.0).unwrap();
+    assert_eq!(l.entries.len(), want.len());
+    for (name, want) in &want {
+        let e = &l.entries[name];
+        for (i, w) in want.iter().enumerate() {
+            let got = l.alpha / e.rank as f32 * (0..e.rank).map(|r| e.b[0][i / N * e.rank + r] * e.a[0][r * N + i % N]).sum::<f32>();
+            assert!((got - w).abs() < 1e-4, "{name}, row {}, column {}: {got}, not {w}", i / N, i % N);
+        }
+    }
+    // A module the model has no place for is an error, not left out.
+    for n in ["A", "B"] { let t = head.remove(&format!("base_model.model.layers.3.shared_experts.w1.lora_{n}.weight")).unwrap(); head.insert(format!("base_model.model.layers.3.shared_experts.w9.lora_{n}.weight"), t); }
+    let o = write(&head);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("shared_experts.w9"));
     let _ = std::fs::remove_dir_all(&dir);
 }

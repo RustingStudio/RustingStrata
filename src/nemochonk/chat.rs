@@ -2,7 +2,7 @@
 //! template's reasoning effort; the projections and resident experts on the GPU when it is open, the K/V and the
 //! recurrent state kept across requests while the new prompt extends them or a checkpoint of them (`serve`).
 //! Tool calls (`[TOOL_CALLS]name[ARGS]{..}`) go out as OpenAI `tool_calls`, `tool_choice` is enforced; `serve` takes images.
-use super::forward::NemoModel;
+use super::forward::{Logits, NemoModel};
 use crate::{chat::{Json, Msg}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{BufRead, Write};
@@ -277,6 +277,8 @@ pub struct Steer {
     /// The prompt ends inside a thinking block (an assistant message last with reasoning and no text): the reply
     /// starts in the reasoning.
     pub think_open: bool,
+    /// The text may end the reply (stop strings): no token is read before its text is out, so the next request goes on from the end.
+    stops: bool,
 }
 
 impl Steer {
@@ -287,6 +289,7 @@ impl Steer {
     /// `new` with the request's `thinking_budget` (else `budget`) and `tool_choice`.
     pub fn for_request(tok: &Tokenizer, q: &crate::serve::ChatRequest, budget: usize) -> Result<Self> {
         let mut s = Steer::new(tok, q.thinking_budget.unwrap_or(budget));
+        s.stops = !q.stop.is_empty();
         let calls = tok.token_id(CALLS);
         if !q.tool_calls || q.tools.is_empty() { s.ban = calls; }
         if !q.tool_calls || !q.tool_required || q.tools.is_empty() { return Ok(s); }
@@ -318,8 +321,19 @@ impl Steer {
             for (t, l) in logits.iter_mut().enumerate() { if t as u32 != first && Some(t as u32) != self.ids[0] { *l = f32::NEG_INFINITY; } }
         }
         if self.call.is_some() { for &e in &self.eos { logits[e as usize] = f32::NEG_INFINITY; } }
+        self.forced(part)
+    }
+
+    fn forced(&mut self, part: Part) -> Option<u32> {
         if self.budget > 0 && part == Part::Think && self.think_n >= self.budget && self.queue.is_empty() { self.queue.extend(self.ids[1]); }
         self.queue.pop_front()
+    }
+
+    /// `next` where only the best logits are at hand; None (nothing changed) where it bans by the whole row.
+    fn next_best(&mut self, part: Part, best: &mut Vec<(u32, f32)>) -> Option<Option<u32>> {
+        if self.call.is_some() { return None; }
+        if let Some(b) = self.ban { best.retain(|x| x.0 != b); }
+        Some(self.forced(part))
     }
 
     /// Token `t` moved the reply from part `was` to `now`.
@@ -348,70 +362,106 @@ fn think_or_grammar(smp: &mut Sampler, tok: &Tokenizer, think_open: bool) {
 /// model ended the reply itself (EOS). Where the card has no room for the next token the reply ends as at the context's
 /// end; the error says what is missing.
 fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, logits: Vec<f32>, n: usize, piece: impl FnMut(Part, &str) -> bool) -> (Vec<u32>, bool, Option<anyhow::Error>) {
-    let mut carry = None;
+    let mut carry = Carry::new();
     let (out, eos, full) = decode_steps(m, tok, smp, steer, logits, n, piece, &mut carry);
+    m.ahead_end();
     // A draft still being checked when the reply ends is not part of it: the model goes back to the token before.
-    let back = if carry.is_some() { m.rollback(None).err() } else { None };
+    let back = if carry.is_empty() { None } else { m.rollback(None).err() };
     (out, eos, full.or(back))
 }
 
 /// `decode`'s loop; `carry` is the draft being checked when it ends (`feed`).
 #[allow(clippy::too_many_arguments)]
-fn decode_steps(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, mut logits: Vec<f32>, n: usize, mut piece: impl FnMut(Part, &str) -> bool,
-                carry: &mut Option<(u32, Vec<f32>)>) -> (Vec<u32>, bool, Option<anyhow::Error>) {
+fn decode_steps(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, logits: Vec<f32>, n: usize, mut piece: impl FnMut(Part, &str) -> bool,
+                carry: &mut Carry) -> (Vec<u32>, bool, Option<anyhow::Error>) {
     let eos = tok.eos_ids();
     let base = smp.temp;
     let (mut parts, mut out) = (Parts::new(tok), vec![]);
     if steer.think_open { (parts.part, parts.first) = (Part::Think, false); }
     think_or_grammar(smp, tok, steer.think_open);
+    let mut logits = Logits::Row(logits);
     for i in 0..n {
         if smp.think_temp.is_some() || smp.answer_temp.is_some() { smp.temp = smp.phase_temp(parts.part == Part::Think, base); }
-        let next = match steer.next(i, parts.part, &mut logits) {
-            Some(t) => { smp.note(t as usize); t }
-            None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
+        let settled = match &mut logits {
+            Logits::Best(best, floor) => match steer.next_best(parts.part, best) {
+                Some(Some(t)) => { smp.note(t as usize); Some(t) }
+                Some(None) => smp.pick_best(best, *floor).ok().flatten().map(|t| t as u32),
+                None => None,
+            },
+            Logits::Row(_) => None,
         };
+        let next = settled.unwrap_or_else(|| {
+            let mut row = match std::mem::replace(&mut logits, Logits::Row(vec![])) { Logits::Row(l) => l, Logits::Best(..) => m.last_row() };
+            match steer.next(i, parts.part, &mut row) {
+                Some(t) => { smp.note(t as usize); t }
+                None => smp.pick(&row).unwrap_or_else(|_| crate::ops::argmax(&row)) as u32,
+            }
+        });
         if eos.contains(&next) { return (out, true, None); }
         out.push(next);
         crate::term::decoded(1);
-        let was = parts.part;
-        if !parts.push(tok, next, &mut piece) { return (out, false, None); }
-        steer.took(next, was, parts.part, smp);
-        if i + 1 < n { match feed(m, next, i + 2 < n && m.mtp_ready(), carry) { Ok(l) => logits = l, Err(e) => return (out, false, Some(e)) } }
+        // The text goes out while the card runs the next step, which needs only the token. It goes first where no step follows and where it may
+        // end the reply. Where it ends it all the same (the client is gone), the caller takes back the drafts that went in with the token.
+        let mut emit = |parts: &mut Parts, steer: &mut Steer, smp: &mut Sampler| {
+            let was = parts.part;
+            let goes_on = parts.push(tok, next, &mut piece);
+            if goes_on { steer.took(next, was, parts.part, smp); }
+            goes_on
+        };
+        let (mut due, mut goes_on) = (true, true);
+        if i + 1 == n || steer.stops { (due, goes_on) = (false, emit(&mut parts, steer, smp)); }
+        if !goes_on { return (out, false, None); }
+        if i + 1 < n {
+            let range = smp.best_range();
+            let mut work = || if std::mem::take(&mut due) { goes_on = emit(&mut parts, steer, smp) };
+            let l = feed(m, next, n - i - 1, carry, range, &mut work);
+            // Beside no step: the token was a draft that held, or the step failed first.
+            work();
+            if !goes_on { return (out, false, None); }
+            match l { Ok(l) => logits = l, Err(e) => return (out, false, Some(e)) }
+        }
     }
     (out, false, None)
 }
 
-/// Feeds the model `next` and returns the logits after it. With `draft` and an MTP head it also drafts the token after
-/// `next` and feeds the model both; `carry` is that draft and the logits after it. The next token fed either is the draft,
-/// which then costs no step, or the model goes back and takes the token that was sampled instead. An error when the card has
-/// no room for `next`; without room for the draft beside it, `next` goes in alone.
-fn feed(m: &mut NemoModel, next: u32, draft: bool, carry: &mut Option<(u32, Vec<f32>)>) -> Result<Vec<f32>> {
-    match carry.take() {
+/// The drafts still being checked, each with the logits after it.
+type Carry = std::collections::VecDeque<(u32, Logits)>;
+
+/// Feeds the model `next` and returns the logits after it, of which `left` tokens are still to be taken. With an MTP head drafts of the tokens after
+/// `next` go in beside it (`NemoModel::step_drafts`); `carry` has those and the logits after each. The next token fed either is the first of
+/// them, which then costs no step, or the model goes back and takes the token that was sampled instead. An error when the card has
+/// no room for `next`. The best logits within `range` do (`NemoModel::step_best`). `work` is
+/// done while the card runs the step, where there is one (`NemoModel::step_best_while`).
+fn feed(m: &mut NemoModel, next: u32, left: usize, carry: &mut Carry, range: Option<f32>, work: &mut dyn FnMut()) -> Result<Logits> {
+    match carry.pop_front() {
         Some((d, after)) if d == next => { m.accept(); return Ok(after); }
-        // Where a pair is one submission, `next` goes in with a draft of its own like any other token.
-        Some(_) if m.pairs_on_card() => { m.rollback(None)?; }
-        Some(_) => return m.rollback(Some(next)),
+        Some(_) => {
+            carry.clear();
+            m.draft_failed();
+            // Where a step with drafts is one submission, `next` goes in with drafts of its own like any other token.
+            if !m.pairs_on_card() { work(); return m.rollback(Some(next)).map(Logits::Row); }
+            m.rollback(None)?;
+        }
         None => {}
     }
-    if draft && let Some(d) = m.draft(next) && let Ok((now, after)) = m.verify(next, d) {
-        *carry = Some((d, after));
-        return Ok(now);
-    }
-    m.step(next)
+    let (now, drafts) = m.step_drafts(next, left, range, work)?;
+    carry.extend(drafts);
+    Ok(now)
 }
 
 /// Greedy decode of up to `n` tokens after `logits` for `bench`, drafting with the head when one is attached (the same
 /// steps as `decode_steps`). Returns the tokens taken; the model ends with no draft pending.
 pub fn decode_greedy(m: &mut NemoModel, logits: Vec<f32>, eos: &[u32], n: usize) -> Result<usize> {
-    let (mut logits, mut carry, mut k) = (logits, None, 0);
+    let (mut logits, mut carry, mut k) = (Logits::Row(logits), Carry::new(), 0);
     for i in 0..n {
-        let next = crate::ops::argmax(&logits) as u32;
+        let next = match &logits { Logits::Row(l) => crate::ops::argmax(l) as u32, Logits::Best(b, _) => b[0].0 };
         if eos.contains(&next) { break; }
         k += 1;
         if i + 1 == n { break; }
-        logits = feed(m, next, i + 2 < n && m.mtp_ready(), &mut carry)?;
+        logits = feed(m, next, n - i - 1, &mut carry, Some(0.0), &mut || ())?;
     }
-    if carry.is_some() { m.rollback(None)?; }
+    m.ahead_end();
+    if !carry.is_empty() { m.rollback(None)?; }
     Ok(k)
 }
 
@@ -436,7 +486,7 @@ fn open_model<'a>(g: &'a Gguf, mtp: Option<&'a Gguf>) -> Result<NemoModel<'a>> {
     let mut m = NemoModel::new(g)?;
     if let Some(h) = mtp {
         m.attach_mtp(h)?;
-        crate::say!("nemochonk: MTP head loaded, drafting one token a step");
+        crate::say!("nemochonk: MTP head loaded, drafting up to {} tokens a step", super::MTP.load(std::sync::atomic::Ordering::Relaxed));
     }
     Ok(m)
 }
@@ -632,6 +682,8 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         req += 1;
         let mut smp = request_sampler(&smp, q, tok, name, seed)?;
+        // With a seed, and without sampling, the same request gives the same reply: no drafts by the clock then.
+        m.begin_drafts(q.seed.or(seed).is_none() && smp.temp > 0.0);
         let mut steer = Steer::for_request(tok, q, budget)?;
         let text = render(&q.messages, &q.tools, effort(q.think.or(Some(think_default)), q.reasoning_effort.as_deref()))?;
         steer.think_open = continues_thinking(&q.messages);
