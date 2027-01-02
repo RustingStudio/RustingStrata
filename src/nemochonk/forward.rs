@@ -501,7 +501,7 @@ fn note_no_transfer_queue() {
 fn expert_homes(g: &Gguf, first: usize, layers: &mut [Layer], cap: usize, cols: Option<usize>, downs_only: bool) -> Vec<crate::backend::Buf> {
     const SPARE: usize = 6 << 30;
     let Some(d) = crate::deepseek::mat::dev::get() else { return vec![] };
-    let d = d.lock().unwrap();
+    let mut d = d.lock().unwrap();
     let Some(p) = d.parts.first() else { return vec![] };
     let t0 = std::time::Instant::now();
     let offered = matches!(p.be.alloc_host_mapped(1 << 20), Ok(Some(_)));
@@ -537,29 +537,40 @@ fn expert_homes(g: &Gguf, first: usize, layers: &mut [Layer], cap: usize, cols: 
             crate::say!("warning: --arena needs {:.1} GB for this model, but only {:.1} GB are available. This can be slower than without --arena", all as f64 / 1e9, bytes as f64 / 1e9);
         }
     }
-    if !full && d.parts.len() == 1 && p.be.moe_f8_cols_ok() && let Some(ne) = cols { down_by_column(downs, ne); }
+    if !full && d.parts.len() == 1 && p.be.moe_f8_cols_ok() && let Some(ne) = cols {
+        let reach = down_by_column(downs, ne);
+        // An MTP head's matrices come after the trunk's.
+        d.down_reach = if first == 0 { Some(reach) } else { d.down_reach.map(|r| r.max(reach)) };
+    }
     homes
 }
 
 /// The down experts stored by column in their host memory (`GgmlType::MXFP4Cols`), each in place: after the squared ReLU 85 to
 /// 91 % of the activation is zero, and neither the CPU worker nor the card reads the columns of a zero while decoding. All of
-/// them or none. `at` is where a matrix lies.
+/// them or none. `at` is where a matrix lies. Returns the most any of their rows can make of an x up to 1 (`mxfp4_cols::reach`), infinity for none.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-fn down_by_column(downs: Vec<(&mut Mat, *mut u8)>, ne: usize) {
+fn down_by_column(downs: Vec<(&mut Mat, *mut u8)>, ne: usize) -> f32 {
     use crate::{cpu_moe::mxfp4_cols, quant::GgmlType};
-    if downs.is_empty() || downs.iter().any(|(m, _)| m.ty != GgmlType::MXFP4 || m.scale != 1.0 || m.rows % ne != 0 || !mxfp4_cols::takes(m.rows / ne, m.cols)) { return; }
+    if downs.is_empty() || downs.iter().any(|(m, _)| m.ty != GgmlType::MXFP4 || m.scale != 1.0 || m.rows % ne != 0 || !mxfp4_cols::takes(m.rows / ne, m.cols)) { return f32::INFINITY; }
+    let mut most = 0f32;
     for (m, at) in downs {
         let (len, one) = (m.data.len(), m.data.len() / ne);
         m.data = &[];
         // SAFETY: `len` bytes of the matrix's own allocation (`expert_homes`), which nothing reads yet: its only slice went
         // the line above, and nothing was copied to the card.
-        unsafe { std::slice::from_raw_parts_mut(at, len) }.par_chunks_mut(one).for_each_init(Vec::new, |buf, e| mxfp4_cols::to_cols(e, m.cols, buf));
+        let reach = unsafe { std::slice::from_raw_parts_mut(at, len) }.par_chunks_mut(one).map_init(Vec::new, |buf, e| {
+            let r = mxfp4_cols::reach(e, m.cols);
+            mxfp4_cols::to_cols(e, m.cols, buf);
+            r
+        }).reduce(|| 0.0, f32::max);
+        most = most.max(reach);
         m.data = unsafe { std::slice::from_raw_parts(at, len) };
         m.ty = GgmlType::MXFP4Cols;
     }
+    most
 }
 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-fn down_by_column(_downs: Vec<(&mut Mat, *mut u8)>, _ne: usize) {}
+fn down_by_column(_downs: Vec<(&mut Mat, *mut u8)>, _ne: usize) -> f32 { f32::INFINITY }
 
 static HITS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 static PROF_HITS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
@@ -644,6 +655,18 @@ fn pin_experts<'a>(exps: &[Mat<'a>]) -> Option<HostPins<'a>> {
     if pins.bytes() > 0 { crate::say!("expert pages: registered {} MB with the device in {:.1} s (staging copies DMA from them)", pins.bytes() >> 20, t0.elapsed().as_secs_f64()); }
     Some(pins)
 }
+
+/// Whether a prompt chunk multiplies its routed experts in 8-bit integers where the backend has the kernels, and scores the indexer's keys
+/// without what the rounding of the queries left. Fast mode, unless a test says otherwise (`force_int8`).
+pub fn int8() -> bool {
+    match INT8.load(std::sync::atomic::Ordering::Relaxed) { 0 => fast(), x => x == 2 }
+}
+
+static INT8: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// For tests, which hold `int8` against the paths it stands in for: on or off whatever fast mode says, `None` to follow it again.
+#[doc(hidden)]
+pub fn force_int8(on: Option<bool>) { INT8.store(on.map_or(0, |x| 1 + x as u8), std::sync::atomic::Ordering::Relaxed) }
 
 fn gpu_moe_min() -> usize { std::env::var("STRATA_NEMO_GPU_MOE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(48) }
 

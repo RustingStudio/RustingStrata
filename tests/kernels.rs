@@ -3263,7 +3263,8 @@ fn qsa_chunk_kernels_match_per_row_kernels() {
 /// `idx_scores_cm` (Vulkan with f16 cooperative matrices, a prefill chunk's sparse-attention scores). QSA's against
 /// `qsa_score` (8 rows a call; rounding both inputs to f16 moves a score of these by about 3e-4): rows below and past `top` blocks, a partial last block, more than one dispatch of 64
 /// rows. NemoChonk's against f64 sums: keys on the f16 grid, queries from 1e-6 to 3e5 (past f16's range), weights of both
-/// signs; the error is relative to the magnitude of the products. No score past a row's last visible key is written.
+/// signs; the error is relative to the magnitude of the products, with and without what the rounding of the queries left. No
+/// score past a row's last visible key is written.
 #[test]
 fn idx_scores_cm_match_f32() {
     let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
@@ -3303,30 +3304,38 @@ fn idx_scores_cm_match_f32() {
     for size in [1e-6f32, 1.0, 300.0, 3e5] {
         let q = rand(nt * 512, size);
         let w: Vec<f32> = rand(nt * 4, 0.1).iter().enumerate().map(|(i, x)| (1.0 + x) * [1.0, -1.0][i % 2]).collect();
-        let (qb, wb, out) = (up(g, &q), up(g, &w), up(g, &vec![0u32; nt * nk]));
-        assert!(vk.idx_scores_cm(qb.addr(), Some((wb.addr(), scale)), kb.addr(), out.addr(), 0, nk - nt, nt, nk, 0).unwrap());
-        let got = down::<u32>(g, &out);
-        let mut worst = 0f64;
-        for t in 0..nt {
-            for j in 0..nk {
-                let v = got[t * nk + j];
-                // Key 0 is a NaN's: no score has it.
-                if j > nk - nt + t { assert_eq!(v, 0, "row {t}: key {j} was written"); continue; }
-                let (mut sum, mut mag) = (0f64, 0f64);
-                for h in 0..4 {
-                    let (d, m) = q[(t * 4 + h) * 128..][..128].iter().zip(&k[j * 128..][..128])
-                        .map(|(a, b)| *a as f64 * *b as f64).fold((0f64, 0f64), |(s, m), x| (s + x, m + x.abs()));
-                    let wh = w[t * 4 + h] as f64 * scale as f64;
-                    sum += d.max(0.0) * wh;
-                    mag += m * wh.abs();
+        // With what the rounding of the queries left, and without it (fast mode). Without it a query is off by at most 2^-11 of
+        // itself, and over the 128 products of a head and the 4 heads such errors mostly cancel: an RMS of about 1e-5 of the products.
+        for (int8, limit) in [(false, 1e-6), (true, 1e-4)] {
+            rusting_strata::nemochonk::forward::force_int8(Some(int8));
+            let (qb, wb, out) = (up(g, &q), up(g, &w), up(g, &vec![0u32; nt * nk]));
+            assert!(vk.idx_scores_cm(qb.addr(), Some((wb.addr(), scale)), kb.addr(), out.addr(), 0, nk - nt, nt, nk, 0).unwrap());
+            let got = down::<u32>(g, &out);
+            let mut worst = 0f64;
+            for t in 0..nt {
+                for j in 0..nk {
+                    let v = got[t * nk + j];
+                    // Key 0 is a NaN's: no score has it.
+                    if j > nk - nt + t { assert_eq!(v, 0, "row {t}: key {j} was written"); continue; }
+                    let (mut sum, mut mag) = (0f64, 0f64);
+                    for h in 0..4 {
+                        let (d, m) = q[(t * 4 + h) * 128..][..128].iter().zip(&k[j * 128..][..128])
+                            .map(|(a, b)| *a as f64 * *b as f64).fold((0f64, 0f64), |(s, m), x| (s + x, m + x.abs()));
+                        let wh = w[t * 4 + h] as f64 * scale as f64;
+                        sum += d.max(0.0) * wh;
+                        mag += m * wh.abs();
+                    }
+                    let s = f32::from_bits(if v >> 31 != 0 { v ^ 0x80000000 } else { !v });
+                    worst = worst.max((s as f64 - sum).abs() / mag);
                 }
-                let s = f32::from_bits(if v >> 31 != 0 { v ^ 0x80000000 } else { !v });
-                worst = worst.max((s as f64 - sum).abs() / mag);
             }
+            eprintln!("NemoChonk, queries of {size:e}, int8 {int8}: largest error {worst:.1e} of the products");
+            assert!(worst < limit, "queries of {size:e}, int8 {int8}: error {worst:e}");
+            // The two must differ: else one of them did not run.
+            assert!(!int8 || worst > 1e-6, "queries of {size:e}: as close without the rest as with it");
         }
-        eprintln!("NemoChonk, queries of {size:e}: largest error {worst:.1e} of the products");
-        assert!(worst < 1e-6, "queries of {size:e}: error {worst:e}");
     }
+    rusting_strata::nemochonk::forward::force_int8(None);
 }
 
 /// A deep decode or verify step may select with the backend's multi-block kernels (`par`, HIP's `qsa_sel_*`): the cell

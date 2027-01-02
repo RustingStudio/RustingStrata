@@ -1,0 +1,4 @@
+#version 460
+// moe_i8.glsl, tiles of up to 512 rows.
+#define TB 512
+#include "moe_i8.glsl"

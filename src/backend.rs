@@ -1086,6 +1086,37 @@ pub trait Backend: Send {
     fn moe_f8_cols(&self, _tiles: u64, _n_tiles: usize, _big: bool, _rows: usize, _cols: usize, _x: u64, _xs: usize, _s: u64, _xrow: u64, _y: u64, _ys: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: moe_f8_cols not implemented", self.name())
     }
+    /// Whether `quant_i8`, `moe_i8_up` and `moe_i8_down` run: a prompt chunk's routed experts in fast mode, in 8-bit integers in place
+    /// of `quant_f8` and `moe_f8`.
+    fn moe_i8_ok(&self) -> bool { false }
+    /// `quant_f8` to int8: each row over a factor of its own that brings its largest |value| to 127, to s.
+    #[allow(clippy::too_many_arguments)]
+    fn quant_i8(&self, _x: u64, _xs: usize, _idx: u64, _cols: usize, _n: usize, _q: u64, _qs: usize, _s: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: quant_i8 not implemented", self.name())
+    }
+    /// `moe_f8` with the squared ReLU of `lim` for `moe_i8_rows` rows, tiles of up to 256 rows, or 512 with `big`: [weights, first x row (a multiple
+    /// of 16) | rows << 16 | first y row of the down << 32]: y in uint8 in tile order, `ys` bytes a row, each 64 values over a power of two of
+    /// their own, whose exponent goes to `e` (rows / 64 bytes a row). `rows` a multiple of 128.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_i8_up(&self, _tiles: u64, _n_tiles: usize, _big: bool, _rows: usize, _cols: usize, _x: u64, _xs: usize, _s: u64, _y: u64, _ys: usize, _e: u64, _lim: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: moe_i8_up not implemented", self.name())
+    }
+    /// The rows of `moe_i8_up` for tokens `idx`: from `nt` rows of `xs` bytes that `quant_i8` rounded with their factors right behind them, in tile
+    /// order (16 rows x 16 bytes), the factors to s.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_i8_rows(&self, _x: u64, _idx: u64, _q: u64, _s: u64, _xs: usize, _nt: usize, _rows: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: moe_i8_rows not implemented", self.name())
+    }
+    /// `moe_combine_seq` without a shared expert for the f16 rows of `moe_i8_down`, n a multiple of 256.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_combine_f16(&self, _x: u64, _ye: u64, _wts: u64, _inv: u64, _k: usize, _n: usize, _t: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: moe_combine_f16 not implemented", self.name())
+    }
+    /// `moe_f8_cols` for the rows and exponents `moe_i8_up` stored, y in f16 or (`y32`) f32.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_i8_down(&self, _tiles: u64, _n_tiles: usize, _big: bool, _rows: usize, _cols: usize, _x: u64, _xs: usize, _e: u64, _y: u64, _ys: usize, _y32: bool) -> anyhow::Result<()> {
+        anyhow::bail!("{}: moe_i8_down not implemented", self.name())
+    }
     /// The down side (`side` 1, an x row a pick, no activation) of `nemo_experts_1_f8_dev` for weights stored by column
     /// (`GgmlType::MXFP4Cols`), at most 4096 columns: the columns of a zero in x are not read: the
     /// same bits.

@@ -516,11 +516,16 @@ fn both_ways_to_the_experts_give_the_same_logits() {
         if card().is_none() { return; }
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         rusting_strata::deepseek::mat::dev_free();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "both_ways_to_the_experts_give_the_same_logits", "--nocapture"]).env("NEMO_TEST_WAYS", "1").output().unwrap();
-        let err = String::from_utf8_lossy(&out.stderr);
-        eprintln!("{err}");
-        assert!(out.status.success() && (err.contains("some experts on the CPU: max diff") || err.contains("SKIP")), "the run in the child process failed");
+        // Fast mode as it is, then without its rounding. The first leaves out the runs that share a chunk with the CPU, whose products are not
+        // rounded: in this small model that chooses another key for a query, which shows in all that follows.
+        for (way, last) in [("fast", "into the loan: max diff"), ("fast, mxfp4", "into the loan: max diff"), ("exact", "some experts on the CPU: max diff")] {
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", "both_ways_to_the_experts_give_the_same_logits", "--nocapture"]).env("NEMO_TEST_WAYS", way);
+            let out = c.output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            eprintln!("{way}: {err}");
+            assert!(out.status.success() && (err.contains(last) || err.contains("SKIP")), "the {way} run in the child process failed");
+        }
         return;
     }
     let Some(bk) = card() else { return };
@@ -531,7 +536,11 @@ fn both_ways_to_the_experts_give_the_same_logits() {
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_ways_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("tiny_ways.gguf");
-    build_impl(&path, 7, Exps::F32, 128, 2, LAT, NFE, false);
+    // MXFP4 experts in shapes that the int8 kernels take.
+    let ways = std::env::var("NEMO_TEST_WAYS").unwrap();
+    let (mxfp4, exact) = (ways.contains("mxfp4"), ways == "exact");
+    if exact { rusting_strata::nemochonk::forward::force_int8(Some(false)); }
+    if mxfp4 { build_impl(&path, 7, Exps::Mxfp4, 128, 2, 128, 256, false) } else { build_impl(&path, 7, Exps::F32, 128, 2, LAT, NFE, false) }
     let g = Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap();
     let (mut plain, mut exps) = (0usize, 0usize);
     for t in g.tensors.values() { if t.name.contains("_exps") { exps += g.bytes(t).len() } else { plain += g.bytes(t).len() } }
@@ -564,6 +573,7 @@ fn both_ways_to_the_experts_give_the_same_logits() {
     assert!(old.missed > 0 && old.missed < old.off && old.on_cpu == 0, "{old:?}");
     let mut given = vec![];
     for (cpu, what) in [(Some("0"), "every expert on the card"), (Some("1"), "those of one token on the CPU"), (Some("1"), "the same again"), (None, "some experts on the CPU")] {
+        if !exact && cpu != Some("0") { continue; }
         let (ran, got, then) = run(true, false, cpu).unwrap();
         let used = got.iter().flatten().all(|x| x.is_finite());
         eprintln!("after the routing, {what}: max diff {:.2e} of the logits' range over 200 tokens, {:.2e} over 8 more one by one; {ran:?}", far(&got, &want), far(&then, &steps));
@@ -573,7 +583,7 @@ fn both_ways_to_the_experts_give_the_same_logits() {
         else { assert!((cpu.is_none() || ran.on_cpu > 0) && ran.on_cpu < ran.missed && far(&got, &want) <= 0.002, "{ran:?}"); }
         assert!(far(&then, &steps) <= 0.002, "the tokens after the chunk");
     }
-    assert!(given[0] == given[1], "a given `STRATA_NEMO_CPUMIN` does not follow the times");
+    assert!(!exact || given[0] == given[1], "a given `STRATA_NEMO_CPUMIN` does not follow the times");
     // Into the loan of the chunk before: against the way ahead behind the same tokens.
     let (_, got, then) = run(true, true, Some("0")).unwrap();
     let (ran, want, steps) = run(false, true, Some("0")).unwrap();
@@ -581,6 +591,11 @@ fn both_ways_to_the_experts_give_the_same_logits() {
     assert!(got == want && far(&then, &steps) <= 0.002);
     let fell = rusting_strata::nemochonk::forward::dev_chunk_fallbacks();
     assert!(fell.is_empty(), "the on-card chunks ran {fell:?} through the host");
+    let groups = rusting_strata::deepseek::mat::BY_COL[0].load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!("{groups} groups of experts by column");
+    // Only a backend with the 8-bit float kernels for weights by column runs groups on them.
+    let by_col = rusting_strata::backend::open(Some(bk), 0).unwrap().moe_f8_cols_ok();
+    assert!(!(mxfp4 && by_col) || groups > 0, "no group ran on the kernels for weights by column");
     drop(m);
     drop(g);
     let _ = std::fs::remove_dir_all(&dir);

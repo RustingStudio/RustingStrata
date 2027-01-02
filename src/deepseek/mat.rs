@@ -78,7 +78,7 @@ pub(crate) mod dev {
         copies.push((src, dst));
     }
 
-    /// The most pairs a unit of `relu2_core` runs at once.
+    /// The most pairs a unit of `relu2_core` runs at once, with `moe_i8` the rows they take.
     const MAX_PAIRS: usize = 8192;
     /// `relu2_core`'s sections of the part's scratch: the tables of `ints` tile words, `np` pairs and `nt` tokens of `k`
     /// slots (weights for each of `ns` sums), the sums (none when they go to the caller's rows), a unit's activation rows (`maxp` pairs of `nf`, halves
@@ -88,13 +88,25 @@ pub(crate) mod dev {
     fn relu2_sizes(ints: usize, np: usize, maxp: usize, nt: usize, k: usize, ns: usize, (nx, nf, nl): (usize, usize, usize), f8: bool, sums: bool) -> [usize; 8] {
         let q8 = |n: usize| if f8 { n } else { 0 };
         [4 * (ints + np + (ns + 1) * nt * k), if sums { 4 * nt * nl } else { 0 }, (if f8 { 2 } else { 4 }) * maxp * nf, 4 * np * nl,
-            q8(2 * maxp * nx), q8(4 * maxp), q8(2 * maxp * nf), q8(4 * maxp)]
+            q8(2 * maxp * nx), q8(4 * maxp), q8(2 * maxp * nf), q8(maxp * (nf / 64).max(4))]
+    }
+    /// `relu2_sizes` with the int8 kernels (`moe_i8`), which take `nr` rows, each expert's filled up to a multiple of 16, at most `room` of them a
+    /// unit: the tables, the sums, two units' activations, every pair's down row in f16 or (`y32`) f32, the tokens' rounded rows with their factors, two
+    /// units' exponents, x rows and factors.
+    #[allow(clippy::too_many_arguments)]
+    fn relu2_sizes_i8(ints: usize, nr: usize, np: usize, room: usize, nt: usize, k: usize, ns: usize, (nx, nf, nl): (usize, usize, usize), y32: bool, sums: bool) -> [usize; 8] {
+        [4 * (ints + nr + (ns + 1) * nt * k), if sums { 4 * nt * nl } else { 0 }, 2 * room * nf, (if y32 { 4 } else { 2 }) * np * nl, nt * nx + 4 * nt, 2 * room * (nf / 64), 2 * room * nx, 2 * 4 * room]
     }
     /// The most scratch `relu2_core` takes for `nt` device rows of `k` picks among `ne` experts, however the picks fall:
-    /// every pair there, a full unit, and per side a part-filled tile for each run of an expert's pairs.
-    fn relu2_room(nt: usize, k: usize, ne: usize, dims: (usize, usize, usize), f8: bool) -> usize {
+    /// every pair there, a full unit, and per side a part-filled tile for each run of an expert's pairs. `i8`: with the int8 kernels, y in f32 or not.
+    fn relu2_room(nt: usize, k: usize, ne: usize, dims: (usize, usize, usize), f8: bool, i8: Option<bool>) -> usize {
         let np = nt * k;
         let tiles = np / crate::backend::GEMM_BM + np / MAX_PAIRS + 1 + ne;
+        if let Some(y32) = i8 {
+            let fill = 15 * (np / MAX_PAIRS + 1 + ne);
+            let room = MAX_PAIRS.min(np + fill);
+            return relu2_sizes_i8(8 * tiles, np + fill, np, room, nt, k, 1, dims, y32, false).iter().map(|s| s.next_multiple_of(16)).sum();
+        }
         relu2_sizes(8 * tiles, np, np.min(MAX_PAIRS), nt, k, 1, dims, f8, false).iter().map(|s| s.next_multiple_of(16)).sum()
     }
     /// The scratch of the indexer for a prompt chunk of `nt` tokens over `keys` keys, as `idx_attn_rows_dev` takes it.
@@ -229,6 +241,8 @@ pub(crate) mod dev {
         group: Option<(usize, usize)>,
         /// Scratch of `nemo_gdp_chunk`, `nemo_moe_chunk_in` and `nemo_attn_chunk` (grows to the largest chunk).
         nemo_scratch: std::sync::Mutex<Option<Buf>>,
+        /// The most a row of NemoChonk's down experts by column can make of an x up to 1 (`mxfp4_cols::reach`), once they are loaded.
+        pub(crate) down_reach: Option<f32>,
         /// Local patch: stacked expert tensor base address -> GPU that holds all of its experts; bytes promised per GPU.
         aff: std::collections::HashMap<usize, usize>,
         aff_bytes: Vec<usize>,
@@ -803,7 +817,7 @@ pub(crate) mod dev {
                 total -= p.budget;
             }
         }
-        Some(Dev { parts, deepseek: layer_bytes.is_some(), free0: free.first().copied().unwrap_or(0), used0, cache_limit,
+        Some(Dev { parts, down_reach: None, deepseek: layer_bytes.is_some(), free0: free.first().copied().unwrap_or(0), used0, cache_limit,
             by_hand: gb.is_some() || std::env::var_os("STRATA_DS_GPU_FRACTION").is_some(), ..Default::default() })
     }
     /// One buffer for sections of these byte sizes, and the offset of each (a multiple of 16): the part's scratch,
@@ -816,6 +830,11 @@ pub(crate) mod dev {
         let dn = down.ty == GgmlType::MXFP4 || down.ty == GgmlType::MXFP4Cols && down.rows % 128 == 0 && be.moe_f8_cols_ok();
         up.ty == GgmlType::MXFP4 && dn && up.cols % 64 == 0 && down.cols % 64 == 0 && up.rows % 8 == 0 && down.rows % 8 == 0
             && be.moe_f8_ok()
+    }
+    /// Whether a prompt chunk's experts of these matrices run on int8 cooperative matrices (`moe_i8_up`, `moe_i8_down`).
+    fn moe_i8(be: &dyn Backend, up: &Mat, down: &Mat) -> bool {
+        moe_f8(be, up, down) && down.ty == GgmlType::MXFP4Cols && (up.cols, up.rows, down.cols) == (768, 4096, 4096) && down.rows % 256 == 0
+            && crate::nemochonk::forward::int8() && be.moe_i8_ok()
     }
     pub(crate) fn sections(p: &Part, sizes: &[usize]) -> Option<(Buf, Vec<usize>)> {
         let mut n = 0;
@@ -1467,11 +1486,16 @@ pub(crate) mod dev {
             if tier().is_none() || keep && short(self) { return need <= self.room_for(need); }
             need == 0 || self.make_room(all, &[], all, settle).is_ok()
         }
+        /// Whether the int8 kernels write the routed experts' outputs as floats: the activations are at most `lim` squared, and a half ends at 65504.
+        fn down_y32(&self, lim: f32) -> bool { !self.down_reach.is_some_and(|r| lim > 0.0 && lim * lim * r <= 65500.0) }
         /// The bytes of the part's scratch a NemoChonk prompt chunk of `nt` tokens takes: the more of what the indexer
         /// needs for `keys` keys and, for `experts` = (up matrix, down matrix, experts, picks a token), what the routed
         /// experts need (`relu2_stream_at`, `relu2_stream_dev`), which use it in turns.
         pub fn chunk_scratch(&self, nt: usize, keys: usize, ih: usize, top: usize, experts: Option<(&Mat, &Mat, usize, usize)>) -> usize {
-            let ex = experts.zip(self.parts.first()).map_or(0, |((up, down, ne, k), p)| relu2_room(nt, k, ne, (up.cols, down.cols, down.rows), moe_f8(&*p.be, up, down)));
+            let ex = experts.zip(self.parts.first()).map_or(0, |((up, down, ne, k), p)| {
+                let i8 = moe_i8(&*p.be, up, down).then(|| self.down_y32(crate::nemochonk::RELU_CLAMP));
+                relu2_room(nt, k, ne, (up.cols, down.cols, down.rows), moe_f8(&*p.be, up, down), i8)
+            });
             idx_room(nt, keys, ih, top).max(ex)
         }
         /// The scratch of a NemoChonk prompt chunk of `nt` tokens, allocated before its first layer: the recurrent layers'
@@ -2841,6 +2865,11 @@ pub(crate) mod dev {
             let sides = [ups, downs];
             let shape = |m: &Mat| (m.ty, m.rows, m.cols);
             if ups.iter().any(|m| shape(m) != shape(&ups[0])) || downs.iter().any(|m| shape(m) != shape(&downs[0])) { return None; }
+            // Rows of the host are decode steps too: they round as on the decode route.
+            let i8 = matches!(x, Rows::Dev { .. }) && nt <= 65535 && moe_i8(&*p.be, &ups[0], &downs[0]);
+            let y32 = i8 && self.down_y32(lim);
+            // The rows an expert's run takes in a unit.
+            let filled = |n: usize| if i8 { n.next_multiple_of(16) } else { n };
             // Items: an expert's pairs in runs of at most MAX_PAIRS (an expert used by more tokens is split, its weights
             // named by each run).
             let its: Vec<(usize, &[(usize, usize, f32)])> = (0..ne).flat_map(|i| pairs[i].chunks(MAX_PAIRS).map(move |c| (i, c))).collect();
@@ -2853,14 +2882,14 @@ pub(crate) mod dev {
             let (mut fill, mut np_u, mut ng) = (0usize, 0usize, 0usize);
             for (o, &i) in order.iter().enumerate() {
                 let st = staged(i);
-                let new = units.is_empty() || np_u + its[i].1.len() > MAX_PAIRS || (st > 0 && (group.last() == Some(&None) || fill + st > SLOT));
+                let new = units.is_empty() || np_u + filled(its[i].1.len()) > MAX_PAIRS || (st > 0 && (group.last() == Some(&None) || fill + st > SLOT));
                 if new {
                     units.push((o, o));
                     group.push(if st > 0 { ng += 1; Some(ng - 1) } else { None });
                     (fill, np_u) = (0, 0);
                 }
                 units.last_mut().unwrap().1 = o + 1;
-                np_u += its[i].1.len();
+                np_u += filled(its[i].1.len());
                 fill += st;
             }
             let slots = if ng > 0 {
@@ -2892,13 +2921,40 @@ pub(crate) mod dev {
             // Weights by column: only the f8 kernels named after them take the downs.
             let by_col = dt == GgmlType::MXFP4Cols;
             if ut == GgmlType::MXFP4Cols || by_col && !f8 { return None; }
-            // Device tables: per unit its up tiles, then its down tiles [weights, first pair | pairs << 32] (pairs counted
+            // Device tables without `i8`: per unit its up tiles, then its down tiles [weights, first pair | pairs << 32] (pairs counted
             // from the unit's first); per pair its token; per unit and (token, slot) the router weight and the pair in the
             // unit (weight 0: another unit's). With `moe_f8` an expert of at least 512 pairs takes tiles of 256 rows
             // while 256 are left (its weights decoded once for twice the rows), at the front of each side.
             let big = |n: usize| if f8 && n >= 512 { n / 256 * 256 } else { 0 };
             let (mut tiles, mut xrow, mut meta) = (vec![], vec![], vec![]);  // meta: first up tile, tiles a side, first pair, pairs, 256-row tiles a side
-            for &(a, b) in &units {
+            // With `i8` tiles of 512 rows while more than 256 are left, then one of 256; an expert's rows of x and of the activations start at a
+            // multiple of 16 of the unit's (`fill`: first in `xr`, rows), its rows of y follow the ones before.
+            let (mut xr, mut fill) = (vec![], vec![]);
+            for &(a, b) in if i8 { &units[..] } else { &[] } {
+                let (t0, q0) = (tiles.len() / 2, xr.len());
+                let wide = |n: usize| if n % 512 > 256 { n } else { n / 512 * 512 };
+                for side in 0..2 {
+                    for big in [true, false] {
+                        let (mut m0, mut r0) = (0, 0);
+                        for &i in &order[a..b] {
+                            let n = its[i].1.len();
+                            let (r, bm) = if big { (0..wide(n), 512) } else { (wide(n)..n, 256) };
+                            for at in r.step_by(bm) { tiles.extend([at_of[2 * i + side], (m0 + at) as u64 | (bm.min(n - at) as u64) << 16 | ((r0 + at) as u64) << 32]); }
+                            (m0, r0) = (m0 + filled(n), r0 + n);
+                        }
+                    }
+                }
+                let nb: usize = order[a..b].iter().map(|&i| wide(its[i].1.len()).div_ceil(512)).sum();
+                let p0 = xrow.len();
+                for &i in &order[a..b] {
+                    xrow.extend(its[i].1.iter().map(|&(t, ..)| t as i32));
+                    xr.extend(its[i].1.iter().map(|&(t, ..)| t as i32));
+                    while (xr.len() - q0) % 16 != 0 { xr.push(xr[xr.len() - 1]); }
+                }
+                meta.push((t0, (tiles.len() / 2 - t0) / 2, p0, xrow.len() - p0, nb));
+                fill.push((q0, xr.len() - q0));
+            }
+            for &(a, b) in if i8 { &[] } else { &units[..] } {
                 let t0 = tiles.len() / 2;
                 for side in 0..2 {
                     for wide in [true, false] {
@@ -2920,6 +2976,8 @@ pub(crate) mod dev {
             }
             let (ints, nu, np) = (2 * tiles.len(), units.len(), xrow.len());
             if np == 0 { return None; }
+            if !i8 { xr = xrow; }
+            let nr = xr.len();
             // Per (token, slot) one row index, and in the table of its expert's sum the weight, the same whatever unit the pair
             // ran in. Elsewhere the weight is 0 (another sum's slot, or an expert that runs on the CPU, with row 0): an f32 sum
             // with 0 leaves it unchanged.
@@ -2937,7 +2995,10 @@ pub(crate) mod dev {
             if grow != np { return None; }
             let maxp = meta.iter().map(|m| m.3).max().unwrap_or(0);
             // `chunk_scratch` allows for these sizes.
-            let (sb, o) = sections(p, &relu2_sizes(ints, np, maxp, nt, k, ns, (uc, nf, nl), f8, out.is_none()))?;
+            let room = fill.iter().map(|f| f.1).max().unwrap_or(0);
+            let sizes = if i8 { relu2_sizes_i8(ints, nr, np, room, nt, k, ns, (uc, nf, nl), y32, out.is_none()) }
+                else { relu2_sizes(ints, np, maxp, nt, k, ns, (uc, nf, nl), f8, out.is_none()) };
+            let (sb, o) = sections(p, &sizes)?;
             let xb = match x { Rows::Host(x) if x.len() > p.x.len() / 4 => Some(p.be.alloc(4 * x.len()).ok()?), _ => None };
             let xa = match x { Rows::Host(_) => xb.as_ref().unwrap_or(&p.x).addr(), Rows::Dev { addr, .. } => addr };
             let (ia, ya) = (|i: usize| sb.addr() + 4 * i as u64, |i: usize| sb.addr() + o[i] as u64);
@@ -2945,26 +3006,44 @@ pub(crate) mod dev {
             // The sums: in the scratch, or in the caller's rows.
             let sum = out.map_or(ya(1), |b| b.addr());
             p.be.put(&tiles, &sb, 0).ok()?;
-            p.be.put(&xrow, &sb, ints).ok()?;
-            p.be.put(&inv, &sb, ints + np).ok()?;
-            p.be.put(&wts, &sb, ints + np + nt * k).ok()?;
+            p.be.put(&xr, &sb, ints).ok()?;
+            p.be.put(&inv, &sb, ints + nr).ok()?;
+            p.be.put(&wts, &sb, ints + nr + nt * k).ok()?;
             // The sums start at zero, cleared on the device rather than uploaded.
             p.be.memset(&Buf::new(sum, 4 * nt * nl, out.cloned().unwrap_or_else(|| sb.clone()))).ok()?;
             let t1 = std::time::Instant::now();
+            // int8: step s of a unit (0: its x rows, 1: the ups, 2: the downs). Two buffers of each kind take turns, so the downs of a unit, the ups of the
+            // next and the x rows of the one after run with no barrier among them.
+            let part = |u: usize, s: usize| -> anyhow::Result<()> {
+                let ((t0, nn, p0, _, nb), (q0, rows)) = (meta[u], fill[u]);
+                let at = |i: usize, per: usize| ya(i) + (u % 2 * room * per) as u64;
+                let (q, sc, h, e) = (at(6, uc), at(7, 4), at(2, nf), at(5, nf / 64));
+                match s {
+                    0 => p.be.moe_i8_rows(ya(4), ia(ints + q0), q, sc, uc, nt, rows)?,
+                    1 => for (t, n, big) in [(t0, nb, true), (t0 + nb, nn - nb, false)] { p.be.moe_i8_up(ia(4 * t), n, big, ur, uc, q, uc, sc, h, nf, e, lim)?; },
+                    _ => {
+                        for (t, n, big) in [(t0 + nn, nb, true), (t0 + nn + nb, nn - nb, false)] { p.be.moe_i8_down(ia(4 * t), n, big, dr, dc, h, nf, e, ya(3) + ((if y32 { 4 } else { 2 }) * p0 * nl) as u64, nl, y32)?; }
+                        BY_COL[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                Ok(())
+            };
+            if i8 { p.be.quant_i8(xa, uc, 0, uc, nt, ya(4), uc, ya(4) + (nt * uc) as u64).ok()?; }
             let run = |u: usize| -> Option<()> {
                 let (t0, nn, p0, pn, nb) = meta[u];
                 if nn == 0 { return Some(()); }
+                if i8 { return (0..3).try_for_each(|s| part(u, s)).ok(); }
                 if f8 {
-                    // The unit's x rows in pair order to E4M3, the ups with the squared ReLU in their epilogue (halves),
-                    // its rows to E4M3, the downs; the 256-row tiles first, then the others.
+                    let (ups, downs) = ([(t0, nb, true), (t0 + nb, nn - nb, false)], [(t0 + nn, nb, true), (t0 + nn + nb, nn - nb, false)]);
+                    let y = ya(3) + 4 * (p0 * nl) as u64;
+                    // The unit's x rows in pair order to 8 bits, the ups with the squared ReLU in their epilogue, its rows to 8 bits,
+                    // the downs; the 256-row tiles first, then the others.
                     p.be.quant_f8(xa, uc, false, ia(ints + p0), uc, pn, ya(4), 2 * uc, ya(5)).ok()?;
-                    p.be.moe_f8(ia(4 * t0), nb, true, ur, uc, ya(4), 2 * uc, ya(5), 0, ya(2), nf, Some(lim)).ok()?;
-                    p.be.moe_f8(ia(4 * (t0 + nb)), nn - nb, false, ur, uc, ya(4), 2 * uc, ya(5), 0, ya(2), nf, Some(lim)).ok()?;
+                    for (at, n, big) in ups { p.be.moe_f8(ia(4 * at), n, big, ur, uc, ya(4), 2 * uc, ya(5), 0, ya(2), nf, Some(lim)).ok()?; }
                     p.be.quant_f8(ya(2), nf, true, 0, nf, pn, ya(6), 2 * nf, ya(7)).ok()?;
-                    for (at, n, big) in [(t0 + nn, nb, true), (t0 + nn + nb, nn - nb, false)] {
-                        let (tiles, y) = (ia(4 * at), ya(3) + 4 * (p0 * nl) as u64);
-                        if by_col { p.be.moe_f8_cols(tiles, n, big, dr, dc, ya(6), 2 * nf, ya(7), 0, y, nl).ok()?; }
-                        else { p.be.moe_f8(tiles, n, big, dr, dc, ya(6), 2 * nf, ya(7), 0, y, nl, None).ok()?; }
+                    for (at, n, big) in downs {
+                        if by_col { p.be.moe_f8_cols(ia(4 * at), n, big, dr, dc, ya(6), 2 * nf, ya(7), 0, y, nl).ok()?; }
+                        else { p.be.moe_f8(ia(4 * at), n, big, dr, dc, ya(6), 2 * nf, ya(7), 0, y, nl, None).ok()?; }
                     }
                     if by_col { BY_COL[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
                 } else {
@@ -2979,6 +3058,9 @@ pub(crate) mod dev {
                 Some(())
             };
             match &slots {
+                None if i8 => for st in 0..nu + 2 {
+                    p.be.batch(&mut || [0, 2, 1].into_iter().try_for_each(|s| match st.checked_sub(s) { Some(u) if u < nu => part(u, s), _ => Ok(()) })).ok()?;
+                },
                 None => for u in 0..nu { run(u)?; },
                 Some(sl) => {
                     // Step s: the units of group s - 2 (whose copies the queue waits for after step s - 1), then the
@@ -2998,7 +3080,10 @@ pub(crate) mod dev {
                 }
             }
             // Each sum in slot order, added to the ones before: no result depends on how the units split the experts.
-            for s in 0..ns { p.be.moe_combine_seq(sum, ya(3), ia(ints + np + (s + 1) * nt * k), ia(ints + np), k, 0, 0, nl, nt).ok()?; }
+            for s in 0..ns {
+                let (w, inv) = (ia(ints + nr + (s + 1) * nt * k), ia(ints + nr));
+                if i8 && !y32 { p.be.moe_combine_f16(sum, ya(3), w, inv, k, nl, nt) } else { p.be.moe_combine_seq(sum, ya(3), w, inv, k, 0, 0, nl, nt) }.ok()?;
+            }
             let t2 = std::time::Instant::now();
             if out.is_some() {
                 RELU2_T[0].fetch_add((t1 - t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);

@@ -1,0 +1,26 @@
+#version 460
+// moe_combine_seq without a shared expert for expert rows in f16, n a multiple of 256: x[t] += sum_j wts[t, j] ye[inv[t, j]]. 64 invocations of four
+// values, a pick's weight and row read once a workgroup.
+layout(local_size_x = 64) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U2 { uvec2 v; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RF { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RI { int v[]; };
+layout(push_constant) uniform P { uint64_t x; uint64_t ye; RF wts; RI inv; uint k; uint n; uint t; } p;
+const uint KM = 10;  // picks loaded at once, as many as the model has
+void main() {
+    uint n = p.n, k = p.k, g = gl_WorkGroupID.x, t = g / (n / 256), d = (g % (n / 256)) * 256 + 4 * gl_LocalInvocationID.x;
+    if (t >= p.t) return;
+    precise vec4 y = vec4(0.0);
+    for (uint j0 = 0; j0 < k; j0 += KM) {
+        vec4 v[KM]; float w[KM];
+        [[unroll]] for (uint j = 0; j < KM; j++) if (j0 + j < k) {
+            w[j] = p.wts.v[t * k + j0 + j];
+            uint64_t a = uint64_t(uint(p.inv.v[t * k + j0 + j])) * n + d;
+            uvec2 h = U2(p.ye + 2 * a).v; v[j] = vec4(unpackHalf2x16(h.x), unpackHalf2x16(h.y));
+        }
+        [[unroll]] for (uint j = 0; j < KM; j++) if (j0 + j < k) y = fma(vec4(w[j]), v[j], y);
+    }
+    V4(p.x + 4 * (uint64_t(t) * n + d)).v += y;
+}

@@ -1068,6 +1068,17 @@ fn host_mapped_copy_is_there_once_its_signal_is_up() {
     }
 }
 
+/// An MXFP4 matrix in the layout of `cpu_moe::mxfp4_cols`: for every 32 columns an exponent a row, then the columns, 64 bytes for 128 rows each.
+fn by_column(src: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+    let (rb, mut out) = (cols / 32 * 17, vec![0u8; src.len()]);
+    for r in 0..rows { for c in 0..cols / 32 {
+        let (b, o, q) = (&src[r * rb + c * 17..][..17], c * 17 * rows, r % 128);
+        out[o + r] = b[0];
+        for i in 0..32 { out[o + rows + i * rows / 2 + r / 128 * 64 + q % 64] |= (if i < 16 { b[1 + i] & 15 } else { b[i - 15] >> 4 }) << (4 * (q / 64)); }
+    } }
+    out
+}
+
 /// Down experts stored by column give the bits of the same weights by row, for a decode token's picks and a prompt chunk's tiles.
 #[test]
 fn down_experts_by_column_match_rows() {
@@ -1077,20 +1088,11 @@ fn down_experts_by_column_match_rows() {
 fn down_columns_match_rows(bk: &str, g: &dyn Backend) {
     if !g.moe_f8_cols_ok() { return eprintln!("SKIP {bk}: no 8-bit float matrix cores"); }
     let (rows, cols, bank) = (768usize, 4096usize, 5usize);
-    let (rb, groups) = (cols / 32 * 17, cols / 32);
+    let rb = cols / 32 * 17;
     let mut s = 5u64;
     let mut next = || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 40) as usize };
     let by_row: Vec<u8> = (0..bank * rows * rb).map(|i| if i % 17 == 0 { 105 + (next() % 20) as u8 } else { next() as u8 }).collect();
-    // The layout of `cpu_moe::mxfp4_cols`: for every 32 columns an exponent a row, then the columns, 64 bytes for 128 rows each.
-    let mut by_col = vec![0u8; by_row.len()];
-    for (e, (src, out)) in by_row.chunks(rows * rb).zip(by_col.chunks_mut(rows * rb)).enumerate() {
-        assert!(e < bank);
-        for r in 0..rows { for c in 0..groups {
-            let (b, o, q) = (&src[r * rb + c * 17..][..17], c * 17 * rows, r % 128);
-            out[o + r] = b[0];
-            for i in 0..32 { out[o + rows + i * rows / 2 + r / 128 * 64 + q % 64] |= (if i < 16 { b[1 + i] & 15 } else { b[i - 15] >> 4 }) << (4 * (q / 64)); }
-        } }
-    }
+    let by_col: Vec<u8> = by_row.chunks(rows * rb).flat_map(|m| by_column(m, rows, cols)).collect();
     let (br, bc) = (common::up(g, &by_row), common::up(g, &by_col));
     let at = |b: &rusting_strata::backend::Buf, e: usize| b.addr() + (e * rows * rb) as u64;
     // Activations after the squared ReLU, most of them zero; 256 rows, as the largest tile takes.
@@ -1119,6 +1121,96 @@ fn down_columns_match_rows(bk: &str, g: &dyn Backend) {
         g.moe_f8(tr.addr(), n / t, big, rows, cols, q.addr(), 2 * cols, sc.addr(), 0, yr.addr(), rows, None).unwrap();
         g.moe_f8_cols(tc.addr(), n / t, big, rows, cols, q.addr(), 2 * cols, sc.addr(), 0, yc.addr(), rows).unwrap();
         same(n * rows, &format!("tiles of {t} rows"));
+    }
+}
+
+/// The int8 weights of an MXFP4 matrix as `moe_i8` unpacks them, and each row's largest block exponent.
+fn int8_weights(w: &[u8], rows: usize, cols: usize) -> (Vec<i8>, Vec<i32>) {
+    let (rb, mut out, mut top) = (cols / 32 * 17, vec![0i8; rows * cols], vec![0i32; rows]);
+    for r in 0..rows {
+        let row = &w[r * rb..][..rb];
+        top[r] = row.iter().step_by(17).map(|&e| e as i32).max().unwrap();
+        for (b, blk) in row.chunks_exact(17).enumerate() { for i in 0..32 {
+            let c = if i < 16 { blk[1 + i] & 15 } else { blk[i - 15] >> 4 };
+            let v = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][(c & 7) as usize] * 16.0 * 2f64.powi(blk[0] as i32 - top[r]);
+            out[r * cols + 32 * b + i] = v.round_ties_even() as i8 * if c & 8 != 0 { -1 } else { 1 };
+        } }
+    }
+    (out, top)
+}
+
+/// A prompt chunk's routed experts in int8 against the same integers on the host: the up matrix with its squares to a step of a byte (the
+/// scales are floats), the down matrix on the bytes of the card to the bit.
+#[test]
+fn int8_experts_match_host() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    if !g.moe_i8_ok() { return eprintln!("SKIP: no uint8 cooperative matrices"); }
+    let (nl, nf, n) = (768usize, 4096usize, 600usize);
+    let mut s = 11u64;
+    let mut next = || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 40) as usize };
+    // Block exponents of a row within six binades, as the model's nearly always are, and a few far below.
+    let mut weights = |rows: usize, cols: usize| -> Vec<u8> {
+        (0..rows * cols / 32 * 17).map(|i| if i % 17 > 0 { next() as u8 } else if next() % 50 == 0 { 60 } else { (118 + next() % 6) as u8 }).collect()
+    };
+    let (wu, wd) = (weights(nf, nl), weights(nl, nf));
+    let (up, down) = (common::up(g, &wu), common::up(g, &by_column(&wd, nl, nf)));
+    // Rows of any size, one of zeros. Its values within a row differ in size too, so that the 64s of the squares do.
+    let x: Vec<f32> = rand(n * nl, &mut 5u64, 1.0).iter().enumerate().map(|(i, v)| v * 2f32.powi((i / nl % 9) as i32 - 4) * if i / nl == 7 { 0.0 } else { 1.0 }).collect();
+    let xb = common::up(g, &x);
+    // Rows 0 .. 512 as one large tile, the others as a small one that is not full, filled up to a multiple of 16; the rows in reverse.
+    let room = n.next_multiple_of(16);
+    let idx = common::up(g, &(0..room as i32).map(|r| (n as i32 - 1 - r).max(0)).collect::<Vec<_>>());
+    let tiles = |w: u64| [(0u64, 512u64), (512, n as u64 - 512)].map(|(r, m)| common::up(g, &[w, r | m << 16 | r << 32]));
+    let (tu, td) = (tiles(up.addr()), tiles(down.addr()));
+    let a = |bytes: usize| g.alloc(bytes).unwrap();
+    let (xq, q, sc, h, e) = (a(n * nl + 4 * n), a(room * nl), a(4 * room), a(room * nf), a(room * nf / 64));
+    g.quant_i8(xb.addr(), nl, 0, nl, n, xq.addr(), nl, xq.addr() + (n * nl) as u64).unwrap();
+    g.moe_i8_rows(xq.addr(), idx.addr(), q.addr(), sc.addr(), nl, n, room).unwrap();
+    for (t, big) in tu.iter().zip([true, false]) { g.moe_i8_up(t.addr(), 1, big, nf, nl, q.addr(), nl, sc.addr(), h.addr(), nf, e.addr(), 0.0).unwrap(); }
+    let (y, y16) = (a(4 * n * nl), a(2 * n * nl));
+    for (t, big) in td.iter().zip([true, false]) {
+        for (y, y32) in [(&y, true), (&y16, false)] { g.moe_i8_down(t.addr(), 1, big, nl, nf, h.addr(), nf, e.addr(), y.addr(), nl, y32).unwrap(); }
+    }
+    // Out of tile order: 16 rows x 16 bytes.
+    let by_row = |v: Vec<u8>, w: usize| -> Vec<u8> { (0..n * w).map(|i| { let (r, c) = (i / w, i % w); v[r / 16 * 16 * w + c / 16 * 256 + r % 16 * 16 + c % 16] }).collect() };
+    let (q, h) = (by_row(g.get(&q, 0, room * nl).unwrap(), nl), by_row(g.get(&h, 0, room * nf).unwrap(), nf));
+    let (e, y, y16): (Vec<u8>, Vec<f32>, Vec<u16>) = (g.get(&e, 0, n * nf / 64).unwrap(), g.get(&y, 0, n * nl).unwrap(), g.get(&y16, 0, n * nl).unwrap());
+    for (i, (&v, &h)) in y.iter().zip(&y16).enumerate() { assert_eq!(h, half::f16::from_f32(v).to_bits(), "output {i}: {v} as a half"); }
+    let ((iu, eu), (id, ed)) = (int8_weights(&wu, nf, nl), int8_weights(&wd, nl, nf));
+    for r in 0..n {
+        let (row, qr) = (&x[(n - 1 - r) * nl..][..nl], &q[r * nl..][..nl]);
+        let m = row.iter().fold(0f64, |m, v| m.max(v.abs() as f64));
+        // A value next to the middle of two steps may go either way: the factor is a float.
+        for (c, (&v, &q)) in row.iter().zip(qr).enumerate() {
+            let q = q as i8;
+            assert!((if m > 0.0 { v as f64 * 127.0 / m } else { 0.0 } - q as f64).abs() <= 0.5001, "row {r}, column {c}: {v} of {m} gave {q}");
+        }
+        let sq: Vec<f64> = (0..nf).map(|k| {
+            let sum: i32 = iu[k * nl..][..nl].iter().zip(qr).map(|(&w, &q)| w as i32 * q as i8 as i32).sum();
+            (sum as f64 * m / 127.0 * 2f64.powi(eu[k] - 131)).max(0.0).powi(2)
+        }).collect();
+        for b in 0..nf / 64 {
+            let (want, ex) = (&sq[64 * b..][..64], e[r * nf / 64 + b] as i32);
+            let top = want.iter().fold(0f64, |m, &v| m.max(v));
+            assert_eq!(ex == 0, top == 0.0, "row {r}, block {b}: exponent {ex}, largest square {top}");
+            if ex == 0 { continue; }
+            let step = 2f64.powi(ex - 128);
+            assert!((127.99..256.01).contains(&(top / step)), "row {r}, block {b}: {top} in steps of {step}");
+            for (k, &v) in want.iter().enumerate() {
+                let got = h[r * nf + 64 * b + k] as f64;
+                assert!((v / step - got).abs() <= 0.51 || got == 255.0 && v / step > 255.0, "row {r}, square {}: {} steps, {got} stored", 64 * b + k, v / step);
+            }
+        }
+        // The down matrix: every 64 at the exponent of the row's largest.
+        let ex = &e[r * nf / 64..][..nf / 64];
+        let top = *ex.iter().max().unwrap() as i32;
+        let xs: Vec<i32> = (0..nf).map(|k| match (top - ex[k / 64] as i32, h[r * nf + k] as i32) { (0, v) => v, (d, v) if d <= 8 && ex[k / 64] > 0 => (v + (1 << (d - 1))) >> d, _ => 0 }).collect();
+        for k in 0..nl {
+            let sum: i32 = id[k * nf..][..nf].iter().zip(&xs).map(|(&w, &v)| w as i32 * v).sum();
+            let want = if top == 0 { 0.0 } else { sum as f32 * 2f32.powi(top - 128) * 2f32.powi(ed[k] - 131) };
+            assert_eq!(y[r * nl + k], want, "row {r}, output {k}");
+        }
     }
 }
 

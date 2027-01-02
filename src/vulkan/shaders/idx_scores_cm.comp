@@ -14,6 +14,7 @@ layout(local_size_x = 256) in;
 // Workgroup x walks the key tiles x, x + gx, ... of BN keys. Subgroup w owns head vectors 32w .. 32w + 31 (query rows
 // 8w .. 8w + 7) for all keys of the tile: two 16-row A tiles kept in registers, 2 x 4 accumulators.
 layout(constant_id = 1) const bool NEMO = false;
+layout(constant_id = 2) const bool LO = true;  // NEMO: false leaves lo out
 layout(push_constant) uniform P { F32 q; F32 w; F32 k; U32 s; I32 step; int r0; uint rows; uint sst; uint top; float scale; } p;
 // PQ: tile rows in uvec4 (8 halves), padded by one against bank conflicts.
 const uint BN = 64, PQ = 128 / 8 + 1, CELLS = NEMO ? 1 : 4;
@@ -107,7 +108,7 @@ void main() {
     // Q: 4 passes of 64 head vectors; subgroups 2k and 2k + 1 take their A tiles from pass k.
     MA qa[2][8], ql[2][8];
     [[unroll]] for (uint k = 0; k < 4; k++) {
-        [[unroll]] for (uint l = 0; l < (NEMO ? 2 : 1); l++) {
+        [[unroll]] for (uint l = 0; l < (NEMO && LO ? 2 : 1); l++) {
             barrier();
             load(p.q, 64 * k, 4 * p.rows, NEMO, l == 1);
             barrier();
@@ -132,7 +133,7 @@ void main() {
                 MB kb;
                 coopMatLoad(kb, ts, n * 16 * PQ + i * 2, PQ, gl_CooperativeMatrixLayoutColumnMajor);
                 [[unroll]] for (uint m = 0; m < 2; m++) {
-                    if (NEMO) acc[m][n] = coopMatMulAdd(ql[m][i], kb, acc[m][n]);
+                    if (NEMO && LO) acc[m][n] = coopMatMulAdd(ql[m][i], kb, acc[m][n]);
                     acc[m][n] = coopMatMulAdd(qa[m][i], kb, acc[m][n]);
                 }
             }

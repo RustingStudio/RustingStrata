@@ -183,11 +183,21 @@ fn expert_scratch_of_a_chunk_covers_every_routing() {
     odd.extend([nt - 57; 9]);
     odd[0] += nt * k - odd.iter().sum::<usize>();
     for f8 in [false, true] {
-        let room = relu2_room(nt, k, ne, dims, f8);
+        let room = relu2_room(nt, k, ne, dims, f8, None);
         for uses in [&even, &ten, &odd] {
             assert_eq!(uses.iter().sum::<usize>(), nt * k);
             let tiles: usize = uses.iter().flat_map(|&n| (0..n).step_by(MAX_PAIRS).map(move |a| (n - a).min(MAX_PAIRS).div_ceil(crate::backend::GEMM_BM))).sum();
             let took: usize = relu2_sizes(8 * tiles, nt * k, MAX_PAIRS, nt, k, 1, dims, f8, false).iter().map(|s| s.next_multiple_of(16)).sum();
+            assert!(took <= room && room - took < 1 << 20, "{took} of {room}");
+        }
+    }
+    // The int8 kernels: an expert's rows filled up to a multiple of 16, at most MAX_PAIRS of them a unit.
+    for y32 in [false, true] {
+        let room = relu2_room(nt, k, ne, dims, true, Some(y32));
+        for uses in [&even, &ten, &odd] {
+            let runs: Vec<usize> = uses.iter().flat_map(|&n| (0..n).step_by(MAX_PAIRS).map(move |a| (n - a).min(MAX_PAIRS))).collect();
+            let (tiles, rows) = (runs.iter().map(|n| n.div_ceil(256)).sum::<usize>(), runs.iter().map(|n| n.next_multiple_of(16)).sum());
+            let took: usize = relu2_sizes_i8(8 * tiles, rows, nt * k, MAX_PAIRS, nt, k, 1, dims, y32, false).iter().map(|s| s.next_multiple_of(16)).sum();
             assert!(took <= room && room - took < 1 << 20, "{took} of {room}");
         }
     }
@@ -1743,4 +1753,72 @@ fn stage_range_only_joins_adjacent_bytes_in_the_same_block() {
     stage_range(&mut copies, &a[60..70], 58, Some(&a[..60])); // outside block
     stage_range(&mut copies, &a[70..80], 68, None);
     assert_eq!(copies, [(&a[..30], 0), (&a[40..50], 30), (&a[50..60], 48), (&a[60..70], 58), (&a[70..80], 68)]);
+}
+
+/// The routed experts of a prompt chunk in 8-bit integers, all in one call, against a call for each expert, to the bit: experts of 1 to 17
+/// tokens, around a tile's rows, and one of every token, over `MAX_PAIRS`; the outputs as halves and as
+/// floats, the weights on the card and streamed.
+#[test]
+fn int8_experts_do_not_depend_on_their_units() {
+    let Ok(vk) = crate::vulkan::Vk::new(0) else { return eprintln!("SKIP: no Vulkan device") };
+    if !vk.moe_i8_ok() || !vk.moe_f8_cols_ok() { return eprintln!("SKIP: no 8-bit cooperative matrices"); }
+    let mut d = Dev::default();
+    d.parts.push(test_part(Box::new(vk), 0));
+    let (nl, nf, k, ne) = (768usize, 4096usize, 3usize, 48usize);
+    let mut s = 11u64;
+    let mut next = || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 40) as usize };
+    let up = |d: &Dev, v: &[u8]| { let (be, n) = (&d.parts[0].be, v.len()); let b = be.alloc(n).unwrap(); be.htod(v, &b, 0).unwrap(); b };
+    // Scale exponents first in a block (by row) or in a run of the matrix's rows (by column).
+    let len = nf * nl / 32 * 17;
+    let mut w = |cols: bool| { let v: Vec<u8> = (0..len).map(|i| { let r = next(); if if cols { i % (17 * nl) < nl } else { i % 17 == 0 } { (118 + r % 6) as u8 } else { r as u8 } }).collect(); v };
+    let host: Vec<(Vec<u8>, Vec<u8>)> = (0..ne).map(|_| (w(false), w(true))).collect();
+    let bufs: Vec<(Buf, Buf)> = host.iter().map(|(u, v)| (up(&d, u), up(&d, v))).collect();
+    let mat = |ty, rows, cols| Mat { data: &[], ty, rows, cols, cpu: false, gpu: None, scale: 1.0 };
+    let (um, dm) = (mat(GgmlType::MXFP4, nf, nl), mat(GgmlType::MXFP4Cols, nl, nf));
+    let at: Vec<(u64, u64)> = bufs.iter().map(|(u, d)| (u.addr(), d.addr())).collect();
+    crate::nemochonk::forward::force_int8(Some(true));
+    for nt in [5usize, 9000] {
+        let x: Vec<f32> = (0..nt * nl).map(|i| (next() % 2001) as f32 / 1000.0 - if i / nl == 3 { 0.0 } else { 1.0 }).collect();
+        let xb = up(&d, bytes_of(&x));
+        // Slot 0 is expert 0's for every token, the others' tokens lie apart.
+        let mut of: Vec<usize> = (1..ne).flat_map(|e| std::iter::repeat_n(e, match e { 1..=17 => e, 18..=23 => [255, 256, 257, 511, 512, 513][e - 18], _ => 0 })).collect();
+        while of.len() < 2 * nt { of.push(24 + next() % (ne - 24)); }
+        let step = (1..).map(|i| 7919 + i).find(|p| of.len() % p != 0 && (2..100).all(|q| p % q != 0)).unwrap();
+        let mut pairs: Vec<Vec<(usize, usize, f32)>> = vec![vec![]; ne];
+        for t in 0..nt {
+            let [a, b] = [0, 1].map(|j| of[(2 * t + j) * step % of.len()]);
+            // No expert twice for a token.
+            let b = if a == b { 24 + (b + 1) % (ne - 24) } else { b };
+            for (j, e) in [0, a, b].into_iter().enumerate() { pairs[e].push((t, j, [0.25, 0.5, 1.0, 2.0][next() % 4])); }
+        }
+        let run = |d: &Dev, es: &[usize]| -> Vec<f32> {
+            let be = &d.parts[0].be;
+            let out = be.alloc(4 * nt * nl).unwrap();
+            let ps: Vec<_> = es.iter().map(|&e| pairs[e].clone()).collect();
+            d.relu2_stream_at(&vec![um; es.len()], &vec![dm; es.len()], &es.iter().map(|&e| at[e]).collect::<Vec<_>>(), &ps, xb.addr(), nt, k, 16.0, &out).expect("refused");
+            be.get(&out, 0, nt * nl).unwrap()
+        };
+        let all: Vec<usize> = (0..ne).filter(|&e| !pairs[e].is_empty()).collect();
+        let mut sums = vec![];
+        for reach in [Some(1.0), None] {
+            d.down_reach = reach;
+            let got = run(&d, &all);
+            // The slots of a token add up in their order.
+            let mut want = vec![0f32; nt * nl];
+            let one: Vec<Vec<f32>> = all.iter().map(|&e| run(&d, &[e])).collect();
+            for j in 0..k { for (y, &e) in one.iter().zip(&all) { for &(t, ..) in pairs[e].iter().filter(|p| p.1 == j) {
+                for (a, b) in want[t * nl..][..nl].iter_mut().zip(&y[t * nl..]) { *a += b; }
+            } } }
+            for t in 0..nt { assert!(got[t * nl..][..nl] == want[t * nl..][..nl], "{nt} tokens: token {t}"); }
+            // The same experts streamed from host memory through the staging slots.
+            let out = d.parts[0].be.alloc(4 * nt * nl).unwrap();
+            let staged = |m: Mat<'static>, side: usize| -> Vec<Mat> { all.iter().map(|&e| Mat { data: if side == 0 { &host[e].0 } else { &host[e].1 }, gpu: Some(STAGED), ..m }).collect() };
+            let ps: Vec<_> = all.iter().map(|&e| pairs[e].clone()).collect();
+            d.relu2_stream_dev(&staged(um, 0), &staged(dm, 1), &ps, xb.addr(), nt, k, 16.0, &out, None).expect("refused");
+            assert!(d.parts[0].be.get::<f32>(&out, 0, nt * nl).unwrap() == got, "{nt} tokens: staged experts give other bits");
+            sums.push(got);
+        }
+        for (i, (h, f)) in sums[0].iter().zip(&sums[1]).enumerate() { assert!((h - f).abs() <= 2f32.powi(-9) * f.abs().max(64.0), "{nt} tokens: value {i}: {h} from halves, {f} from floats"); }
+    }
+    crate::nemochonk::forward::force_int8(None);
 }

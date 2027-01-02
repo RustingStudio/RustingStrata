@@ -136,8 +136,8 @@ fn shared_memory_matches_the_committed_spirv() {
     assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes("gemmi", &q2k, 0).unwrap(), 49152, "gemmi with Q2_K");
     assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes("gemmi_16", &q2k, 0).unwrap(), 40960, "gemmi_16 with Q2_K");
     assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes("gemmi_s_16", &q2k, 0).unwrap(), 20992, "gemmi_s_16 with Q2_K");
-    // NemoChonk's 8-bit float expert GEMM: the larger, with 256-row tiles, is what `moe_f8_ok` asks of the device.
-    for (name, bytes) in [("moe_f8", 31876), ("moe_f8_256", 52868)] {
+    // NemoChonk's 8-bit float expert GEMM: the larger, with 256-row tiles, is what `moe_f8_ok` asks of the device; of the int8 ones the down with 512-row tiles.
+    for (name, bytes) in [("moe_f8", 31876), ("moe_f8_256", 52868), ("moe_i8_up", 29184), ("moe_i8_up_512", 48640), ("moe_i8_down", 29696), ("moe_i8_down_512", 49152)] {
         assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes(name, &[], 0).unwrap(), bytes, "{name}");
     }
 }

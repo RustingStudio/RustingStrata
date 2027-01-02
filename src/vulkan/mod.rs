@@ -208,6 +208,13 @@ const SPV: &[(&str, &[u8])] = &[
     ("topk_rows", spv!("topk_rows.spv")),
     ("quant_f8", spv!("quant_f8.spv")),
     ("moe_f8", spv!("moe_f8.spv")),
+    ("quant_i8", spv!("quant_i8.spv")),
+    ("moe_i8_up", spv!("moe_i8_up.spv")),
+    ("moe_i8_up_512", spv!("moe_i8_up_512.spv")),
+    ("moe_i8_down", spv!("moe_i8_down.spv")),
+    ("moe_i8_down_512", spv!("moe_i8_down_512.spv")),
+    ("moe_i8_rows", spv!("moe_i8_rows.spv")),
+    ("moe_combine_f16", spv!("moe_combine_f16.spv")),
     ("moe_f8_256", spv!("moe_f8_256.spv")),
     ("moe_f8_col", spv!("moe_f8_col.spv")),
     ("moe_f8_256_col", spv!("moe_f8_256_col.spv")),
@@ -506,6 +513,10 @@ struct Inner {
     coop_i8: u32,
     /// VK_EXT_shader_float8 with 16 x 16 x 16 E4M3 x E5M2 / f32 cooperative matrices is enabled (`moe_f8`).
     coop_f8: bool,
+    /// Int8 and uint8 times int8 cooperative matrices, 16 x 16 x 16, summed in int32.
+    coop_u8: bool,
+    /// What `moe_i8` needs: int8 times int8 and times uint8, and scalar block layout.
+    coop_i8u8: bool,
     /// Without int8 cooperative matrices, GEMMs of quantized weights run as gemmi_dp (int8 dot products), else as
     /// gemm_f_dp (`gemm_raw`): false without hardware int8 dot products, except on RADV.
     dp4: bool,
@@ -1014,6 +1025,16 @@ impl Vk {
             want_f16: std::env::var("STRATA_VK_XMX").as_deref() == Ok("1"),
             want_i8: std::env::var("STRATA_VK_XMX_I8").as_deref() == Ok("1"),
         }.gates();
+        // Int8 times uint8 sums, only beside E4M3 ones: RADV may list them on RDNA3 too, where these kernels have not been tried.
+        let bytes = |a: vk::ComponentTypeKHR, b: vk::ComponentTypeKHR| coop_f8 && coop_i8 == 16 && fp16 && props.iter().any(|c| (c.m_size, c.n_size, c.k_size) == (16, 16, 16)
+            && c.scope == vk::ScopeKHR::SUBGROUP && c.a_type == a && c.b_type == b && c.c_type == vk::ComponentTypeKHR::SINT32 && c.result_type == vk::ComponentTypeKHR::SINT32);
+        let coop_u8 = bytes(vk::ComponentTypeKHR::UINT8, vk::ComponentTypeKHR::SINT8);
+        let scalar = {
+            let mut f = vk::PhysicalDeviceVulkan12Features::default();
+            unsafe { instance.get_physical_device_features2(pd, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f)) };
+            f.scalar_block_layout == vk::TRUE
+        };
+        let coop_i8u8 = scalar && bytes(vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::UINT8);
         // Without int8 cooperative matrices the int8 GEMM (gemmi_dp) sums with dotPacked4x8EXT. A device without a
         // 4 x int8 dot instruction (Vega 10 / gfx900: it came with gfx906) has the driver emulate it. The AMD
         // proprietary driver does that so slowly that its float GEMM is 11x faster there (issue #133: prefill 30 vs
@@ -1075,7 +1096,7 @@ impl Vk {
         let mut fcoop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true)
-            .storage_buffer8_bit_access(true).timeline_semaphore(true).shader_int8(true).shader_float16(fp16).vulkan_memory_model(true).vulkan_memory_model_device_scope(true);
+            .storage_buffer8_bit_access(true).timeline_semaphore(true).shader_int8(true).shader_float16(fp16).scalar_block_layout(scalar).vulkan_memory_model(true).vulkan_memory_model_device_scope(true);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().subgroup_size_control(true).compute_full_subgroups(true)
             .shader_integer_dot_product(true);
         let mut f = features(&mut f11, &mut f12, &mut f13);
@@ -1197,7 +1218,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), back: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, xmx, xmx_i8, intel, q8_0_mmvq, wg_invocations: limits.max_compute_work_group_invocations, wg_x: limits.max_compute_work_group_size[0], rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, ballot, narrow_route: Default::default(), wg_max: limits.max_compute_work_group_invocations.min(limits.max_compute_work_group_size[0]) as usize, radv: drv.driver_id == vk::DriverId::MESA_RADV, nvidia: drv.driver_id == vk::DriverId::NVIDIA_PROPRIETARY, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), back: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, xmx, xmx_i8, intel, q8_0_mmvq, wg_invocations: limits.max_compute_work_group_invocations, wg_x: limits.max_compute_work_group_size[0], rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, ballot, narrow_route: Default::default(), wg_max: limits.max_compute_work_group_invocations.min(limits.max_compute_work_group_size[0]) as usize, radv: drv.driver_id == vk::DriverId::MESA_RADV, nvidia: drv.driver_id == vk::DriverId::NVIDIA_PROPRIETARY, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, coop_u8, coop_i8u8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -3304,6 +3325,40 @@ impl Backend for Vk {
         self.run(if big { "moe_f8_256_col" } else { "moe_f8_col" }, &[], [rows / 128, n_tiles, 1],
             &[&tiles, &x, &s, &xrow, &y, &(xs as u32), &(ys as u32), &(rows as u32), &((cols / 64) as u32), &0u32, &0f32])
     }
+    fn moe_i8_ok(&self) -> bool {
+        self.0.coop_i8u8 && !self.0.wave64 && self.0.wg_max >= 512 && spv_smem::shared_bytes("moe_i8_down_512", &[], 0).is_ok_and(|b| b <= self.0.smem_limit)
+    }
+    fn quant_i8(&self, x: u64, xs: usize, idx: u64, cols: usize, n: usize, q: u64, qs: usize, s: u64) -> anyhow::Result<()> {
+        ensure!(cols % 4 == 0 && xs % 4 == 0 && qs % 4 == 0 && qs >= cols && n <= 65535, "quant_i8: {n} rows of {cols}");
+        if n == 0 { return Ok(()); }
+        self.run("quant_i8", &[], [n, 1, 1], &[&x, &q, &s, &idx, &(cols as u32), &(xs as u32), &((qs / 4) as u32)])
+    }
+    fn moe_i8_up(&self, tiles: u64, n_tiles: usize, big: bool, rows: usize, cols: usize, x: u64, xs: usize, s: u64, y: u64, ys: usize, e: u64, lim: f32) -> anyhow::Result<()> {
+        ensure!(self.moe_i8_ok() && cols % 64 == 0 && xs % 16 == 0 && rows % 128 == 0 && ys % 16 == 0 && n_tiles <= 65535, "moe_i8_up: {rows} x {cols}, {n_tiles} tiles");
+        if n_tiles == 0 { return Ok(()); }
+        self.run(if big { "moe_i8_up_512" } else { "moe_i8_up" }, &[], [rows / 128, n_tiles, 1],
+            &[&tiles, &x, &s, &e, &y, &(xs as u32), &(ys as u32), &(rows as u32), &((cols / 64) as u32), &lim])
+    }
+    fn moe_i8_rows(&self, x: u64, idx: u64, q: u64, s: u64, xs: usize, nt: usize, rows: usize) -> anyhow::Result<()> {
+        ensure!(xs == 768 && rows % 16 == 0 && rows <= 65536, "moe_i8_rows: {rows} rows of {xs}");
+        if rows == 0 { return Ok(()); }
+        self.run("moe_i8_rows", &[], [rows / 16, 1, 1], &[&x, &idx, &q, &s, &(xs as u32), &(nt as u32), &(rows as u32)])
+    }
+    fn moe_combine_f16(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, n: usize, t: usize) -> anyhow::Result<()> {
+        ensure!(n > 0 && n % 256 == 0, "moe_combine_f16: {n} values a row");
+        let step = 65535 * 256 / n;
+        for t0 in (0..t).step_by(step) {
+            let m = step.min(t - t0);
+            self.run("moe_combine_f16", &[], [m * n / 256, 1, 1], &[&(x + 4 * (t0 * n) as u64), &ye, &(wts + 4 * (t0 * k) as u64), &(inv + 4 * (t0 * k) as u64), &(k as u32), &(n as u32), &(m as u32)])?;
+        }
+        Ok(())
+    }
+    fn moe_i8_down(&self, tiles: u64, n_tiles: usize, big: bool, rows: usize, cols: usize, x: u64, xs: usize, e: u64, y: u64, ys: usize, y32: bool) -> anyhow::Result<()> {
+        ensure!(self.moe_i8_ok() && cols % 256 == 0 && xs % 16 == 0 && rows % 128 == 0 && ys % 8 == 0 && n_tiles <= 65535, "moe_i8_down: {rows} x {cols}, {n_tiles} tiles");
+        if n_tiles == 0 { return Ok(()); }
+        self.run(if big { "moe_i8_down_512" } else { "moe_i8_down" }, &[0, y32 as u32], [rows / 128, n_tiles, 1],
+            &[&tiles, &x, &0u64, &e, &y, &(xs as u32), &(ys as u32), &(rows as u32), &((cols / 64) as u32), &0f32])
+    }
     fn nemo_down_cols(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, nt: usize, x: u64, s: u64, y: u64) -> anyhow::Result<()> {
         ensure!(rows % 128 == 0 && cols % 256 == 0 && k > 0 && k <= 65535 && nt > 0 && k % nt == 0, "nemo_down_cols: {rows} x {cols}, {k} picks of {nt} tokens");
         let split = down_split(rows, cols, k / nt);
@@ -4473,7 +4528,8 @@ impl Vk {
     pub fn idx_scores_cm(&self, q: u64, nemo: Option<(u64, f32)>, k: u64, out: u64, step: u64, r0: usize, rows: usize, sst: usize, top: usize) -> anyhow::Result<bool> {
         if !self.0.coop { return Ok(false); }
         static SAID: std::sync::Once = std::sync::Once::new();
-        let spec = [0, nemo.is_some() as u32];
+        // Fast mode leaves out what the rounding of the queries to f16 left.
+        let spec = [0, nemo.is_some() as u32, !crate::nemochonk::forward::int8() as u32];
         let ready = self.0.pipeline(&mut self.0.st(), "idx_scores_cm", &spec).map(|_| ());
         if let Err(e) = ready {
             SAID.call_once(|| crate::say!("warning: vulkan: sparse-attention scores stay on the f32 kernel: {e:#}"));

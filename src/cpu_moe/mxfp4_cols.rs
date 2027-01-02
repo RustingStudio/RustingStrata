@@ -47,6 +47,35 @@ pub fn to_cols(m: &mut [u8], cols: usize, buf: &mut Vec<u8>) {
     }
 }
 
+/// The most a row of `m` (by row, as `to_cols` takes it) can make of an x between 0 and 1: the larger of its positive and its negative weights' sums, with
+/// what rounding them to `moe_i8`'s 8 bits can add. Infinity where a weight is not finite.
+pub fn reach(m: &[u8], cols: usize) -> f32 {
+    m.chunks_exact(cols / 32 * 17).map(|row| {
+        // A code's magnitude in halves; the codes from 8 on are negative.
+        // SAFETY: AVX2, which this module is built for; the loads are of the 16 codes of a 17-byte block.
+        let [pos, neg] = unsafe {
+            let (low, zero) = (_mm256_set1_epi8(15), _mm256_setzero_si256());
+            let p = _mm256_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 6, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0);
+            let n = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 6, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 6, 8, 12);
+            let mut sum = _mm256_setzero_ps();
+            for b in row.chunks_exact(17) {
+                let c = _mm_loadu_si128(b[1..].as_ptr().cast());
+                let c = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16::<4>(c), c), low);
+                // The sums of eight codes: the positive ones in the even lanes, the negative ones in the odd.
+                let s = _mm256_or_si256(_mm256_sad_epu8(_mm256_shuffle_epi8(p, c), zero), _mm256_slli_epi64::<32>(_mm256_sad_epu8(_mm256_shuffle_epi8(n, c), zero)));
+                sum = _mm256_add_ps(sum, _mm256_mul_ps(_mm256_cvtepi32_ps(s), _mm256_set1_ps(f32::from_bits((b[0] as u32) << 23))));
+            }
+            let v: [f32; 8] = std::mem::transmute(sum);
+            [v[0] + v[2] + v[4] + v[6], v[1] + v[3] + v[5] + v[7]]
+        };
+        // A block more than three binades below the row's largest rounds, each of its 32 values by at most half a step of 2^(top - 131).
+        let top = row.iter().step_by(17).copied().max().unwrap_or(0);
+        let rounds = row.iter().step_by(17).filter(|&&e| top - e > 3).count();
+        let v = pos.max(neg) / 2.0 + rounds as f32 * f32::from_bits((top as u32) << 23);
+        if top == 255 || !v.is_finite() { f32::INFINITY } else { v }
+    }).fold(0.0, f32::max)
+}
+
 /// A 16 x 16 byte matrix transposed: four rounds of interleaving row i with row i + 8.
 unsafe fn transpose(mut v: [__m128i; 16]) -> [__m128i; 16] {
     for _ in 0..4 {
@@ -160,6 +189,29 @@ mod tests {
 
     struct Rng(u64);
     impl Rng { fn next(&mut self) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 } }
+
+    /// `reach` against the 8-bit weights themselves: never below what they can sum to, and close to it.
+    #[test]
+    fn reach_bounds_the_rounded_rows() {
+        let (mut rng, cols) = (Rng(0x9E3779B97F4A7C15), 4096);
+        for spread in [1, 4, 12] {
+            let m: Vec<u8> = (0..32 * cols / 32 * 17).map(|i| if i % 17 > 0 { rng.next() as u8 } else { (118 + rng.next() % spread) as u8 }).collect();
+            let want = m.chunks_exact(cols / 32 * 17).map(|row| {
+                let top = row.iter().step_by(17).map(|&e| e as i32).max().unwrap();
+                let mut s = [0f64; 2];
+                for b in row.chunks_exact(17) { for c in b[1..].iter().flat_map(|&c| [c & 15, c >> 4]) {
+                    let v = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][(c & 7) as usize] * 16.0 * 2f64.powi(b[0] as i32 - top);
+                    s[(c >> 3) as usize] += v.round_ties_even() * 2f64.powi(top - 131);
+                } }
+                s[0].max(s[1])
+            }).fold(0.0, f64::max);
+            let got = reach(&m, cols) as f64;
+            assert!(got >= want * (1.0 - 1e-6) && got <= want * 1.1, "spread {spread}: {got} for {want}");
+        }
+        let mut m = vec![0u8; 17 * 128];
+        m[17] = 255;
+        assert_eq!(reach(&m, cols), f32::INFINITY);
+    }
 
     /// `to_cols` a code at a time, from its definition.
     fn cols_ref(src: &[u8], rows: usize, cols: usize) -> Vec<u8> {
