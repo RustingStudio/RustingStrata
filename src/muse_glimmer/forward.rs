@@ -611,6 +611,26 @@ impl<'a> MuseModel<'a> {
 
     pub fn step(&mut self, tok: u32) -> Vec<f32> { self.step_opt(tok, true) }
 
+    /// Greedy single-token step: on the GPU without feature capture (and with positive `logit_scale`), runs `argmax_rows`
+    /// on the device and reads back only the winning token ID instead of the full vocabulary logits.
+    pub fn step_greedy(&mut self, tok: u32) -> u32 {
+        if self.capture_layers.is_empty() && self.cfg.logit_scale > 0.0 && let Some(m) = &mut self.dev {
+            let cfg = &self.cfg;
+            let n = cfg.n_embd;
+            let p0 = self.toks.len();
+            self.toks.push(tok);
+            let mut raw = vec![0f32; n];
+            let mut x = vec![0f32; n];
+            self.tok_embd.row_into(tok as usize, &mut raw);
+            rms_norm(&raw, cfg.eps, &mut x);
+            let d = crate::deepseek::mat::dev::get().expect("the device forward was built on it").lock().unwrap();
+            return m.forward_argmax(&d, cfg, &layer_refs(&self.layers), &self.out_w, &x, p0)
+                .unwrap_or_else(|e| panic!("Muse Glimmer on the GPU, 1 token at {p0}: {e:#}"));
+        }
+        let mut logits = self.step(tok);
+        crate::grammar::greedy(&mut None, &mut logits)
+    }
+
     pub fn step_embed(&mut self, tok: u32, emb: &[f32]) -> Vec<f32> {
         self.forward_seq(&[(tok, Some(emb))], Want::Last).into_iter().next().unwrap_or_default()
     }
