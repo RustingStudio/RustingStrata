@@ -421,15 +421,20 @@ rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2
 ```
 
 - Images: with a projector (`--mmproj`), see [VISION.md](VISION.md).
-- `--mtp 1` drafts one token a step with the MTP head in the main file. A file without one takes
+- `--mtp N` drafts up to N tokens a step (at most 3) with the MTP head in the main file. A file without one takes
   `mtp-<model file name>` from its folder, or the only MTP head there; `--mtp-model PATH` names another head file and
   wins over both. Without either flag nothing is drafted.
 - An accepted draft costs no step of its own, and any sampler and grammar work; a rejected one can flip a near tie.
   `timings` carry `draft_n` and `draft_n_accepted`.
-  - A guess the head gives less than `STRATA_NEMO_MTP_MIN_P` is not checked, since a failed check costs most of a step
-    (default 0.7). Where the card chooses the experts itself (see [below](#gpu-paths-fast-mode)) a check costs less, and the default is 0.3. `STRATA_NEMO_MTP_MIN_CTX` (default 0) sets a context length below which nothing is drafted.
-  - `STRATA_NEMO_CHECK_MTP=1` runs every checked pair of tokens one at a time as well and prints the logits' relative
-    error and argmax of both.
+  - Where the card chooses the experts itself (see [below](#gpu-paths-fast-mode)) each step checks as many drafts as
+    pay, none included. Elsewhere one draft a step is checked if the head gives it at least 0.7.
+    `STRATA_NEMO_MTP_MIN_P` sets such a bound for both; 0 with `--mtp N` checks N drafts in every step.
+    `STRATA_NEMO_MTP_MIN_CTX` (default 0) sets a context length below which nothing is drafted.
+  - `serve` measures what a draft costs on your card. `bench` and the other commands, requests with a seed and those
+    without sampling use fixed proportions measured on an RX 9070 XT, so that a reply does not depend on the clock;
+    `bench` can then show less than `serve` reaches.
+  - `STRATA_NEMO_CHECK_MTP=1` runs every token checked with its drafts one at a time as well and prints the logits'
+    relative error and argmax of both.
 - After a prompt the expert cache takes the experts the prompt used most, before the first reply token.
 
   `STRATA_NEMO_RESEED=N` caps the experts copied, 0 turns it off, as do
@@ -477,7 +482,8 @@ What to set:
 - On a 16 GB card leave the expert cache a budget: `STRATA_DS_GPU_EXPERTS` in GB, or `--vram-margin`. A fraction of
   0.95 slowed long prompts by a third to a half and gained 2-3% of decode at most.
 - `--arena` on a discrete card moves the routed experts into host RAM the GPU copies from directly. The MXFP4 file
-  needs 48 GB for it, and all of them fit with 64 GB of RAM; on RADV the GTT size is a limit too.
+  needs 48 GB for it, and all of them fit with 64 GB of RAM; on RADV the GTT size is a limit too. When not all of them
+  fit, the load warns: leave `--arena` out then, or make room for all of them.
 - `--fixed-experts` (or `STRATA_FIXED_EXPERTS=1`) keeps the experts in VRAM as they are after the first prompt, so a
   repeated prompt gives the same text. It is slower.
 - On HIP cap the expert cache as on [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb).
