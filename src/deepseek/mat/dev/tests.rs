@@ -1644,6 +1644,46 @@ fn release_subtracts_exact_recorded_f16_charge_and_handles_mixed_and_arena() {
     assert_eq!(da.release(0, usize::MAX), 0);
     assert_eq!(da.parts[0].bytes, 1024);
 }
+/// The copies of weights whose host memory is given back go, experts and dense matrices, in an allocation of their own or in a chunk, with
+/// what they were charged; those of another model stay. Other weights at the same address come up from there.
+#[test]
+fn forget_weights_takes_the_copies_of_the_memory_that_goes() {
+    const MIB: usize = 1 << 20;
+    let empty = || Buf::new(0, 0, ());
+    for arena_on in [false, true] {
+        let mut d = Dev { arena_override: Some(arena_on), ..Dev::default() };
+        d.parts.push(Part {
+            index: 0, be: HipStub::new(), ts: vec![], x: empty(), y: empty(), stage: empty(),
+            bytes: 0, budget: 512 * MIB, room: 512 * MIB, device: 0, hits: 0, fills: 0,
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()),
+            free_ts: Default::default(), arena: vec![], dense: None,
+        });
+        let (home, other) = (vec![1u8; 4 * MIB], vec![2u8; 2 * MIB]);
+        let expert = |d: &mut Dev, m: &[u8]| d.expert(m, GgmlType::F32, 1, MIB / 4, 1.0, false).unwrap();
+        let dense = |d: &mut Dev, m: &[u8]| d.upload(m, GgmlType::F32, 1, MIB / 4, 1.0).unwrap();
+        let fill = |d: &mut Dev, m: &[u8]| for (i, x) in m.chunks(MIB).enumerate() { if i % 2 == 0 { expert(d, x); } else { dense(d, x); } };
+        fill(&mut d, &home);
+        fill(&mut d, &other);
+        let all = d.parts[0].bytes;
+        if !arena_on { assert_eq!(all, 6 * MIB); }
+        let ids = (expert(&mut d, &other[..MIB]), dense(&mut d, &other[MIB..]));
+        d.looks.insert(home.as_ptr() as usize, (3, 1));
+        let gen0 = d.res_gen;
+        let home_at = (home.as_ptr() as usize, home.len());
+        d.forget_weights(&[home_at]);
+        assert!(d.exs.len() == 1 && d.uploaded.len() == 1 && d.looks.is_empty() && d.res_gen > gen0);
+        assert_eq!(d.parts[0].bytes, if arena_on { all } else { 2 * MIB });
+        assert_eq!((expert(&mut d, &other[..MIB]), dense(&mut d, &other[MIB..])), ids, "a copy of the other model moved");
+        fill(&mut d, &home);
+        assert_eq!((d.exs.len(), d.uploaded.len()), (3, 3), "nothing came up for the weights now at that address");
+        d.forget_weights(&[home_at, (other.as_ptr() as usize, other.len())]);
+        assert_eq!((d.parts[0].bytes, d.exs.len(), d.ex.len(), d.uploaded.len(), d.slot_charges.len(), d.dense_chunks.len()), (0, 0, 0, 0, 0, 0));
+        assert!(d.parts[0].arena.is_empty() && d.parts[0].dense.is_none());
+        // The places can be used again.
+        fill(&mut d, &home);
+        assert_eq!(d.parts[0].ts.len(), 4);
+    }
+}
 #[test]
 fn stage_range_only_joins_adjacent_bytes_in_the_same_block() {
     let a: Vec<u8> = (0..100).collect();

@@ -211,6 +211,8 @@ pub(crate) mod dev {
         // replacements, but not a pool resize, unpin or snapshot restore.
         placed_lru: Option<PlacedLru>,
         uploaded: std::collections::HashMap<(usize, usize), u32>,
+        /// The chunks dense matrices were carved from (`Part::dense` and those before it): GPU, address, bytes.
+        dense_chunks: Vec<(usize, u64, usize)>,
         slabs: std::collections::HashMap<(usize, usize), std::sync::Weak<SlabBuf>>,
         freed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         /// The chunk `small_f32` carves its buffers from and the bytes used of it.
@@ -1124,6 +1126,7 @@ pub(crate) mod dev {
                 let n = chunk_size(p.budget.saturating_sub(p.bytes), len)?;
                 let b = p.be.alloc(n).ok()?;
                 p.bytes += n;
+                self.dense_chunks.push((d, b.addr(), n));
                 p.dense = Some((b, 0));
             }
             let (chunk, used) = p.dense.as_mut().unwrap();
@@ -1449,6 +1452,49 @@ pub(crate) mod dev {
             self.lent.clear();
             self.lending = false;
             self.tier_grow();
+        }
+        /// The host memory at `spans` (address, bytes) is given back: the card's copies of the matrices there go, experts and others, and what
+        /// was counted of them. They are known by their address alone, and another model may have other weights there later.
+        pub fn forget_weights(&mut self, spans: &[(usize, usize)]) {
+            let gone = |k: &usize| spans.iter().any(|&(a, n)| (a..a + n).contains(k));
+            self.seen.retain(|k, _| !gone(k));
+            self.looks.retain(|k, _| !gone(k));
+            self.miss_n.retain(|k, _| !gone(k));
+            let experts: Vec<usize> = self.exs.iter().map(|e| e.1).filter(|k| gone(k) && !self.pinned.contains(k)).collect();
+            let mut ids: Vec<u32> = self.uploaded.extract_if(|k, _| gone(&k.0)).map(|x| x.1).collect();
+            if experts.is_empty() && ids.is_empty() { return; }
+            // Their memory is free for others from here on. An error is a lost card's, where nothing runs any more.
+            for p in &self.parts { let _ = p.be.sync(); }
+            for k in experts {
+                let p = self.ex.remove(&k).unwrap();
+                let (i, ..) = self.exs.swap_remove(p);
+                if p < self.exs.len() { self.ex.insert(self.exs[p].1, p); }
+                self.pending.remove(&i);
+                ids.push(i);
+            }
+            for i in ids {
+                let Part { ts, free_ts, bytes, .. } = &mut self.parts[gpu_of(i)];
+                // One without a charge lies in a chunk, which is counted whole.
+                *bytes = bytes.saturating_sub(self.slot_charges.remove(&i).unwrap_or(0));
+                give_ts(ts, free_ts, (i & (1 << SHIFT) - 1) as usize);
+            }
+            // A chunk's places are handed out once: it goes when nothing is left in it.
+            for (d, Part { ts, bytes, arena, dense, .. }) in self.parts.iter_mut().enumerate() {
+                let mut empty = |at: u64, n: usize| {
+                    let chunk = at..at + n as u64;
+                    let none = !ts.iter().chain(self.lent.iter().map(|l| &l.2)).any(|t| chunk.contains(&t.ptr));
+                    if none { *bytes = bytes.saturating_sub(n); }
+                    none
+                };
+                arena.retain(|(b, _)| !empty(b.addr(), b.len()));
+                self.dense_chunks.retain(|&(part, at, n)| {
+                    if part != d || !empty(at, n) { return true; }
+                    dense.take_if(|(b, _)| b.addr() == at);
+                    false
+                });
+            }
+            self.placed_lru = None;
+            self.res_gen += 1;
         }
         /// Free the least recently used expert slots of GPU `d` (on the device route the least looked up, as its
         /// admission picks victims) until `bytes` are freed or none is left, for state
@@ -3558,6 +3604,10 @@ pub fn swiglu_chunk(gates: &[Mat], ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usi
 /// lock is taken over instead of panicking again.
 pub fn forget_rows(keys: &[usize]) {
     if let Some(d) = dev::opened() { d.lock().unwrap_or_else(|e| e.into_inner()).forget_rows(keys) }
+}
+/// `Dev::forget_weights` on the open GPU path: whoever owns memory that a `Mat` can point into calls it before giving that back.
+pub fn forget_weights(spans: &[(usize, usize)]) {
+    if let Some(d) = dev::opened() { d.lock().unwrap_or_else(|e| e.into_inner()).forget_weights(spans) }
 }
 /// `Dev::rows_cut` on the open GPU path.
 pub fn rows_cut(keys: &[usize], n: usize) {
