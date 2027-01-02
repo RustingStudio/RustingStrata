@@ -28,7 +28,7 @@ impl Kv {
 }
 
 /// VRAM the global layers' caches take: what `STRATA_MUSE_KV_MB` caps. The window caches have a fixed size.
-fn global_vram(kv: &[Kv]) -> usize { kv.iter().filter(|c| !c.host && !c.window).map(Kv::bytes).sum() }
+fn global_vram<'k>(kv: impl Iterator<Item = &'k Kv>) -> usize { kv.filter(|c| !c.host && !c.window).map(Kv::bytes).sum() }
 
 pub(super) struct MuseDev {
     norms: Vec<[Buf; 6]>,
@@ -50,6 +50,8 @@ pub(super) struct MuseDev {
     row: (usize, usize),
     /// Bytes of global K/V that may sit in VRAM (`STRATA_MUSE_KV_MB`).
     vram_max: usize,
+    /// The caches of a second conversation and its `base` (`open_second`).
+    other: Option<(Vec<Kv>, usize)>,
 }
 
 const STEPS: usize = 64;
@@ -149,7 +151,7 @@ impl MuseDev {
             norms, out_norm: d.small_f32_on(out_part, out_norm)?, layer_part, out_part, kv: vec![], base: 0,
             steps, part,
             logits: out_be.zeros::<f32>(4 * out_w.rows).ok()?,
-            row, vram_max,
+            row, vram_max, other: None,
         };
         // The window layers first: their size is fixed, and every token reads them whole.
         for pass in [true, false] {
@@ -172,7 +174,7 @@ impl MuseDev {
         // room for it, and a prompt chunk that fails half way cannot move to the CPU.
         for nt in [chunk, 1] {
             let x = vec![0f32; nt * cfg.n_embd];
-            if let Err(e) = me.forward(d, cfg, layers, out_w, &x, 0, nt, false, nt - 1..nt, &[], |_| {}) {
+            if let Err(e) = me.forward(d, cfg, layers, out_w, &x, 0, None, nt, false, nt - 1..nt, &[], |_| {}) {
                 crate::say!("Muse Glimmer on the GPU: {e:#}");
                 return None;
             }
@@ -188,8 +190,58 @@ impl MuseDev {
         let (_, vram_mb, host_mb) = self.placement();
         format!("{}, out part {}, KV {} MiB VRAM / {} MiB host", parts.join(", "), self.out_part, vram_mb, host_mb)
     }
+    /// Caches for a second conversation. False: no room in VRAM for its sliding-window layers.
+    pub fn open_second(&mut self, d: &Dev, cfg: &MuseConfig) -> bool {
+        let mut kv: Vec<Kv> = self.kv.iter().map(|c| Kv { k: Buf::new(0, 0, ()), v: Buf::new(0, 0, ()), rows: 0, host: false, window: c.window }).collect();
+        for pass in [true, false] {
+            for il in (0..kv.len()).filter(|&il| cfg.swa[il] == pass) {
+                let be = &*d.parts[self.layer_part[il]].be;
+                let c = if pass { self.cache_vram(be, self.kv[il].rows, true, 0) } else { self.cache(be, ROWS0, false, 0).ok() };
+                let Some(c) = c else { return false };
+                kv[il] = c;
+            }
+        }
+        self.other = Some((kv, 0));
+        true
+    }
+
+    /// The second conversation's caches become the ones at work, and the other way round.
+    pub fn swap(&mut self) {
+        if let Some((kv, base)) = &mut self.other { std::mem::swap(kv, &mut self.kv); std::mem::swap(base, &mut self.base); }
+    }
+
+    /// The caches of both conversations.
+    fn caches(&self) -> impl Iterator<Item = &Kv> { self.kv.iter().chain(self.other.iter().flat_map(|o| &o.0)) }
+
     /// Position of row 0 of the sliding-window caches.
     pub fn swa_base(&self) -> usize { self.base }
+
+    /// What `write` is to fill: sliding-window caches whose row 0 is position `base`.
+    pub fn set_swa_base(&mut self, base: usize) { self.base = base; }
+
+    /// Whether the sliding-window caches give up rows for `nt` more after position `p0`.
+    pub fn shifts(&self, p0: usize, nt: usize) -> bool { self.kv.iter().any(|c| c.window && p0 - self.base + nt > c.rows) }
+
+    /// K and V of layer `il` at positions `from..to`.
+    pub fn read(&self, d: &Dev, cfg: &MuseConfig, il: usize, from: usize, to: usize) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+        let (be, (rk, rv), c) = (&*d.parts[self.layer_part[il]].be, self.row, &self.kv[il]);
+        let (at, n) = (from - if cfg.swa[il] { self.base } else { 0 }, to - from);
+        let (mut k, mut v) = (vec![0u8; n * rk], vec![0u8; n * rv]);
+        be.dtoh(&c.k, at * rk, &mut k)?;
+        be.dtoh(&c.v, at * rv, &mut v)?;
+        Ok((k, v))
+    }
+
+    /// Puts what `read` gave for positions from `from` on back, up to position `to`. A global layer must get all its rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write(&mut self, d: &Dev, cfg: &MuseConfig, il: usize, from: usize, to: usize, k: &[u8], v: &[u8]) -> anyhow::Result<()> {
+        let (be, (rk, rv)) = (&*d.parts[self.layer_part[il]].be, self.row);
+        if !cfg.swa[il] { self.grow(be, cfg, il, to, 0)?; }
+        let (at, n, c) = (from - if cfg.swa[il] { self.base } else { 0 }, to - from, &self.kv[il]);
+        be.htod(&k[..n * rk], &c.k, at * rk)?;
+        be.htod(&v[..n * rv], &c.v, at * rv)?;
+        be.sync()
+    }
 
     /// An empty cache of `rows` in VRAM, else in host memory. A global one counts against `vram_max`, less the `freed`
     /// bytes it replaces.
@@ -201,16 +253,16 @@ impl MuseDev {
     /// None: over the cap, or no room.
     fn cache_vram(&self, be: &dyn Backend, rows: usize, window: bool, freed: usize) -> Option<Kv> {
         let (bk, bv) = (rows * self.row.0, rows * self.row.1);
-        if !window && global_vram(&self.kv).saturating_sub(freed) + bk + bv > self.vram_max { return None; }
+        if !window && global_vram(self.caches()).saturating_sub(freed) + bk + bv > self.vram_max { return None; }
         Some(Kv { k: be.alloc(bk).ok()?, v: be.alloc(bv).ok()?, rows, host: false, window })
     }
 
-    fn vram_bytes(&self) -> usize { self.kv.iter().filter(|c| !c.host).map(Kv::bytes).sum() }
+    fn vram_bytes(&self) -> usize { self.caches().filter(|c| !c.host).map(Kv::bytes).sum() }
 
     /// Layers whose cache is in host memory, and the MiB of K/V in VRAM and on the host.
     pub fn placement(&self) -> (usize, usize, usize) {
-        let host: usize = self.kv.iter().filter(|c| c.host).map(Kv::bytes).sum();
-        (self.kv.iter().filter(|c| c.host).count(), self.vram_bytes() >> 20, host >> 20)
+        let host: usize = self.caches().filter(|c| c.host).map(Kv::bytes).sum();
+        (self.caches().filter(|c| c.host).count(), self.vram_bytes() >> 20, host >> 20)
     }
 
     /// Forget the conversation. Global caches in host memory are dropped, so the next one starts in VRAM.
@@ -236,11 +288,24 @@ impl MuseDev {
         Ok(())
     }
 
+    /// Room for `need` rows in the cache of global layer `il`, whose first `n` rows stay.
+    fn grow(&mut self, be: &dyn Backend, cfg: &MuseConfig, il: usize, need: usize, n: usize) -> anyhow::Result<()> {
+        let c = &self.kv[il];
+        if need <= c.rows { return Ok(()); }
+        let was_vram = !c.host;
+        let new = self.cache(be, grown(c.rows, need, cfg.n_ctx), false, if was_vram { c.bytes() } else { 0 })?;
+        self.replace(be, il, new, n)?;
+        // The old and the new cache may not fit side by side where the new one alone does: the old one is gone now.
+        if was_vram && self.kv[il].host && let Some(new) = self.cache_vram(be, self.kv[il].rows, false, 0) {
+            self.replace(be, il, new, n)?;
+        }
+        Ok(())
+    }
+
     /// Room for `nt` more rows after position `p0` in every cache.
     fn make_room(&mut self, d: &Dev, cfg: &MuseConfig, p0: usize, nt: usize) -> anyhow::Result<()> {
         let (rk, rv) = self.row;
-        let shift = cfg.swa.iter().zip(&self.kv).any(|(&w, c)| w && p0 - self.base + nt > c.rows);
-        if shift {
+        if self.shifts(p0, nt) {
             let from = p0 - cfg.window;
             for il in (0..cfg.n_layer).filter(|&i| cfg.swa[i]) {
                 let be = &*d.parts[self.layer_part[il]].be;
@@ -252,16 +317,7 @@ impl MuseDev {
         }
         let before = self.placement().0;
         for il in (0..cfg.n_layer).filter(|&i| !cfg.swa[i]) {
-            let c = &self.kv[il];
-            if p0 + nt <= c.rows { continue; }
-            let be = &*d.parts[self.layer_part[il]].be;
-            let was_vram = !c.host;
-            let new = self.cache(be, grown(c.rows, p0 + nt, cfg.n_ctx), false, if was_vram { c.bytes() } else { 0 })?;
-            self.replace(be, il, new, p0)?;
-            // The old and the new cache may not fit side by side where the new one alone does: the old one is gone now.
-            if was_vram && self.kv[il].host && let Some(new) = self.cache_vram(be, self.kv[il].rows, false, 0) {
-                self.replace(be, il, new, p0)?;
-            }
+            self.grow(&*d.parts[self.layer_part[il]].be, cfg, il, p0 + nt, p0)?;
         }
         let (host, vram_mb, host_mb) = self.placement();
         if host > before { crate::say!("K/V: {vram_mb} MiB in VRAM, {host_mb} MiB of {host} global layers in host memory"); }
@@ -270,21 +326,32 @@ impl MuseDev {
 
     /// Run `x` (`nt` embedding rows at positions `p0` on). Returns the head's output for `rows` of them, before
     /// the logit scale and softcap. `verify`: every row through the decode kernels, four at a time. `captured` gets the
-    /// output rows of each layer in `capture`, in layer order.
+    /// output rows of each layer in `capture`, in layer order. `second`: `x` is a token of this conversation and then one of the other
+    /// (`open_second`), which is at that position.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward(&mut self, d: &Dev, cfg: &MuseConfig, layers: &[LayerRef], out_w: &Mat, x: &[f32], p0: usize, nt: usize,
+    pub fn forward(&mut self, d: &Dev, cfg: &MuseConfig, layers: &[LayerRef], out_w: &Mat, x: &[f32], p0: usize, second: Option<usize>, nt: usize,
                    verify: bool, rows: std::ops::Range<usize>, capture: &[usize], mut captured: impl FnMut(Vec<f32>)) -> anyhow::Result<Vec<f32>> {
         use anyhow::Context;
-        self.make_room(d, cfg, p0, nt)?;
+        let mut talks = vec![(p0, 0)];
+        let each = if second.is_some() { 1 } else { nt };
+        self.make_room(d, cfg, p0, each)?;
+        talks[0].1 = self.base;
+        if let Some(p1) = second {
+            self.swap();
+            let room = self.make_room(d, cfg, p1, 1);
+            talks.push((p1, self.base));
+            self.swap();
+            room?;
+        }
         let (n, nh, nkv, hd) = (cfg.n_embd, cfg.n_head, cfg.n_head_kv, cfg.head_dim);
         let (qw, kvw) = (nh * hd, nkv * hd);
         let decode = verify || nt <= 4;
         anyhow::ensure!(!decode || nt <= STEPS, "a verify batch of {nt} tokens (at most {STEPS})");
         let sizes = sections(cfg, nt).map(|n| 4 * n);
-        let row_of = |start: usize| (0..nt.min(STEPS)).flat_map(move |t| [(start + t) as i32, 0]);
-        let mut steps_data: Vec<i32> = row_of(p0).collect();
+        let row_of = |start: usize| (0..each.min(STEPS)).flat_map(move |t| [(start + t) as i32, 0]);
+        let mut steps_data: Vec<i32> = talks.iter().flat_map(|&(p, _)| row_of(p)).collect();
         steps_data.resize(2 * STEPS, 0);
-        steps_data.extend(row_of(p0 - self.base));
+        steps_data.extend(talks.iter().flat_map(|&(p, base)| row_of(p - base)));
         for (p, sb) in self.steps.iter().enumerate() {
             if let Some(sb) = sb { d.parts[p].be.put(&steps_data, sb, 0)?; }
         }
@@ -319,26 +386,30 @@ impl MuseDev {
             };
             let [wq, wk, wv, wg, wo, fg, fu, fd] = l.ms;
             let w: [u64; 6] = std::array::from_fn(|i| self.norms[il][i].addr());
-            let (kc, vc) = (self.kv[il].k.addr(), self.kv[il].v.addr());
             be.rms_norm(xa, n, w[0], na, n, n, nt, cfg.eps)?;
             mv(wq, na, qa, nt)?;
             mv(wk, na, ka, nt)?;
             mv(wv, na, va, nt)?;
             mv(wg, na, ga, nt)?;
             let base = if cfg.rope[il] { cfg.rope_base } else { 0.0 };
-            be.rms_norm_rope_pairs(qa, w[1], hd, nt * nh, nh, cfg.eps, p0, base)?;
-            be.rms_norm_rope_pairs(ka, w[2], hd, nt * nkv, nkv, cfg.eps, p0, base)?;
-            let step = steps_buf.addr() + if cfg.swa[il] { 8 * STEPS as u64 } else { 0 };
             let win = if cfg.swa[il] { cfg.window } else { 0 };
-            be.kv_store(ka, va, kc, vc, kvw, nt, step, hd)?;
-            if decode {
-                for t in (0..nt).step_by(4) {
-                    let at = (4 * t * qw) as u64;
-                    be.attn_decode_gq(qa + at, kc, vc, 0, aa + at, part_buf.addr(), step + 8 * t as u64, nh, nkv, hd, scale,
-                        crate::backend::att_gqa_min(), (nt - t).min(4), 0, win)?;
+            for (s, &(p0, _)) in talks.iter().enumerate() {
+                let kv = match &self.other { Some(o) if s == 1 => &o.0[il], _ => &self.kv[il] };
+                let (kc, vc) = (kv.k.addr(), kv.v.addr());
+                let (qa, aa, ka, va) = (qa + (4 * s * qw) as u64, aa + (4 * s * qw) as u64, ka + (4 * s * kvw) as u64, va + (4 * s * kvw) as u64);
+                be.rms_norm_rope_pairs(qa, w[1], hd, each * nh, nh, cfg.eps, p0, base)?;
+                be.rms_norm_rope_pairs(ka, w[2], hd, each * nkv, nkv, cfg.eps, p0, base)?;
+                let step = steps_buf.addr() + 8 * s as u64 + if cfg.swa[il] { 8 * STEPS as u64 } else { 0 };
+                be.kv_store(ka, va, kc, vc, kvw, each, step, hd)?;
+                if decode {
+                    for t in (0..each).step_by(4) {
+                        let at = (4 * t * qw) as u64;
+                        be.attn_decode_gq(qa + at, kc, vc, 0, aa + at, part_buf.addr(), step + 8 * t as u64, nh, nkv, hd, scale,
+                            crate::backend::att_gqa_min(), (each - t).min(4), 0, win)?;
+                    }
+                } else {
+                    be.attn_prefill_m(qa, kc, vc, 0, aa, step, nt, nh, nkv, hd, scale, 0, 0, 0, win)?;
                 }
-            } else {
-                be.attn_prefill_m(qa, kc, vc, 0, aa, step, nt, nh, nkv, hd, scale, 0, 0, 0, win)?;
             }
             be.sigmoid_mul(aa, ga, nt * qw)?;
             mv(wo, aa, na, nt)?;
@@ -404,7 +475,7 @@ mod tests {
     #[test]
     fn the_cap_counts_only_global_caches_in_vram() {
         let kv = |len, host, window| Kv { k: Buf::new(0, len, ()), v: Buf::new(0, len, ()), rows: 1, host, window };
-        assert_eq!(global_vram(&[kv(1000, false, true), kv(10, false, false), kv(100, true, false)]), 20);
+        assert_eq!(global_vram([kv(1000, false, true), kv(10, false, false), kv(100, true, false)].iter()), 20);
     }
 
     #[test]

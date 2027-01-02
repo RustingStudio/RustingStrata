@@ -39,6 +39,14 @@ struct Selector<'a> {
     top_k: usize,
 }
 
+/// The context K/V of a conversation that waits.
+pub struct DfState { k: Vec<Vec<f32>>, v: Vec<Vec<f32>>, base: Vec<usize>, len: usize }
+
+impl DfState {
+    pub fn rows(&self) -> usize { self.len }
+    pub fn bytes(&self) -> usize { self.k.iter().chain(&self.v).map(|c| 4 * c.len()).sum() }
+}
+
 pub struct MuseDFlash<'a> {
     pub block_size: usize,
     pub mask_token_id: u32,
@@ -252,6 +260,45 @@ impl<'a> MuseDFlash<'a> {
         for v in &mut self.v_cache { v.clear(); }
         self.ctx_base.fill(0);
         self.ctx_len = 0;
+    }
+
+    /// Positions whose target features it has.
+    pub fn rows(&self) -> usize { self.ctx_len }
+
+    /// Forgets the context from position `n` on. A sliding-window layer whose older rows are gone drafts from fewer.
+    pub fn cut(&mut self, n: usize) {
+        if n >= self.ctx_len { return; }
+        let w = self.n_head_kv * self.head_dim;
+        for il in 0..self.layers.len() {
+            self.ctx_base[il] = self.ctx_base[il].min(n);
+            let rows = if self.k_cache[il].len() / w == self.ctx_len - self.ctx_base[il] { n - self.ctx_base[il] } else { 0 };
+            if rows == 0 { self.ctx_base[il] = n; }
+            self.k_cache[il].truncate(rows * w);
+            self.v_cache[il].truncate(rows * w);
+        }
+        self.ctx_len = n;
+    }
+
+    pub fn state(&self) -> DfState { DfState { k: self.k_cache.clone(), v: self.v_cache.clone(), base: self.ctx_base.clone(), len: self.ctx_len } }
+
+    /// An empty context.
+    pub fn blank(&self) -> DfState { DfState { k: vec![vec![]; self.layers.len()], v: vec![vec![]; self.layers.len()], base: vec![0; self.layers.len()], len: 0 } }
+
+    /// Changes the context with that in `s`.
+    pub fn swap(&mut self, s: &mut DfState) {
+        std::mem::swap(&mut self.k_cache, &mut s.k);
+        std::mem::swap(&mut self.v_cache, &mut s.v);
+        std::mem::swap(&mut self.ctx_base, &mut s.base);
+        std::mem::swap(&mut self.ctx_len, &mut s.len);
+    }
+
+    /// The context of `s`, cut to its first `n` positions.
+    pub fn set_state(&mut self, s: &DfState, n: usize) {
+        self.k_cache.clone_from(&s.k);
+        self.v_cache.clone_from(&s.v);
+        self.ctx_base.clone_from(&s.base);
+        self.ctx_len = s.len;
+        self.cut(n);
     }
 
     /// Project newly accepted target hidden features into each drafter layer's K/V context cache.
