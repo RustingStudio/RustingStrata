@@ -4,12 +4,20 @@
 //! and budget/reserve accounting across `SlotArena`, `Backend::Portions`, `ExpertCache`,
 //! `WeightArena`, and `DenseStream` without introducing another independent allocator.
 
+pub mod adaptive;
 pub mod budget;
 pub mod contiguous;
+pub mod layer_desc;
+pub mod layer_placement;
+pub mod migration;
 pub mod segmented;
 pub mod sparse;
 pub mod weights;
 
+pub use adaptive::{
+    effective_placement_controls, select_adaptive_placement, set_process_placement_controls,
+    PlacementControls, PlacementDiagnostics, PlacementStrategy,
+};
 pub use budget::{
     device_reserve_bytes, room_from_usage, tier_headroom_bytes, wddm_slack_bytes,
     AllocationReservation, BudgetCategory, DeviceBudget, DeviceBudgetParts, DeviceLedger,
@@ -17,6 +25,19 @@ pub use budget::{
     LARGE_GPU_THRESHOLD, MAX_TIER_HEADROOM, MIN_DEVICE_RESERVE, MIN_TIER_HEADROOM,
 };
 pub use contiguous::{pool_slots, retry_frac, FreeOffsets, RETRY_STEP};
+pub use layer_desc::{
+    deduplicated_weight_alloc_bytes, is_software_device_name, DeviceCapabilityDesc, DeviceSupport,
+    ExecDevice, HeadResourceDesc, LayerOwnership, LayerResourceDesc, LayerTensorSpec,
+    ModelPlacementDesc,
+};
+pub use layer_placement::{
+    effective_budget_envelope, evaluate_prefix_placement, plan_layer_placement, ExecutionMode,
+    LayerPlacementPlan, PlacementRequest,
+};
+pub use migration::{
+    sync_ledger_to_plan, MigrationDirection, MigrationError, MigrationHysteresis, MigrationRecord,
+    MigrationStep, MigrationTransaction, MigrationTrigger,
+};
 pub use segmented::{SegmentPlan, DEFAULT_SEGMENT};
 pub use sparse::{
     end_without_portions, grow_portions, over_by_bytes, FreeRanges, DEFAULT_PORTION, SLOT_ALIGN,
