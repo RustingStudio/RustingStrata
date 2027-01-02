@@ -654,11 +654,16 @@ const LOT_SPARE: u64 = 2 << 30;
 const LOT_MIN: usize = 256;
 
 impl Lot {
-    /// Keep a conversation; the ones unused the longest go when the room, or the machine's memory, runs out.
+    /// Keep a conversation, unless it is larger than the room by itself; the ones unused the longest go when the room, or the
+    /// machine's memory, runs out.
     fn push(&mut self, s: super::forward::Session, ckpts: Ckpts, owner: u64) {
+        let bytes = s.bytes() + ckpts.bytes();
+        if bytes > self.room {
+            crate::detail!("nemochonk: a conversation of {} tokens, {} MB, is not parked: --cache-ram is smaller", s.toks.len(), bytes >> 20);
+            return;
+        }
         // One that this one continues adds nothing.
         self.parked.retain(|p| p.owner != owner || !s.toks.starts_with(&p.s.toks));
-        let bytes = s.bytes() + ckpts.bytes();
         crate::detail!("nemochonk: parked a conversation of {} tokens, {} MB, beside {}", s.toks.len(), bytes >> 20, self.parked.len());
         self.parked.push(Parked { s, ckpts, owner, bytes });
         while !self.parked.is_empty() && (self.parked.iter().map(|p| p.bytes).sum::<usize>() > self.room || crate::memory::available_ram().is_some_and(|a| a < LOT_SPARE)) {
@@ -943,9 +948,18 @@ mod tests {
         lot.room = 4 * 60;
         lot.push(Session::bare(&[8; 30]), Ckpts::default(), 1);
         assert_eq!(lot.parked.iter().map(|p| p.s.toks.len()).collect::<Vec<_>>(), [30]);
-        lot.room = 0;
-        lot.push(Session::bare(&[3; 30]), Ckpts::default(), 1);
-        assert!(lot.parked.is_empty());
+    }
+
+    #[test]
+    fn parked_conversations_make_room() {
+        use crate::nemochonk::forward::Session;
+        let held = |lot: &Lot| lot.parked.iter().map(|p| p.s.toks[0]).collect::<Vec<_>>();
+        let push = |lot: &mut Lot, tok: u32, n: usize| lot.push(Session::bare(&vec![tok; n]), Ckpts::default(), 1);
+        // Room for 60 tokens. One that is too long alone is not kept, and neither the others nor its own beginning go for it.
+        let mut lot = Lot { parked: vec![], room: 4 * 60 };
+        for t in [1, 2, 3] { push(&mut lot, t, 20); }
+        push(&mut lot, 3, 61);
+        assert_eq!(held(&lot), [1, 2, 3]);
     }
 
     // The strings below come from rendering the GGUF's `tokenizer.chat_template` with jinja2
