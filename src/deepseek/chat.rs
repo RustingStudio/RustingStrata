@@ -40,11 +40,12 @@ fn with_images(text: &str, count: usize) -> String {
 }
 
 /// Keep actual features separate from the token history. An image row is never a vocabulary lookup.
-fn prompt(m: &DsModel, tok: &Tokenizer, text: &str, images: &[&str], path: Option<&std::path::Path>, ctx: usize)
+fn prompt(m: &mut DsModel, tok: &Tokenizer, text: &str, images: &[&str], path: Option<&std::path::Path>, ctx: usize)
     -> anyhow::Result<(Vec<u32>, Vec<Vec<f32>>)>
 {
     use crate::vision;
     use anyhow::{Context, ensure};
+    m.takes(images.len())?;
     if images.is_empty() { return Ok((tok.encode(text)?, vec![])); }
     ensure!(m.supports_images(), "DeepSeek image input needs the 1214 text weights with vision routing bias");
     let mark = crate::chat::IMAGE_MARK;
@@ -81,7 +82,7 @@ pub fn generate_images(g: &Gguf, text: &str, n: usize, images: &[String], mmproj
     let mut m = DsModel::new(g)?;
     let eos = tok.eos_ids();
     let sources: Vec<_> = images.iter().map(String::as_str).collect();
-    let (ids, features) = prompt(&m, &tok, &with_images(text, images.len()), &sources, mmproj, ctx_limit(g))?;
+    let (ids, features) = prompt(&mut m, &tok, &with_images(text, images.len()), &sources, mmproj, ctx_limit(g))?;
     anyhow::ensure!(!ids.is_empty(), "empty prompt");
     let mut logits = m.prefill_images(&ids, &features)?;
     let (mut out, mut shown) = (vec![], 0);
@@ -94,7 +95,7 @@ pub fn generate_images(g: &Gguf, text: &str, n: usize, images: &[String], mmproj
             print!("{s}");
             std::io::stdout().flush()?;
         }
-        if i + 1 < n { logits = m.step(next); }
+        if i + 1 < n { logits = m.try_step(next)?; }
     }
     println!();
     Ok(())
@@ -129,7 +130,7 @@ pub fn chat_images(g: &Gguf, system: Option<String>, n: usize, think: bool, imag
             format!("<｜end▁of▁sentence｜><｜User｜>{line}<｜Assistant｜>{}", if think { "<think>" } else { "</think>" })
         };
         let sources: Vec<_> = if first { images.iter().map(String::as_str).collect() } else { vec![] };
-        let (ids, features) = prompt(&m, &tok, &text, &sources, mmproj, ctx_limit(g))?;
+        let (ids, features) = prompt(&mut m, &tok, &text, &sources, mmproj, ctx_limit(g))?;
         first = false;
         let mut logits = m.prefill_images(&ids, &features)?;
         let (mut out, mut shown) = (vec![], 0);
@@ -142,7 +143,7 @@ pub fn chat_images(g: &Gguf, system: Option<String>, n: usize, think: bool, imag
                 print!("{s}");
                 std::io::stdout().flush()?;
             }
-            if i + 1 < n { logits = m.step(next); }
+            if i + 1 < n { logits = m.try_step(next)?; }
         }
         println!();
     }
@@ -175,14 +176,14 @@ pub fn serve_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, mmproj: 
     use serde_json::json;
     ds_defaults();
     let mut m = DsModel::new(g)?;
-    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
+    crate::serve::try_warm_up(tok, |ids| { m.prefill_images(ids, &[])?; m.reset(); Ok(()) })?;
     let eos = tok.eos_ids();
     let ctx = ctx_limit(g);
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         let text = Template::Ds.render(&q.messages, &q.tools, q.think.unwrap_or(false), q.preserve_thinking.unwrap_or(true), true);
         let images: Vec<_> = q.messages.iter().flat_map(|msg| msg.images.iter().map(String::as_str)).collect();
-        let (ids, features) = prompt(&m, tok, &text, &images, mmproj.as_deref(), ctx)?;
+        let (ids, features) = prompt(&mut m, tok, &text, &images, mmproj.as_deref(), ctx)?;
         anyhow::ensure!(!ids.is_empty(), "cannot encode prompt");
         anyhow::ensure!(ids.len() <= ctx, "{}", crate::serve::too_long(ids.len(), ctx));
         let t = std::time::Instant::now();
@@ -211,7 +212,7 @@ pub fn serve_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, mmproj: 
                 if q.stream && !(if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) { break; }
                 if hold.stopped { break; }
             }
-            if i + 1 < n { logits = m.step(next); }
+            if i + 1 < n { logits = m.try_step(next)?; }
         }
         hold.push(&tok.decode(&out[shown..]).unwrap_or_default());
         let calls = if tools { Template::Ds.parse_calls(&hold.text, &q.tools) } else { None };

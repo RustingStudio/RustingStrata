@@ -24,6 +24,7 @@ backend, model and values with each run. Some settings change predictions.
 | `STRATA_G4_LOGITS_DUMP` | File: Gemma 4 appends every logit row it returns as raw f32 |
 | `STRATA_DS_PROF` | `1` prints prefill timings |
 | `STRATA_DS_CPU_SHARE` | Share of the missed experts that the CPU takes. 0 sends every expert to the GPU |
+| `STRATA_DS_REPRODUCIBLE` | `1`: identical model, settings, token history, chunk boundaries and prefix construction produce identical DeepSeek logits across supported GPU counts and budgets, or the request ends with an error. Supported: CUDA cards of one kind, text, every expert on the cards (`STRATA_DS_CPU_SHARE` unset or 0). Not together with `STRATA_DS_PREFILL_CHAIN`, `STRATA_DS_PREFILL_RESIDENT`, `STRATA_DS_PREFILL_HOST`, a `STRATA_DS_PREFILL_GROUP` above 1 or `STRATA_CUDA_BLAS=1`. Settings are those of the load. A reply's tokens and the same tokens read as a prompt go through other kernels, so a chat continued from its cache and one read afresh may differ. Off by default |
 | `STRATA_FIXED_EXPERTS` | Same as `--fixed-experts` |
 | `STRATA_DS_DEVICE` | `0` runs a decoded token of Inkling 2 on the host |
 | `STRATA_DS_LFU`, `STRATA_DS_NOEVICT` | Expert cache policy, dead: nothing measurable changed on Hy4-flash. Do not tune with these. |
