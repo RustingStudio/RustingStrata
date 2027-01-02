@@ -566,6 +566,7 @@ struct HipStub {
     chunks: Mutex<Vec<(u64, usize)>>,
     writes: Option<std::sync::Arc<Mutex<std::collections::BTreeMap<u64, Vec<u8>>>>>,
     fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fail_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl HipStub {
     fn new() -> Box<dyn Backend> {
@@ -574,6 +575,16 @@ impl HipStub {
             chunks: Mutex::new(vec![]),
             writes: None,
             fail: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_sync: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+    fn with_sync_fail(fail_sync: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Box<dyn Backend> {
+        Box::new(HipStub {
+            next: std::sync::atomic::AtomicU64::new(0x1_0000_0000),
+            chunks: Mutex::new(vec![]),
+            writes: None,
+            fail: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_sync,
         })
     }
     fn with_log(
@@ -586,6 +597,7 @@ impl HipStub {
             chunks: Mutex::new(vec![]),
             writes: Some(writes),
             fail,
+            fail_sync: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 }
@@ -614,7 +626,10 @@ impl Backend for HipStub {
     fn dtod(&self, _a: &Buf, _b: usize, _c: &Buf, _d: usize, _e: usize) -> anyhow::Result<()> { Ok(()) }
     fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }
     fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok((1 << 30, 2 << 30)) }
-    fn sync(&self) -> anyhow::Result<()> { Ok(()) }
+    fn sync(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.fail_sync.load(std::sync::atomic::Ordering::Relaxed), "injected sync failure");
+        Ok(())
+    }
     fn host_mailbox(&self, _words: usize) -> anyhow::Result<(Buf, *mut u32)> {
         anyhow::bail!("host_mailbox unsupported in HipStub")
     }
@@ -1656,4 +1671,61 @@ fn stage_range_only_joins_adjacent_bytes_in_the_same_block() {
     stage_range(&mut copies, &a[60..70], 58, Some(&a[..60])); // outside block
     stage_range(&mut copies, &a[70..80], 68, None);
     assert_eq!(copies, [(&a[..30], 0), (&a[40..50], 30), (&a[50..60], 48), (&a[60..70], 58), (&a[70..80], 68)]);
+}
+
+#[test]
+fn unload_dense_mat_preserves_state_on_sync_failure_and_prevents_double_release() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let fail_sync = Arc::new(AtomicBool::new(false));
+    let mut d = Dev { arena_override: Some(false), ..Dev::default() };
+    let empty = || Buf::new(0, 0, ());
+    d.parts.push(Part {
+        index: 0,
+        be: HipStub::with_sync_fail(fail_sync.clone()),
+        ts: vec![],
+        x: empty(),
+        y: empty(),
+        stage: empty(),
+        bytes: 0,
+        budget: 64 << 20,
+        room: 0,
+        device: 0,
+        hits: 0,
+        fills: 0,
+        scr: Mutex::new(empty()),
+        slots: Mutex::new(empty()),
+        free_ts: Default::default(),
+        arena: vec![],
+        dense: None,
+    });
+
+    let f16_w = vec![1u8; 1024]; // F16 charges 1024 B (expands to 2048 B F32)
+    let id = d.upload(&f16_w, GgmlType::F16, 16, 32, 1.0).unwrap();
+    let up_key = (f16_w.as_ptr() as usize, f16_w.len());
+    let slot_idx = (id & ((1 << SHIFT) - 1)) as usize;
+    assert_eq!(d.parts[0].bytes, 1024);
+    assert!(d.uploaded.contains_key(&up_key));
+    assert_eq!(d.slot_charges.get(&id).copied(), Some(1024));
+
+    // When sync() fails, unload_dense_mat MUST fail and preserve ALL ownership & accounting.
+    fail_sync.store(true, Ordering::Relaxed);
+    assert!(d.unload_dense_mat(&f16_w, id).is_err());
+    assert_eq!(d.parts[0].bytes, 1024);
+    assert!(d.uploaded.contains_key(&up_key));
+    assert_eq!(d.slot_charges.get(&id).copied(), Some(1024));
+    assert_ne!(d.parts[0].ts[slot_idx].ptr, 0);
+
+    // When sync() succeeds, unload_dense_mat releases exactly once and clears all tables.
+    fail_sync.store(false, Ordering::Relaxed);
+    assert_eq!(d.unload_dense_mat(&f16_w, id).unwrap(), 1024);
+    assert_eq!(d.parts[0].bytes, 0);
+    assert!(!d.uploaded.contains_key(&up_key));
+    assert!(!d.slot_charges.contains_key(&id));
+    assert!(d.parts[0].ts.is_empty());
+
+    // Repeated unload must be a safe 0-byte no-op (no double release or underflow).
+    assert_eq!(d.unload_dense_mat(&f16_w, id).unwrap(), 0);
+    assert_eq!(d.parts[0].bytes, 0);
 }
