@@ -133,6 +133,17 @@ and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention
   needs 8-bit float cooperative matrices too, since a prompt reads it with those.
 - MXFP4 experts run on 8-bit float cooperative matrices where the driver has them (RDNA4 on RADV), else on int8 ones.
   On HIP that is the float matrix cores on gfx1200 and gfx1201, the int8 GEMM elsewhere.
+- In fast mode on Vulkan, chunks of 128 tokens or more go through the recurrent layers in blocks of 16 tokens where the
+  card has 16-bit float cooperative matrices, and the indexer's queries are rounded to 16-bit floats.
+- Where the driver also has cooperative matrices of int8 and uint8 times int8 (RDNA4 on RADV), fast mode multiplies two
+  things in a prompt in 8-bit integers: with `--arena` the MXFP4 experts, and from 256 tokens the shared experts, the
+  dense FFN and the inputs of the recurrent layers if they are loaded as Q8_0, BF16 or MXFP8. Decode keeps its kernels.
+  MXFP8 matrices, and BF16 ones repacked with `STRATA_NEMO_FP8`, then have one scale a row in VRAM instead of one per 32
+  values, which rounds their smallest values for decode too.
+- There, chunks of 512 tokens or more keep the streams and the layers' outputs as 16-bit floats. Every matrix that writes
+  a layer's output has to be MXFP8, BF16, F32 or Q8_0 for that. With another format in one of them, such as Q6_K, they
+  stay 32-bit floats.
+- All of this rounds differently from the default path, so a close choice between two tokens can come out differently.
 - Past 2,048 keys the indexer, the key choice and the attention run on the card over K/V rows kept there, whatever
   `--kv` says: f16 K and V, and indexer rows in f16 on Vulkan and f32 on HIP. That is 11 KB a token of context on
   Vulkan and 14 KB on HIP, and an MTP head adds 1.25 KB and 1.5 KB. Those rows grow in place; when the card is full the
@@ -167,7 +178,7 @@ chunk's scratch or the experts' three staging slots could miss their allocation,
 | Variable | Default | Effect |
 |---|---|---|
 | `STRATA_DS_GPU_EXPERTS` | unset (a share of the free VRAM) | VRAM budget in GB for the weights and the expert cache |
-| `STRATA_NEMO_WY` | unset | `1` enables the optional blocked recurrent scan and fused Q8 packing on Ampere and newer CUDA devices |
+| `STRATA_NEMO_WY` | unset | `1` enables the optional blocked recurrent scan and fused Q8 packing on Ampere and newer CUDA devices. `0` turns off the blocked scan on Vulkan, where fast mode uses it |
 | `STRATA_NEMO_PIN_MIB` | unset | CUDA fast mode, one GPU. Maximum MiB of pinned off-card expert weights after the first grouped prompt |
 | `STRATA_NEMO_CUDA_MOE` | unset | `1` enables CUDA expert fusion and grouped expert GEMMs |
 | `STRATA_NEMO_GPU_MOE_MIN` | `48` | Minimum chunk size for grouped GPU experts on Vulkan or with CUDA fusion enabled |

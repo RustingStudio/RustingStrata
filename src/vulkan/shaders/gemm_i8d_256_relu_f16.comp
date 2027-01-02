@@ -1,0 +1,4 @@
+#version 460
+#define F16
+#define ACT
+#include "gemm_i8d_256.glsl"

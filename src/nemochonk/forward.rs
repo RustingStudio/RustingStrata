@@ -907,6 +907,8 @@ impl<'a> NemoModel<'a> {
         let loras = super::lora::Loras::read()?;
         let m = |il: usize, n: &str| load(g, &format!("blk.{il}.{n}.weight"), &packs);
         let v = |il: usize, n: &str| vec_f32(g, &format!("blk.{il}.{n}"));
+        // Before anything asks what a chunk takes: with these kernels the backend's scratch is larger (`chunk_scratch_left`).
+        if let Some(d) = crate::deepseek::mat::dev::get() { d.lock().unwrap().parts.iter().for_each(|p| p.be.set_chunk_kernels(fast())); }
         let asked = chunk_asked();
         let borrows = lends(crate::deepseek::mat::dev_info().is_some_and(|d| d.0 == "hip"), g.moe.arena);
         // Plain weights that do not fit beside the reserve of a chunk that may be halved take of it: without them in VRAM
@@ -1266,11 +1268,24 @@ impl<'a> NemoModel<'a> {
         d.chunk_ensure(need, held, &mut |d| rt.as_mut().map_or(Some(()), |r| r.flush_pending(d)))
     }
 
+    /// Whether a chunk's streams and block outputs can be halves: with a kernel for each matrix that writes the latter.
+    fn halves_ok(&self, d: &crate::deepseek::mat::dev::Dev) -> bool {
+        d.nemo_halves_ok(self.cfg.n_embd, self.layers.iter().flat_map(|l| {
+            let (Mixer::Gdp { o, .. } | Mixer::Attn { o, .. }) = &l.mixer;
+            let ffn = match l.ffn.as_ref().map(|f| &f.2) {
+                Some(Ffn::Dense { down, .. }) => [Some((down, true)), None],
+                Some(Ffn::Moe { lat_up, down_sh, .. }) => [Some((lat_up, false)), Some((down_sh, true))],
+                None => [None, None],
+            };
+            [Some((o, false))].into_iter().chain(ffn).flatten()
+        }))
+    }
+
     /// What `Dev::chunk_need` counts for a chunk of `nt` tokens at `p0`: the bytes of its rows and missing slots, the floats of
     /// the recurrent layers' scratch, the bytes of the part's.
     fn chunk_sizes(&self, dv: &crate::deepseek::mat::dev::Dev, nt: usize, p0: usize, slots: bool) -> (usize, usize, usize) {
         let cfg = &self.cfg;
-        let rows = if self.cdev.as_ref().is_some_and(|c| c.cap >= nt) { 0 } else { super::dev::ChunkDev::bytes(cfg.n_embd, cfg.n_expert, cfg.latent, cfg.n_used, nt) };
+        let rows = if self.cdev.as_ref().is_some_and(|c| c.cap >= nt) { 0 } else { super::dev::ChunkDev::bytes(self.halves_ok(dv), cfg.n_embd, cfg.n_expert, cfg.latent, cfg.n_used, nt) };
         let floats = nt * gdp_workspace(cfg, nt, gdp_tiled(&*dv.parts[0].be)).max(att_widths(cfg).iter().sum());
         // The scratch as the prompt's last chunk needs it, as in `lend_begin`: it grows with the keys.
         (rows + if slots { dv.stream_slots_missing() } else { 0 }, floats, self.chunk_scratch(dv, nt, self.prompt_end.max(p0 + nt)))
@@ -2063,7 +2078,8 @@ impl<'a> NemoModel<'a> {
         if let Some(c) = self.cdev.as_mut().filter(|c| c.cap >= nt) { c.att = att; } else {
             self.cdev = None;
             let cfg = &self.cfg;
-            self.cdev = Some(ChunkDev::new(&lock(), cfg.n_embd, cfg.n_expert, cfg.latent, cfg.n_used, nt, att)?);
+            let halves = self.halves_ok(&lock());
+            self.cdev = Some(ChunkDev::new(&lock(), halves, cfg.n_embd, cfg.n_expert, cfg.latent, cfg.n_used, nt, att)?);
             self.kvh = None;
             // One more for an MTP head (`head_rows_chunk`), whose rows of the decode step before come on top of the chunk's.
             let na = self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count() + self.mtp.is_some() as usize;
@@ -2141,7 +2157,7 @@ impl<'a> NemoModel<'a> {
                     (0..nt).step_by(tile).all(|start| {
                         let offset = (4 * start * n) as u64;
                         let ok = d.nemo_gdp_chunk_dev(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o,
-                            c.cur.addr() + offset, c.upd.addr() + offset, n, tile.min(nt - start), start > 0, h, dk, dv, r, cfg.eps, cfg.decay_min).is_some();
+                            c.cur.addr() + offset, c.upd.addr() + c.out_bytes() * (start * n) as u64, n, tile.min(nt - start), start > 0, c.half(), h, dk, dv, r, cfg.eps, cfg.decay_min).is_some();
                         // Replaying the layer on the host after a successful tile would advance the state twice.
                         assert!(ok || start == 0, "nemochonk: recurrent tile failed after state update");
                         ok
@@ -2166,9 +2182,13 @@ impl<'a> NemoModel<'a> {
                         upd
                     }
                 };
-                ChunkDev::up(&lock(), &c.upd, &upd).expect("nemochonk: chunk mixer output");
+                c.put_out(&lock(), &upd).expect("nemochonk: chunk mixer output");
             }
-            fed = nd.chunk_out_next(&lock(), &c, il, false, nt, cfg.eps).expect("nemochonk: chunk streams");
+            fed = {
+                let d = lock();
+                let up = match &self.layers[il].ffn { Some((_, _, Ffn::Moe { up_sh, .. })) if d.part_of(up_sh) == Some(0) => up_sh.gpu.filter(|&g| g != crate::deepseek::mat::dev::STAGED), _ => None };
+                nd.chunk_out_next(&d, &c, il, false, nt, cfg.eps, up.map(|g| d.tensor(g))).expect("nemochonk: chunk streams")
+            };
             if !fed { nd.chunk_mixer_out(&lock(), &c, il, nt).expect("nemochonk: chunk stream write"); }
             t_mix += t1.elapsed().as_secs_f64();
             let t1 = std::time::Instant::now();
@@ -2179,17 +2199,19 @@ impl<'a> NemoModel<'a> {
                     // Dense activations share the recurrent workspace too.
                     Ffn::Dense { up, down } => (0..nt).step_by(tile).all(|start| {
                         let offset = (4 * start * n) as u64;
-                        lock().nemo_dense_chunk_dev(up, down, c.cur.addr() + offset, c.upd.addr() + offset,
-                            tile.min(nt - start), RELU_CLAMP).is_some()
+                        lock().nemo_dense_chunk_dev(up, down, c.cur.addr() + offset, c.upd.addr() + c.out_bytes() * (start * n) as u64,
+                            tile.min(nt - start), RELU_CLAMP, c.half()).is_some()
                     }),
                 };
                 if on_card {
-                    fed = nd.chunk_out_next(&lock(), &c, il, true, nt, cfg.eps).expect("nemochonk: chunk streams");
+                    fed = nd.chunk_out_next(&lock(), &c, il, true, nt, cfg.eps, None).expect("nemochonk: chunk streams");
                     if !fed { nd.chunk_ffn_out(&lock(), &c, il, nt).expect("nemochonk: chunk FFN stream write"); }
                     t_ffn += t1.elapsed().as_secs_f64();
                     continue;
                 }
                 dev_fallback(if matches!(ffn, Ffn::Moe { .. }) { 2 } else { 3 });
+                // The card has the input only as int8 rows (`nemo_streams_i8`).
+                if c.rounded.load(std::sync::atomic::Ordering::Relaxed) { nd.chunk_ffn_in(&lock(), &c, il, nt, cfg.eps).expect("nemochonk: chunk FFN input"); }
                 let (curs, routed) = {
                     let d = lock();
                     let curs = ChunkDev::down(&d, &c.cur, n, nt).expect("nemochonk: chunk FFN input readback");
@@ -2201,7 +2223,7 @@ impl<'a> NemoModel<'a> {
                     Ffn::Moe { .. } => self.moe(il, &curs, routed.as_ref().unwrap()),
                 };
                 let d = lock();
-                ChunkDev::up(&d, &c.upd, &upd).expect("nemochonk: chunk FFN output");
+                c.put_out(&d, &upd).expect("nemochonk: chunk FFN output");
                 nd.chunk_ffn_out(&d, &c, il, nt).expect("nemochonk: chunk FFN stream write");
                 fed = false;
             }
@@ -2210,7 +2232,7 @@ impl<'a> NemoModel<'a> {
         self.on_device = true;
         // An MTP head reads the normed trunk row of every token: on the card, or read back for `head_catch_up`.
         self.rows = if self.mtp.is_some() && self.head_rows_chunk(&nd, &c, p0, nt).is_none() { nd.chunk_rows(&lock(), &c, nt, cfg.eps).expect("nemochonk: chunk rows readback").into_iter().map(super::dev::Row::Host).collect() } else { vec![] };
-        let logits = if want { nd.head_at(&lock(), &self.out_w, c.row(n, nt - 1), cfg.eps).expect("nemochonk: head") } else {
+        let logits = if want { nd.head_at(&lock(), &self.out_w, c.row(n, nt - 1), c.half(), cfg.eps).expect("nemochonk: head") } else {
             // The chunk's work must finish before the next one reuses the rows: a wait without a readback is a 1-float read.
             let d = lock();
             d.parts[0].be.get::<f32>(&c.xs, 0, 1).expect("nemochonk: chunk wait");
@@ -2240,6 +2262,9 @@ impl<'a> NemoModel<'a> {
     /// For tests: how the last on-card chunk ran.
     #[doc(hidden)]
     pub fn chunk_ran(&self) -> ChunkRan { self.ways.lock().unwrap().last }
+    /// For tests: whether the streams of the last on-card chunk were halves.
+    #[doc(hidden)]
+    pub fn chunk_halves(&self) -> bool { self.cdev.as_ref().is_some_and(|c| c.half()) }
     /// For tests: `prefill` that also returns the logits after every token of its on-card chunks.
     #[doc(hidden)]
     pub fn prefill_all(&mut self, toks: &[u32]) -> Result<Vec<Vec<f32>>> {
@@ -2406,7 +2431,7 @@ impl<'a> NemoModel<'a> {
             let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
             let p = &d.parts[0];
             let (owned, ts) = d.tensors(p, &[&[*o][..]]).expect("nemochonk: output projection");
-            p.be.gemm_dense(&ts[0], nt, att, nh * hd, c.upd.addr(), n, 0).expect("nemochonk: chunk output projection");
+            p.be.gemm_dense(&ts[0], nt, att, nh * hd, c.upd.addr(), n, if c.half() { crate::vulkan::nemo_chunk::HALF_Y } else { 0 }).expect("nemochonk: chunk output projection");
             drop(owned);
         }
         true
@@ -2430,7 +2455,7 @@ impl<'a> NemoModel<'a> {
             let be = &d.parts[0].be;
             be.kick().expect("nemochonk: chunk submit");
             be.signal_waiter().expect("nemochonk: host signal")(m).expect("nemochonk: chunk router choice");
-            if d.nemo_moe_chunk_in_dev(gate_inp, lat_down, up_sh, down_sh, c.routed.addr(), c.cur.addr(), nt, RELU_CLAMP, None, c.lat.addr(), c.shared.addr()).is_none() { return false; }
+            if d.nemo_moe_chunk_in_dev(gate_inp, lat_down, up_sh, down_sh, c.routed.addr(), c.cur.addr(), nt, RELU_CLAMP, None, c.lat.addr(), c.shared.addr(), c.half()).is_none() { return false; }
             be.kick().expect("nemochonk: chunk submit");
             // SAFETY: `host` holds `2 k cap` words that the card wrote before the mark and nothing writes until the
             // next layer's router, which is queued after this layer's work.
@@ -2442,7 +2467,7 @@ impl<'a> NemoModel<'a> {
         } else {
             let logits = {
                 let d = lock();
-                if d.nemo_moe_chunk_in_dev(gate_inp, lat_down, up_sh, down_sh, c.routed.addr(), c.cur.addr(), nt, RELU_CLAMP, Some(c.logits.addr()), c.lat.addr(), c.shared.addr()).is_none() { return false; }
+                if d.nemo_moe_chunk_in_dev(gate_inp, lat_down, up_sh, down_sh, c.routed.addr(), c.cur.addr(), nt, RELU_CLAMP, Some(c.logits.addr()), c.lat.addr(), c.shared.addr(), c.half()).is_none() { return false; }
                 crate::deepseek::mat::TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 d.parts[0].be.get::<f32>(&c.logits, 0, nt * ne).expect("nemochonk: chunk router logits")
             };
@@ -2598,8 +2623,12 @@ impl<'a> NemoModel<'a> {
             if d.part_of(lat_up) != Some(0) || lat_up.gpu == Some(STAGED) { return None; }
             let (owned, ts) = d.tensors(p, &[&[*lat_up][..]])?;
             p.be.rms_norm(c.sums.addr(), nl, rnorm.addr(), c.lat.addr(), nl, nl, nt, cfg.eps).ok()?;
-            p.be.gemm_dense(&ts[0], nt, c.lat.addr(), nl, c.upd.addr(), n, 0).ok()?;
+            p.be.gemm_dense(&ts[0], nt, c.lat.addr(), nl, c.upd.addr(), n, if c.half() { crate::vulkan::nemo_chunk::HALF_Y } else { 0 }).ok()?;
             drop(owned);
+            if c.half() {
+                c.split.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Some(());
+            }
             const STEP: usize = 65535 * 256;
             for at in (0..nt * n).step_by(STEP) { p.be.add(c.upd.addr() + 4 * at as u64, c.shared.addr() + 4 * at as u64, (nt * n - at).min(STEP)).ok()?; }
             Some(())
@@ -2610,7 +2639,7 @@ impl<'a> NemoModel<'a> {
         let (lat, shared) = {
             let d = lock();
             let b = &d.parts[0].be;
-            (b.get::<f32>(&c.lat, 0, nt * nl).expect("nemochonk: chunk latent"), b.get::<f32>(&c.shared, 0, nt * n).expect("nemochonk: chunk shared rows"))
+            (b.get::<f32>(&c.lat, 0, nt * nl).expect("nemochonk: chunk latent"), c.get_shared(&d, nt * n).expect("nemochonk: chunk shared rows"))
         };
         let (sums, shared) = if ran {
             (super::dev::ChunkDev::down(&lock(), &c.sums, nl, nt).expect("nemochonk: chunk sums"), shared)
@@ -2618,7 +2647,7 @@ impl<'a> NemoModel<'a> {
             self.moe_experts_chunk(&by_e, &sels, &lat, &[], up_exps, down_exps, down_sh, Some(shared))
         };
         let upd = self.moe_finish(il, sums, shared, nt);
-        super::dev::ChunkDev::up(&lock(), &c.upd, &upd).expect("nemochonk: chunk MoE output");
+        c.put_out(&lock(), &upd).expect("nemochonk: chunk MoE output");
         true
     }
 
@@ -3558,7 +3587,7 @@ impl<'a> NemoModel<'a> {
         let (tier_free, edge) = (d.tier_free(), d.tier_portion());
         let gdp = 4 * nt * gdp_workspace(cfg, nt, gdp_tiled(&*d.parts[0].be)).max(att_widths(cfg).iter().sum());
         let rows = if self.cdev.as_ref().is_some_and(|c| c.cap >= nt) { 0 } else {
-            super::dev::ChunkDev::bytes(cfg.n_embd, cfg.n_expert, cfg.latent, cfg.n_used, nt)
+            super::dev::ChunkDev::bytes(self.halves_ok(&d), cfg.n_embd, cfg.n_expert, cfg.latent, cfg.n_used, nt)
         };
         let scr = self.chunk_scratch(&d, nt, self.prompt_end);
         let kv = d.rows_growth(&self.trunk_rows(self.prompt_end));

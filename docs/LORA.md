@@ -27,7 +27,8 @@ rustingstrata serve --model MODEL.gguf --lora ADAPTER.gguf:0.8 --ctx 32768
 
 `nemochonk` adds the adapter at run time, y = W x + m B (A x), and leaves the weights as they are. It does so at every product
 with an adapted matrix, on CUDA, Vulkan, HIP and the CPU, with and without `STRATA_NEMO_FAST=1`, and also for matrices that
-stay in host RAM.
+stay in host RAM. Vulkan's kernels for long prompts on RDNA 4 copy the weights into another format for every chunk, and there
+m B A goes into that copy.
 
 ```bash
 rustingstrata serve --model NEMOCHONK.gguf --gpu --lora ADAPTER.gguf:1.0

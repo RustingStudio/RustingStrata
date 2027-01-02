@@ -92,6 +92,10 @@ impl Adapter {
     /// Whether the factors are of a `rows` x `cols` matrix.
     pub fn fits(&self, rows: usize, cols: usize) -> bool { (self.b.rows, self.a.w.cols) == (rows, cols) }
 
+    /// Where A [rank][cols] and B [rows][the floats from one row to the next] lie, both F32, the rank, that stride, and the factor of B A: for a backend that
+    /// adds B A to a copy of the weights instead of a step behind the product.
+    pub fn factors(&self) -> (u64, u64, usize, usize, f32) { (self.a.w.ptr, self.b.ptr, self.a.w.rows, self.b.cols, self.b.scale) }
+
     /// The factors of matrices of (rows, cols) in one allocation (HIP rounds each up to 2 MiB). Returns them in order and its bytes.
     pub fn upload(be: &dyn Backend, list: &[(usize, usize, &Factors)]) -> anyhow::Result<(Vec<Arc<Adapter>>, usize)> {
         ensure!(be.adapter_steps().is_some(), "the {} backend runs no LoRA adapters", be.name());

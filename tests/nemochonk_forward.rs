@@ -12,6 +12,7 @@ mod nemo_lora;
 mod common;
 use rusting_strata::gguf::Gguf;
 use rusting_strata::nemochonk::forward::NemoModel;
+use rusting_strata::quant::GgmlType;
 use nemo_lora::write_lora;
 use std::collections::HashMap;
 use std::io::Write;
@@ -54,6 +55,26 @@ enum Exps {
     DenseBf16,
     /// `DenseBf16` with the matrices `STRATA_NEMO_FP8` = this rounds rounded already.
     DenseRounded(u8),
+    /// F32 experts, the dense matrices BF16, and those that write the block outputs (`output_type`) of the first type in blocks 0 and 1, of the second in the rest.
+    Outputs([GgmlType; 2]),
+}
+
+/// The type `Exps::Outputs` gives the matrix `name`, if it writes a block output.
+fn output_type(name: &str, types: [GgmlType; 2]) -> Option<GgmlType> {
+    let (il, part) = name.strip_prefix("blk.")?.split_once('.')?;
+    matches!(part, "attn_output.weight" | "ffn_down.weight" | "ffn_down_shexp.weight" | "ffn_latent_up.weight").then(|| types[(il.parse::<usize>().unwrap() > 1) as usize])
+}
+
+/// Bytes of a block output's matrix: `vals` in BF16 or Q8_0, or in Q6_K random codes with scales that give values of their size.
+fn outputs(ty: GgmlType, vals: &[f32]) -> Vec<u8> {
+    let size = vals.iter().fold(0f32, |m, v| m.max(v.abs()));
+    match ty {
+        GgmlType::BF16 => vals.iter().flat_map(|&v| half::bf16::from_f32(v).to_le_bytes()).collect(),
+        GgmlType::Q8_0 => vals.chunks_exact(32).flat_map(|b| half::f16::from_f32(size / 127.0).to_le_bytes().into_iter().chain(b.iter().map(|v| (v / size * 127.0) as i8 as u8)).collect::<Vec<_>>()).collect(),
+        // 256 values in 128 low nibbles and 64 pairs of bits, 16 scales, an f16 scale.
+        GgmlType::Q6K => vals.chunks_exact(256).flat_map(|b| b.iter().take(192).map(|v| (v.to_bits() >> 9) as u8).chain([32u8; 16]).chain(half::f16::from_f32(size / 1024.0).to_le_bytes()).collect::<Vec<_>>()).collect(),
+        _ => unreachable!(),
+    }
 }
 
 /// The matrices `STRATA_NEMO_FP8` = `level` rounds, of these models (blocks 0 and 2 are recurrent).
@@ -125,18 +146,26 @@ fn on_grid(v: f32, size: f32) -> f32 { ((v / size).abs() * 8.0).floor().min(7.0)
 /// the matrices it names, which are F32 then.
 #[allow(clippy::too_many_arguments)]
 fn build_with(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: usize, lat: usize, nfe: usize, mtp: bool, grid: bool, add: &HashMap<String, Vec<f32>>) {
+    build_wide(path, N, seed0, exps, ne, nused, lat, nfe, mtp, grid, add)
+}
+
+/// `build_with`, the embedding `width` wide.
+#[allow(clippy::too_many_arguments)]
+fn build_wide(path: &std::path::Path, width: usize, seed0: u64, exps: Exps, ne: usize, nused: usize, lat: usize, nfe: usize, mtp: bool, grid: bool, add: &HashMap<String, Vec<f32>>) {
+    // Wider: FFN inputs that the kernels by column take, and whole blocks of a K format a row for the recurrent layers' output.
+    let (nf, heads) = if width == N { (NF, NH_GDP) } else { (4096, 4) };
     let (mut kv, mut n_kv) = (Vec::new(), 0u64);
     let mut key = |buf: &mut Vec<u8>, k: &str, ty: u32| { write_str(buf, &format!("nemochonk.{k}")); buf.extend_from_slice(&ty.to_le_bytes()); n_kv += 1; };
     write_str(&mut kv, "general.architecture");
     kv.extend_from_slice(&8u32.to_le_bytes());
     write_str(&mut kv, "nemochonk");
     let mut n_kv0 = 1u64;
-    for (k, v) in [("block_count", 4u32), ("context_length", 32768), ("embedding_length", N as u32), ("attention.head_count", NH as u32),
+    for (k, v) in [("block_count", 4u32), ("context_length", 32768), ("embedding_length", width as u32), ("attention.head_count", NH as u32),
                    ("attention.key_length", HD as u32), ("expert_count", ne as u32), ("expert_used_count", nused as u32),
                    ("expert_shared_count", 1), ("expert_gating_func", 2), ("expert_weights_norm", 1), ("moe_latent_size", lat as u32),
                    ("attention.indexer.head_count", IH as u32), ("attention.indexer.key_length", ID as u32), ("attention.indexer.top_k", TOP as u32),
-                   ("ssm.group_count", NH_GDP as u32), ("ssm.state_size", DK as u32), ("ssm.inner_size", (NH_GDP * DV) as u32),
-                   ("ssm.conv_kernel", 4), ("ssm.time_step_rank", NH_GDP as u32), ("hyper_connection.count", 3)] {
+                   ("ssm.group_count", heads as u32), ("ssm.state_size", DK as u32), ("ssm.inner_size", (heads * DV) as u32),
+                   ("ssm.conv_kernel", 4), ("ssm.time_step_rank", heads as u32), ("hyper_connection.count", 3)] {
         key(&mut kv, k, 4);
         kv.extend_from_slice(&v.to_le_bytes());
     }
@@ -144,7 +173,7 @@ fn build_with(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: 
         key(&mut kv, k, 6);
         kv.extend_from_slice(&v.to_le_bytes());
     }
-    for (k, v) in [("attention.head_count_kv", [0u32, 1, 0, 1]), ("feed_forward_length", [NF as u32, 0, 0, 0]), ("expert_feed_forward_length", [0, nfe as u32, nfe as u32, nfe as u32])] {
+    for (k, v) in [("attention.head_count_kv", [0u32, 1, 0, 1]), ("feed_forward_length", [nf as u32, 0, 0, 0]), ("expert_feed_forward_length", [0, nfe as u32, nfe as u32, nfe as u32])] {
         key(&mut kv, k, 9);
         kv.extend_from_slice(&4u32.to_le_bytes());
         kv.extend_from_slice(&4u64.to_le_bytes());
@@ -166,20 +195,20 @@ fn build_with(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: 
         tensors.push((name, dims.iter().map(|&d| d as u64).collect(), vals));
     };
     let w = |fan_in: usize| 1.7 / (fan_in as f32).sqrt();
-    t("token_embd.weight".into(), &[N, VOCAB], 1.0, 0.0);
-    t("output_norm.weight".into(), &[N], 0.1, 1.0);
-    t("output.weight".into(), &[N, VOCAB], w(N), 0.0);
+    t("token_embd.weight".into(), &[width, VOCAB], 1.0, 0.0);
+    t("output_norm.weight".into(), &[width], 0.1, 1.0);
+    t("output.weight".into(), &[width, VOCAB], w(width), 0.0);
     t("hc_head_read.weight".into(), &[3], 1.0, 0.0);
     // Block 4 is the MTP head: an attention layer and a MoE FFN without stream weights.
     for il in 0..if mtp { 5 } else { 4 } {
         let b = |n: &str| format!("blk.{il}.{n}");
         let (head, il) = (il == 4, if il == 4 { 3 } else { il });
         if head {
-            t(b("nextn.eh_proj.weight"), &[2 * N, N], w(2 * N), 0.0);
-            for n in ["enorm", "hnorm", "shared_head_norm"] { t(b(&format!("nextn.{n}.weight")), &[N], 0.1, 1.0); }
+            t(b("nextn.eh_proj.weight"), &[2 * width, width], w(2 * width), 0.0);
+            for n in ["enorm", "hnorm", "shared_head_norm"] { t(b(&format!("nextn.{n}.weight")), &[width], 0.1, 1.0); }
         }
-        t(b("attn_norm.weight"), &[N], 0.1, 1.0);
-        t(b("ffn_norm.weight"), &[N], 0.1, 1.0);
+        t(b("attn_norm.weight"), &[width], 0.1, 1.0);
+        t(b("ffn_norm.weight"), &[width], 0.1, 1.0);
         for site in if head { &[][..] } else { &["attn", "ffn"][..] } {
             t(b(&format!("hc_{site}_read.weight")), &[3], 1.0, 0.0);
             t(b(&format!("hc_{site}_write.weight")), &[3], 1.0, 0.0);
@@ -187,47 +216,47 @@ fn build_with(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: 
         }
         if il % 2 == 0 {
             // Block 2's q and k projections are so small that the conv's q and k have a norm of about 1e-3.
-            let qk = if il == 2 { 1e-5 } else { w(N) };
-            let ch = NH_GDP * (DK + 3 * (DK + DV));
-            t(b("attn_q.weight"), &[N, NH_GDP * DK], qk, 0.0);
-            t(b("attn_k.weight"), &[N, 3 * NH_GDP * DK], qk, 0.0);
-            t(b("attn_v.weight"), &[N, 3 * NH_GDP * DV], w(N), 0.0);
-            t(b("attn_gate.weight"), &[N, NH_GDP * DV], w(N), 0.0);
-            t(b("attn_output.weight"), &[NH_GDP * DV, N], w(NH_GDP * DV), 0.0);
-            t(b("ssm_alpha.weight"), &[N, NH_GDP], w(N), 0.0);
-            t(b("ssm_beta.weight"), &[N, 3 * NH_GDP], w(N), 0.0);
+            let qk = if il == 2 { 1e-5 } else { w(width) };
+            let ch = heads * (DK + 3 * (DK + DV));
+            t(b("attn_q.weight"), &[width, heads * DK], qk, 0.0);
+            t(b("attn_k.weight"), &[width, 3 * heads * DK], qk, 0.0);
+            t(b("attn_v.weight"), &[width, 3 * heads * DV], w(width), 0.0);
+            t(b("attn_gate.weight"), &[width, heads * DV], w(width), 0.0);
+            t(b("attn_output.weight"), &[heads * DV, width], w(heads * DV), 0.0);
+            t(b("ssm_alpha.weight"), &[width, heads], w(width), 0.0);
+            t(b("ssm_beta.weight"), &[width, 3 * heads], w(width), 0.0);
             t(b("ssm_conv1d.weight"), &[4, ch], 0.5, 0.0);
-            t(b("ssm_a.weight"), &[NH_GDP], 0.3, -1.0);
-            t(b("ssm_dt.bias"), &[NH_GDP], 0.5, -2.0);
-            t(b("ssm_norm.weight"), &[NH_GDP * DV], 0.1, 1.0);
+            t(b("ssm_a.weight"), &[heads], 0.3, -1.0);
+            t(b("ssm_dt.bias"), &[heads], 0.5, -2.0);
+            t(b("ssm_norm.weight"), &[heads * DV], 0.1, 1.0);
         } else {
-            t(b("attn_q.weight"), &[N, NH * HD], w(N), 0.0);
-            t(b("attn_k.weight"), &[N, HD], w(N), 0.0);
-            t(b("attn_v.weight"), &[N, HD], w(N), 0.0);
-            t(b("attn_output.weight"), &[NH * HD, N], w(NH * HD), 0.0);
-            t(b("indexer.attn_k.weight"), &[N, ID], w(N), 0.0);
-            t(b("indexer.attn_q_b.weight"), &[N, IH * ID], w(N), 0.0);
-            t(b("indexer.proj.weight"), &[N, IH], w(N), 0.0);
-            t(b("indexer.q_norm.weight"), &[N], 0.1, 1.0);
-            t(b("indexer.q_norm.bias"), &[N], 0.1, 0.0);
+            t(b("attn_q.weight"), &[width, NH * HD], w(width), 0.0);
+            t(b("attn_k.weight"), &[width, HD], w(width), 0.0);
+            t(b("attn_v.weight"), &[width, HD], w(width), 0.0);
+            t(b("attn_output.weight"), &[NH * HD, width], w(NH * HD), 0.0);
+            t(b("indexer.attn_k.weight"), &[width, ID], w(width), 0.0);
+            t(b("indexer.attn_q_b.weight"), &[width, IH * ID], w(width), 0.0);
+            t(b("indexer.proj.weight"), &[width, IH], w(width), 0.0);
+            t(b("indexer.q_norm.weight"), &[width], 0.1, 1.0);
+            t(b("indexer.q_norm.bias"), &[width], 0.1, 0.0);
             t(b("indexer.k_norm.weight"), &[ID], 0.1, 1.0);
             t(b("indexer.k_norm.bias"), &[ID], 0.1, 0.0);
         }
         if il == 0 {
-            t(b("ffn_up.weight"), &[N, NF], w(N), 0.0);
-            t(b("ffn_down.weight"), &[NF, N], w(NF), 0.0);
+            t(b("ffn_up.weight"), &[width, nf], w(width), 0.0);
+            t(b("ffn_down.weight"), &[nf, width], w(nf), 0.0);
         } else {
             if !head { t(b("hc_moe_read.weight"), &[3], 1.0, 0.0); }
-            t(b("ffn_pre_exp_norm.weight"), &[N], 0.1, 1.0);
-            t(b("ffn_gate_inp.weight"), &[N, ne], 3.0 * w(N), 0.0);
+            t(b("ffn_pre_exp_norm.weight"), &[width], 0.1, 1.0);
+            t(b("ffn_gate_inp.weight"), &[width, ne], 3.0 * w(width), 0.0);
             t(b("exp_probs_b.bias"), &[ne], 0.05, 0.0);
-            t(b("ffn_latent_down.weight"), &[N, lat], w(N), 0.0);
-            t(b("ffn_latent_up.weight"), &[lat, N], w(lat), 0.0);
+            t(b("ffn_latent_down.weight"), &[width, lat], w(width), 0.0);
+            t(b("ffn_latent_up.weight"), &[lat, width], w(lat), 0.0);
             t(b("ffn_routed_norm.weight"), &[lat], 0.1, 1.0);
             t(b("ffn_up_exps.weight"), &[lat, nfe, ne], w(lat), 0.0);
             t(b("ffn_down_exps.weight"), &[nfe, lat, ne], w(nfe), 0.0);
-            t(b("ffn_up_shexp.weight"), &[N, nfe], w(N), 0.0);
-            t(b("ffn_down_shexp.weight"), &[nfe, N], w(nfe), 0.0);
+            t(b("ffn_up_shexp.weight"), &[width, nfe], w(width), 0.0);
+            t(b("ffn_down_shexp.weight"), &[nfe, width], w(nfe), 0.0);
         }
     }
     let mut hdr = Vec::new();
@@ -246,6 +275,10 @@ fn build_with(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: 
             (16, iq2xxs(vals))
         } else if exps == Exps::Mxfp4 && name.contains("_exps") {
             (39, mxfp4(vals))
+        } else if let Exps::Outputs(types) = exps && let Some(ty) = output_type(name, types) {
+            (match ty { GgmlType::BF16 => 30, GgmlType::Q8_0 => 8, _ => 14 }, outputs(ty, vals))
+        } else if matches!(exps, Exps::Outputs(_)) && dims.len() == 2 && dims[0] % 32 == 0 {
+            (30, vals.iter().flat_map(|&v| half::bf16::from_f32(v).to_le_bytes()).collect())
         } else if matches!(exps, Exps::DenseFp8 | Exps::DenseBf16 | Exps::DenseRounded(_)) && dims.len() == 2 && dims[0] % 32 == 0 && name != "token_embd.weight" {
             let raw: Vec<u8> = vals.iter().flat_map(|&v| half::bf16::from_f32(v).to_le_bytes()).collect();
             (30, match exps {
@@ -598,6 +631,48 @@ fn both_ways_to_the_experts_give_the_same_logits() {
     assert!(!(mxfp4 && by_col) || groups > 0, "no group ran on the kernels for weights by column");
     drop(m);
     drop(g);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A prompt chunk in fast mode keeps its streams as halves only where each matrix that writes a block output has a kernel for that: with Q6_K, which has none,
+/// in some blocks they stay floats. The model is as wide as the real one, since only that width has the kernels. Against the same tokens in chunks too
+/// short for halves.
+#[test]
+fn streams_are_halves_only_with_a_kernel_for_every_output() {
+    let _env = fresh();
+    if backend_name() != "vulkan" { return eprintln!("SKIP: the kernels are Vulkan's"); }
+    if card().is_none() { return; }
+    // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
+    unsafe { for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"), ("STRATA_NEMO_FAST", "1")] { std::env::set_var(k, v); } }
+    let be = rusting_strata::backend::open(Some("vulkan"), 0).unwrap();
+    be.set_chunk_kernels(true);
+    if !be.nemo_halves_ok(3072) { return eprintln!("SKIP: the card does not take the kernels"); }
+    drop(be);
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_halves_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for types in [[GgmlType::BF16; 2], [GgmlType::Q8_0; 2], [GgmlType::BF16, GgmlType::Q6K]] {
+        let path = dir.join("wide.gguf");
+        build_wide(&path, 3072, 7, Exps::Outputs(types), 4, NUSED, 256, 4096, false, false, &HashMap::new());
+        let g = Gguf::open(&path).unwrap();
+        let mut m = NemoModel::new(&g).unwrap();
+        let t = toks(1000, 3);
+        let whole = m.prefill_all(&t).unwrap();
+        assert_eq!((whole.len(), m.chunk_halves()), (1000, !types.contains(&GgmlType::Q6K)), "{types:?}");
+        m.reset();
+        let parts: Vec<Vec<f32>> = t.chunks(400).flat_map(|t| { let l = m.prefill_all(t).unwrap(); assert!(!m.chunk_halves()); l }).collect();
+        let mut far: Vec<f32> = whole.iter().zip(&parts).map(|(a, b)| {
+            let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
+            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / range
+        }).collect();
+        far.sort_by(f32::total_cmp);
+        eprintln!("outputs: {types:?}: diff of the logits' range, median {:.2e}, 90 % {:.2e}, most {:.2e} over {} tokens", far[500], far[900], far[999], parts.len());
+        // Not the most: in this small model another expert for a token shows in all its logits, also between chunks of floats.
+        assert!(whole.iter().flatten().all(|v| v.is_finite()) && parts.len() == 1000 && far[900] < 0.1, "{types:?}");
+        let fell = rusting_strata::nemochonk::forward::dev_chunk_fallbacks();
+        assert!(fell.is_empty(), "{types:?}: the on-card chunks ran {fell:?} through the host");
+    }
+    // SAFETY: ENV_LOCK held.
+    unsafe { std::env::remove_var("STRATA_NEMO_FAST"); }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

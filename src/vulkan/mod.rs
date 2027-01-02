@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub mod preflight;
+pub mod nemo_chunk;
 pub mod spv_smem;
 
 /// Host-visible buffer that host copies go through, in chunks of this size.
@@ -185,6 +186,36 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_scores", spv!("nemo_scores.spv")),
     ("idx_scores_cm", spv!("idx_scores_cm.spv")),
     ("nemo_select", spv!("nemo_select.spv")),
+    ("nemo_scores_chunk", spv!("nemo_scores_chunk.spv")),
+    ("nemo_select_chunk", spv!("nemo_select_chunk.spv")),
+    ("nemo_select_chunk_long", spv!("nemo_select_chunk_long.spv")),
+    ("gemm_i8d_256", spv!("gemm_i8d_256.spv")),
+    ("gemm_i8d_256_relu", spv!("gemm_i8d_256_relu.spv")),
+    ("gemm_i8d_col_256", spv!("gemm_i8d_col_256.spv")),
+    ("gemm_h_256", spv!("gemm_h_256.spv")),
+    ("dense_f16_mxfp8", spv!("dense_f16_mxfp8.spv")),
+    ("dense_f16_bf16", spv!("dense_f16_bf16.spv")),
+    ("dense_f16_f32", spv!("dense_f16_f32.spv")),
+    ("dense_f16_q8_0", spv!("dense_f16_q8_0.spv")),
+    ("dense_i8_lora", spv!("dense_i8_lora.spv")),
+    ("dense_f16_mxfp8_lora", spv!("dense_f16_mxfp8_lora.spv")),
+    ("dense_f16_bf16_lora", spv!("dense_f16_bf16_lora.spv")),
+    ("dense_f16_f32_lora", spv!("dense_f16_f32_lora.spv")),
+    ("dense_f16_q8_0_lora", spv!("dense_f16_q8_0_lora.spv")),
+    ("nemo_streams_i8", spv!("nemo_streams_i8.spv")),
+    ("nemo_streams_f16", spv!("nemo_streams_f16.spv")),
+    ("nemo_streams_f16_uf32", spv!("nemo_streams_f16_uf32.spv")),
+    ("nemo_streams_f16_i8", spv!("nemo_streams_f16_i8.spv")),
+    ("nemo_read_f16", spv!("nemo_read_f16.spv")),
+    ("gemm_i8d_256_f16", spv!("gemm_i8d_256_f16.spv")),
+    ("gemm_i8d_256_relu_f16", spv!("gemm_i8d_256_relu_f16.spv")),
+    ("gemm_i8d_col_256_f16", spv!("gemm_i8d_col_256_f16.spv")),
+    ("gemm_h_256_f16", spv!("gemm_h_256_f16.spv")),
+    ("quant_i8_f16", spv!("quant_i8_f16.spv")),
+    ("nemo_conv_chunk_f16", spv!("nemo_conv_chunk_f16.spv")),
+    ("attn_sel_cm_chunk", spv!("attn_sel_cm_chunk.spv")),
+    ("nemo_gdp_wy_prep_chunk", spv!("nemo_gdp_wy_prep_chunk.spv")),
+    ("nemo_gdp_wy_scan_chunk", spv!("nemo_gdp_wy_scan_chunk.spv")),
     ("nemo_select_one", spv!("nemo_select_one.spv")),
     ("nemo_attend", spv!("nemo_attend.spv")),
     ("nemo_attn_chunk", spv!("nemo_attn_chunk.spv")),
@@ -237,6 +268,8 @@ static ATTN_CM_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 // path and the experimental accumulator is selected only on shaderFloat16 devices.
 fn requires_fp16(name: &str) -> bool {
     matches!(name, "gemm_f_xmx" | "gemmi_xmx" | "attn_prefill_xmx" | "gemm_f_mm_f16" | "to_f16" | "swiglu_f16" | "add_norm_f16" | "vit_rope_tab" | "vit_v_tiles")
+        // On cards with cooperative matrices only (`chunk_kernels_ok`).
+        || nemo_chunk::KERNELS.contains(&name)
 }
 
 /// Kernels using half/f16 helpers, built with `-DNO_FP16` by `tools/gen_spirv.sh` for devices without `shaderFloat16`.
@@ -311,7 +344,7 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
 /// tables (`iq_tables`), the growable q8 rows for `gemmi` prefill, a fixed q8 buffer for `<= TMAX` graphed forwards,
 /// the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use), the steps of the products with adapters, and
 /// the scratch of `nemo_select_one` and of `gemm_tiles` (each made at first use).
-pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<Option<Buf>>, crate::backend::AdapterSteps, std::sync::OnceLock<Buf>, std::sync::OnceLock<(Buf, Mutex<Vec<([u64; 4], usize)>>)>);
+pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<Option<Buf>>, crate::backend::AdapterSteps, std::sync::OnceLock<Buf>, std::sync::OnceLock<(Buf, Mutex<Vec<([u64; 5], usize)>>)>);
 
 /// The buffer of `Vk::gemm_tiles`: bytes for the int8 rows of x, then a scale for each of `I8D_ROWS` rows, then `I8D_W` bytes for
 /// weights: one matrix of any size, or the four of a recurrent layer of NemoChonk Nano, which its runs of a chunk share (`SAME_W`). Beside it the
@@ -498,6 +531,8 @@ struct Inner {
     /// Most invocations of a workgroup in one dimension.
     wg_max: usize,
     narrow_route: std::sync::atomic::AtomicBool,
+    /// The kernels of `nemo_chunk` are on (`Backend::set_chunk_kernels`).
+    chunk_kernels: std::sync::atomic::AtomicBool,
     /// The device has (and the kernels use) shaderFloat64; without it the `SPV_NOFP64` variants run.
     fp64: bool,
     /// Device has shaderFloat16; without it the `SPV_NOFP16` variants run when available.
@@ -663,6 +698,10 @@ struct State {
     step_pos: Option<(u64, usize)>,
     /// The rows `gemm_tiles`'s buffer holds in int8 (x, stride, rows, cols, the buffer), until anything may have changed x.
     i8x: Option<[u64; 5]>,
+    /// As `i8x`, of rows that `nemo_streams_i8` rounded and no matrix has read yet; their floats are nowhere.
+    i8x_next: Option<[u64; 5]>,
+    /// Kernels of `nemo_chunk` the driver refused.
+    refused: Vec<&'static str>,
 }
 
 /// Owner of one `Buf`: the buffer and its memory, freed on drop. `host`: its host address when it came from
@@ -1211,7 +1250,7 @@ impl Vk {
         let st = State { token: None, turn: None, pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, gemmi_r: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, batch_xq_used: false, #[cfg(test)] batch_xq_prebarriers: 0, beside: false, tpool, tcur: None,
             tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0, copy_bwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), hosts: BTreeMap::new(), err: Default::default(), moe_ind: Default::default(),
-            prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None, i8x: None };
+            prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None, i8x: None, i8x_next: None, refused: vec![] };
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
@@ -1234,7 +1273,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), back: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, xmx, xmx_i8, intel, q8_0_mmvq, wg_invocations: limits.max_compute_work_group_invocations, wg_x: limits.max_compute_work_group_size[0], rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, ballot, narrow_route: Default::default(), wg_max: limits.max_compute_work_group_invocations.min(limits.max_compute_work_group_size[0]) as usize, radv: drv.driver_id == vk::DriverId::MESA_RADV, nvidia: drv.driver_id == vk::DriverId::NVIDIA_PROPRIETARY, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, coop_u8, coop_i8u8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), back: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, xmx, xmx_i8, intel, q8_0_mmvq, wg_invocations: limits.max_compute_work_group_invocations, wg_x: limits.max_compute_work_group_size[0], rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, ballot, narrow_route: Default::default(), chunk_kernels: Default::default(), wg_max: limits.max_compute_work_group_invocations.min(limits.max_compute_work_group_size[0]) as usize, radv: drv.driver_id == vk::DriverId::MESA_RADV, nvidia: drv.driver_id == vk::DriverId::NVIDIA_PROPRIETARY, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, coop_u8, coop_i8u8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1903,9 +1942,9 @@ impl Vk {
         let mut st = self.0.st();
         let p = self.0.pipeline(&mut st, name, spec)?;
         let cb = self.0.cb(&mut st)?;
-        if !name.starts_with("gemm_i8d") && name != "dense_i8" { st.i8x = None; }
+        if !name.starts_with("gemm_i8d") && !matches!(name, "dense_i8" | "dense_i8_lora") { st.i8x = None; }
         // Its buffer may still be read by the GEMMs before.
-        let to_i8 = matches!(name, "quant_i8" | "quant_i8h" | "dense_i8");
+        let to_i8 = matches!(name, "quant_i8" | "quant_i8h" | "dense_i8" | "dense_i8_lora");
         if st.batch && to_i8 { self.0.barrier(cb, false); }
         let d = &self.0.dev;
         let writes_scratch = quant_xq_writes_scratch(name, &pc, self.1.addr());
@@ -2205,33 +2244,71 @@ impl Vk {
     /// `gemm_dense` of `GgmlType::MXFP8Tiles` or `MXFP8Cols`, or of Q8_0 or BF16 as one of them (`GpuTensor::i8x`), in int8: the weights turned into it on the card, since the decode reads them as
     /// they are, x once for matrices in a row on the same x, then `gemm_i8d`. A matrix on the x of the one before (`SAME_X`) lies behind it where
     /// there is room, else the buffer starts over; with `SAME_W` one that still lies there is not turned again.
-    fn gemm_tiles(&self, w: &GpuTensor, n: usize, x: u64, xs: usize, y: u64, ys: usize, act: i32) -> anyhow::Result<()> {
-        let (rows, cols, by_col) = (w.rows, w.cols, w.i8x.unwrap_or(w.ty == GgmlType::MXFP8Cols));
-        ensure!(xs % 4 == 0 && ys % 4 == 0 && y % 16 == 0 && crate::quant::mxfp8_tiles_ok(rows, cols) && (by_col || cols <= 8192), "gemm_i8d: {rows} x {cols}, strides {xs} and {ys}");
-        if self.8.get().is_none() { let _ = self.8.set((self.alloc(I8D_X + 4 * I8D_ROWS + I8D_W)?, Mutex::default())); }
+    fn gemm_tiles(&self, w: &GpuTensor, n: usize, x: u64, xs: usize, y: u64, ys: usize, act: i32) -> anyhow::Result<()> { self.gemm_tiles_act(w, n, x, xs, y, ys, act, None) }
+
+    /// The int8 rows of x, their factors, and the weights of `gemm_tiles`, with the bytes for the first and the last.
+    #[allow(clippy::type_complexity)]
+    fn tile_room(&self) -> anyhow::Result<(u64, usize, usize, &Mutex<Vec<([u64; 5], usize)>>)> {
+        let (xb, wb) = self.tile_bytes();
+        if self.8.get().is_none() { let _ = self.8.set((self.alloc(xb + 4 * I8D_ROWS + wb)?, Mutex::default())); }
         let (buf, kept) = self.8.get().unwrap();
-        let (q, mut kept) = (buf.addr(), kept.lock().unwrap());
-        let (s, step) = (q + I8D_X as u64, (I8D_X / cols).min(I8D_ROWS) / 256 * 256);
-        let id = [w.ptr, rows as u64, cols as u64, by_col as u64];
+        Ok((buf.addr(), xb, wb, kept))
+    }
+
+    /// Where the weights of `w` lie in int8 behind `base`, turned into it now unless they are there. Where the kernels of `nemo_chunk` multiply with them (`i8_256_ok`),
+    /// its adapter is in them.
+    fn tile_weights(&self, w: &GpuTensor, by_col: bool, act: i32, base: u64, wb: usize, kept: &mut Vec<([u64; 5], usize)>) -> anyhow::Result<u64> {
+        let (rows, cols) = (w.rows, w.cols);
+        let with = w.adapter.as_ref().filter(|_| self.i8_256_ok(rows, by_col)).map(|a| a.factors());
+        let id = [w.ptr, rows as u64, cols as u64, by_col as u64, with.map_or(0, |a| a.1)];
         let there = kept.iter().find(|k| act & SAME_W != 0 && k.0 == id).map(|k| k.1);
         let at = there.unwrap_or_else(|| {
-            let end = kept.last().map_or(0, |(k, at)| at + (k[1] * (k[2] + 4)) as usize);
-            if act & SAME_X != 0 && end + rows * (cols + 4) <= I8D_W { end } else { kept.clear(); 0 }
+            let end = nemo_chunk::tiles_end(kept);
+            if act & SAME_X != 0 && end + rows * (cols + 4) <= wb { end } else { kept.clear(); 0 }
         });
-        let wq = q + (I8D_X + 4 * I8D_ROWS + at) as u64;
+        let wq = base + at as u64;
         if there.is_none() {
             let src = match w.ty { GgmlType::Q8_0 => 0, GgmlType::BF16 => 1, _ => 2 };
-            self.run("dense_i8", &[0, by_col as u32, src], [rows / 16, 1, 1], &[&w.ptr, &wq, &(rows as u32), &(cols as u32)])?;
+            let (spec, groups, words) = ([0, by_col as u32, src], [rows / 16, 1, 1], [rows as u32, cols as u32]);
+            match with {
+                None => self.run("dense_i8", &spec, groups, &[&w.ptr, &wq, &words[0], &words[1]])?,
+                Some((a, b, rank, bs, ls)) => self.run("dense_i8_lora", &spec, groups, &[&w.ptr, &wq, &words[0], &words[1], &a, &b, &(rank as u32), &(bs as u32), &(ls / w.scale)])?,
+            }
             kept.push((id, at));
         }
+        Ok(wq)
+    }
+
+    /// `gemm_tiles`, with `lim` the squared ReLU of `relu_sqr` on its results (`gemm_i8d_256_relu`; the caller knows that the card takes it).
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_tiles_act(&self, w: &GpuTensor, n: usize, x: u64, xs: usize, y: u64, ys: usize, act: i32, lim: Option<f32>) -> anyhow::Result<()> {
+        let (rows, cols, by_col) = (w.rows, w.cols, w.i8x.unwrap_or(w.ty == GgmlType::MXFP8Cols));
+        ensure!(xs % 4 == 0 && ys % 4 == 0 && y % 16 == 0 && crate::quant::mxfp8_tiles_ok(rows, cols) && (by_col || cols <= 8192), "gemm_i8d: {rows} x {cols}, strides {xs} and {ys}");
+        let (q, xb, wb, kept) = self.tile_room()?;
+        let mut kept = kept.lock().unwrap();
+        let (s, step) = (q + xb as u64, (xb / cols).min(I8D_ROWS) / 256 * 256);
+        let wide = lim.is_some() || self.i8_256_ok(rows, by_col);
+        let (hx, hy) = (act & nemo_chunk::HALF_X != 0, act & nemo_chunk::HALF_Y != 0);
+        ensure!(!hx || by_col, "gemm_i8d: halves to the int8 rows of {rows} x {cols}");
+        ensure!(wide || !(hx || hy), "gemm_i8d: no kernel for halves of {rows} x {cols}");
+        let wq = self.tile_weights(w, by_col, act, q + (xb + 4 * I8D_ROWS) as u64, wb, &mut kept)?;
         for at in (0..n).step_by(step) {
-            let (nd, xa, ya) = ((n - at).min(step), x + 4 * (at * xs) as u64, y + 4 * (at * ys) as u64);
-            let key = Some([xa, xs as u64, nd as u64, cols as u64, q + by_col as u64]);
+            let (nd, xa, ya) = ((n - at).min(step), x + if hx { 2 } else { 4 } * (at * xs) as u64, y + if hy { 2 } else { 4 } * (at * ys) as u64);
+            let key = Some([xa, xs as u64, nd as u64, cols as u64, q + by_col as u64 + 2 * hx as u64]);
+            let rounded = self.0.st().i8x_next.take();
+            if rounded.is_some() && rounded == key { self.0.st().i8x = key; }
             if self.0.st().i8x != key {
-                if by_col { self.run("quant_i8", &[], [nd, 1, 1], &[&xa, &q, &s, &0u64, &(cols as u32), &(xs as u32), &((cols / 4) as u32), &1u32])?; }
+                if by_col { self.run(if hx { "quant_i8_f16" } else { "quant_i8" }, &[], [nd, 1, 1], &[&xa, &q, &s, &0u64, &(cols as u32), &(xs as u32), &((cols / 4) as u32), &1u32])?; }
                 else { self.run("quant_i8h", &[0, 0, 0, 0, 0, 0, (cols / 32) as u32], [nd, 1, 1], &[&xa, &q, &s, &(cols as u32), &(xs as u32)])?; }
             }
-            self.run(if by_col { "gemm_i8d_col" } else { "gemm_i8d" }, &[], [rows / 128, nd.div_ceil(256), 1], &[&wq, &q, &ya, &s, &(nd as u32), &(ys as u32), &(rows as u32), &((cols / 64) as u32), &w.scale])?;
+            let (nd32, ys32, rows32, nk, lim32) = (nd as u32, ys as u32, rows as u32, (cols / 64) as u32, lim.unwrap_or(0.0));
+            let args: [&dyn Arg; 10] = [&wq, &q, &ya, &s, &nd32, &ys32, &rows32, &nk, &w.scale, &lim32];
+            let (name, groups) = match (wide, by_col) {
+                (true, false) => (match (lim.is_some(), hy) { (true, false) => "gemm_i8d_256_relu", (true, true) => "gemm_i8d_256_relu_f16", (false, false) => "gemm_i8d_256", _ => "gemm_i8d_256_f16" }, [rows / 256, nd.div_ceil(128), 1]),
+                (true, true) => (if hy { "gemm_i8d_col_256_f16" } else { "gemm_i8d_col_256" }, [rows / 128, nd.div_ceil(256), 1]),
+                (false, _) => (if by_col { "gemm_i8d_col" } else { "gemm_i8d" }, [rows / 128, nd.div_ceil(256), 1]),
+            };
+            self.run(name, &[], groups, &args[..if lim.is_some() { 10 } else { 9 }])?;
             let (xe, ye) = (xa + 4 * (nd * xs) as u64, ya + 4 * (nd * ys) as u64);
             self.0.st().i8x = if ya < xe && xa < ye { None } else { key };
         }
@@ -2581,6 +2658,7 @@ impl Backend for Vk {
     }
 
     fn set_vram_margin(&self, bytes: usize) { self.0.margin.store(bytes, std::sync::atomic::Ordering::Relaxed) }
+    fn set_chunk_kernels(&self, on: bool) { self.0.chunk_kernels.store(on, std::sync::atomic::Ordering::Relaxed) }
 
     fn reserve_q8(&self, bytes: usize) -> anyhow::Result<bool> {
         if bytes <= (1 << 20) || (self.0.coop_i8 == 0 && !self.0.dp4) { return Ok(false); }
@@ -3106,16 +3184,21 @@ impl Backend for Vk {
         self.gemm_raw(ty, rows, cols, tiles, n_tiles, 0, 0, x, x_stride, n_x, xrow, y, y_stride, act, 1.0f32)
     }
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, flags: i32) -> anyhow::Result<()> {
-        let act = flags & !SAME_W;
+        if flags & (nemo_chunk::HALF_X | nemo_chunk::HALF_Y) != 0 { return self.dense_half(w, n, x, x_stride, y, y_stride, flags); }
+        let act = flags & !(SAME_W | nemo_chunk::KEEP_W);
         if act & 3 == 1 && w.adapter.is_some() { return self.6.swiglu(self, w, n, x, x_stride, y, y_stride, act); }
         if matches!(w.ty, GgmlType::MXFP8Tiles | GgmlType::MXFP8Cols) {
             self.whole(w)?;
             ensure!(act & 3 == 0, "gemm_i8d: activation {act}");
             self.gemm_tiles(w, n, x, x_stride, y, y_stride, flags)?;
+            if self.i8_256_ok(w.rows, w.ty == GgmlType::MXFP8Cols) { return Ok(()); }  // the weights had the adapter
         // Fewer positions than a tile of gemm_i8d are not worth the conversion of W.
         } else if w.i8x.is_some() && act & 3 == 0 && n >= 256 && w.ptr % 4 == 0 && x_stride % 4 == 0 && y_stride % 4 == 0 && y % 16 == 0 {
             self.q8_mutex(n, w.cols).lock().unwrap().1 = None;  // y may overwrite quantized rows of x, as in gemm_raw
             self.gemm_tiles(w, n, x, x_stride, y, y_stride, flags)?;
+            if self.i8_256_ok(w.rows, w.i8x == Some(true)) { return Ok(()); }
+        } else if act == 0 && self.gemm_h_chunk(w, n, x, x_stride, y, y_stride, flags)? {
+            return Ok(());
         } else if act != 0 || !self.gemm_h(w, n, x, x_stride, y, y_stride)? {
             self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(128), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)?;
         }
@@ -3572,6 +3655,22 @@ impl Backend for Vk {
         self.run("nemo_write", &[], [n.div_ceil(256), 1, 1], &[&x, &mix, &wr, &u, &(n as u32)])
     }
     fn nemo_streams_ok(&self) -> bool { true }
+    fn nemo_mixer_chunk(&self, ws: &[&GpuTensor; 6], n: usize, x: u64, xs: usize, outs: &[(u64, usize); 6], again: bool, half: bool) -> anyhow::Result<bool> { self.mixer_matrices(ws, n, x, xs, outs, again, half) }
+    fn gemm_relu_sqr(&self, w: &GpuTensor, n: usize, x: u64, xs: usize, y: u64, ys: usize, lim: f32, half: bool) -> anyhow::Result<bool> { self.up_squared(w, n, x, xs, y, ys, lim, half) }
+    fn nemo_streams_i8(&self, x: u64, mix: u64, wr: u64, u: u64, read: (u64, u64, u64, usize), n: usize, eps: f32, rows: usize, up: &GpuTensor, half: bool) -> anyhow::Result<bool> {
+        self.streams_rounded(x, mix, wr, u, read, n, eps, rows, up, half)
+    }
+    fn nemo_halves_ok(&self, n: usize) -> bool { self.half_ok(n) }
+    fn gemm_writes_halves(&self, w: &GpuTensor, x: bool) -> bool { self.half_out(w, x) }
+    fn nemo_streams_f16(&self, x: u64, mix: u64, wr: u64, u: u64, uf: bool, add: u64, reads: &[(u64, u64, u64, usize)], n: usize, eps: f32, rows: usize) -> anyhow::Result<()> {
+        self.streams_half(x, mix, wr, u, uf, add, reads, n, eps, rows)
+    }
+    fn nemo_read_f16(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32, keep: bool, rows: usize) -> anyhow::Result<()> { self.read_half(x, w, norm, o, n, eps, keep, rows) }
+    fn nemo_conv_chunk_f16(&self, qkv: u64, st: u64, w: u64, y: u64, ch: usize, nt: usize, nn: usize) -> anyhow::Result<()> {
+        self.conv_half(qkv, st, w, y, ch, nt, nn, 0)?;
+        self.conv_half(qkv, st, w, y, ch, nt, nn, 1)
+    }
+    fn nemo_scan_chunk(&self, at: &crate::backend::NemoScan, half: bool, h: usize, nt: usize, run: usize, eps: f32, dmin: Option<f32>) -> anyhow::Result<bool> { self.state_runs(at, half, h, nt, run, eps, dmin) }
     fn nemo_streams(&self, x: u64, mix: u64, wr: u64, u: u64, add: u64, reads: &[(u64, u64, u64, usize)], n: usize, eps: f32, rows: usize) -> anyhow::Result<()> {
         ensure!(n > 0 && n <= 8192 && matches!(reads.len(), 1 | 2), "nemo_streams: streams of {n}, {} reads", reads.len());
         let [a, b] = [reads[0], reads[reads.len() - 1]];
@@ -3607,6 +3706,7 @@ impl Backend for Vk {
     }
     fn idx_key_bytes(&self) -> usize { 2 }
     fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
+        if nt >= 16 && nt <= nk && nt * nk < 1 << 32 && self.select_chunk(q, w, k, scratch, ids, nt, nk, scale)? { return Ok(()); }
         ensure!(nt <= 65535 && nk <= 8 * 65535 && nt <= nk && nt * nk < 1 << 32, "nemo_select: {nt} queries over {nk} keys");
         // A token and its drafts: each with the kernels it would have as the only one, side by side, so that it sees the same keys.
         if (2..=4).contains(&nt) && scale == 1.0 && nk.div_ceil(128) <= 65535 {
@@ -4055,7 +4155,9 @@ impl Backend for Vk {
             // 4e-4 relative to attn_sel_wide on a real layer). A device or driver that refuses the kernel keeps
             // attn_sel_wide (said once).
             if nh == 16 && hd == 256 && self.0.coop && self.0.vote && !ATTN_CM_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
-                match self.run("attn_sel_cm", &[], [nt, 1, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(ns as u32), &scale, &0u64, &0u32]) {
+                // Not for decode, whose few queries keep their kernel.
+                let cm = if nt >= 64 && self.attn_chunk_ok() { "attn_sel_cm_chunk" } else { "attn_sel_cm" };
+                match self.run(cm, &[], [nt, 1, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(ns as u32), &scale, &0u64, &0u32]) {
                     Ok(()) => return Ok(()),
                     Err(e) => if !ATTN_CM_REFUSED.swap(true, std::sync::atomic::Ordering::Relaxed) { crate::say!("warning: vulkan: attn_sel_cm refused ({e}); attention over key lists in f32"); },
                 }

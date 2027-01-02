@@ -1,0 +1,5 @@
+#version 460
+#define TY 3
+#define TILES 1
+#define LORA uint _pad; uint64_t la; uint64_t lb; uint rank; uint bs; float ls;
+#include "dense_f16.glsl"

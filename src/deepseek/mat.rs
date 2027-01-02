@@ -2429,6 +2429,15 @@ pub(crate) mod dev {
         }
         /// Whether `m` lives in VRAM of the first GPU (a staged matrix is copied up to it per use).
         pub fn on_first(&self, m: &Mat) -> bool { self.part_of(m) == Some(0) }
+        /// Whether a NemoChonk prompt chunk can keep its streams and block outputs of width `n` as halves: the card has the kernels, and one for each of
+        /// `outs`, the matrices that write block outputs, `true` beside those that read the halves of a squared ReLU. One that is not in VRAM does not count: its rows come from the host.
+        pub(crate) fn nemo_halves_ok<'m, 'a: 'm>(&self, n: usize, outs: impl IntoIterator<Item = (&'m Mat<'a>, bool)>) -> bool {
+            let p = &self.parts[0];
+            p.be.nemo_halves_ok(n) && outs.into_iter().all(|(m, x)| match m.gpu {
+                Some(id) if id != STAGED && gpu_of(id) == 0 => p.be.gemm_writes_halves(&p.ts[(id & ((1 << SHIFT) - 1)) as usize], x),
+                _ => true,
+            })
+        }
         pub(crate) fn part_of(&self, m: &Mat) -> Option<usize> {
             let i = m.gpu?;
             Some(if i == STAGED { 0 } else { gpu_of(i) })
@@ -3234,7 +3243,8 @@ pub(crate) mod dev {
         /// logits, latent and shared down rows out to `lg`, `la` and `sh`, without a readback. The up rows of the shared
         /// expert live in `nemo_scratch`. None unless the four matrices are in VRAM on the first GPU.
         #[allow(clippy::too_many_arguments)]
-        pub fn nemo_moe_chunk_in_dev(&self, gate: &Mat, lat: &Mat, up_sh: &Mat, down_sh: &Mat, xr: u64, xc: u64, nt: usize, lim: f32, lg: Option<u64>, la: u64, sh: u64) -> Option<()> {
+        pub fn nemo_moe_chunk_in_dev(&self, gate: &Mat, lat: &Mat, up_sh: &Mat, down_sh: &Mat, xr: u64, xc: u64, nt: usize, lim: f32, lg: Option<u64>, la: u64, sh: u64, half: bool) -> Option<()> {
+            use crate::vulkan::nemo_chunk::{HALF_X, HALF_Y};
             let p = self.parts.first()?;
             let all = [*gate, *lat, *up_sh, *down_sh];
             if all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
@@ -3246,9 +3256,12 @@ pub(crate) mod dev {
             let (owned, ts) = self.tensors(p, &[&all[..]])?;
             if let Some(lg) = lg { p.be.gemm_dense(&ts[0], nt, xr, gate.cols, lg, ne, 0).ok()?; }
             p.be.gemm_dense(&ts[1], nt, xr, lat.cols, la, nl, 0).ok()?;
-            p.be.gemm_dense(&ts[2], nt, xc, up_sh.cols, act, nu, 0).ok()?;
-            p.be.relu_sqr(act, nt * nu, lim).ok()?;
-            p.be.gemm_dense(&ts[3], nt, act, nu, sh, nd, 0).ok()?;
+            let hx = p.be.gemm_relu_sqr(&ts[2], nt, xc, up_sh.cols, act, nu, lim, half).ok()?;
+            if !hx {
+                p.be.gemm_dense(&ts[2], nt, xc, up_sh.cols, act, nu, 0).ok()?;
+                p.be.relu_sqr(act, nt * nu, lim).ok()?;
+            }
+            p.be.gemm_dense(&ts[3], nt, act, nu, sh, nd, if half { HALF_Y | if hx { HALF_X } else { 0 } } else { 0 }).ok()?;
             // All four matrices are resident: `owned` holds no staged copy the launches would read.
             drop(owned);
             Some(())
@@ -3268,7 +3281,8 @@ pub(crate) mod dev {
         }
         /// NemoChonk's dense FFN on `nt` device rows, queued: `up`, the clamped squared ReLU (`lim`), `down`, from `x` into
         /// `y`. The up rows live in `nemo_scratch`. None unless both matrices are in VRAM on the first GPU.
-        pub fn nemo_dense_chunk_dev(&self, up: &Mat, down: &Mat, x: u64, y: u64, nt: usize, lim: f32) -> Option<()> {
+        pub fn nemo_dense_chunk_dev(&self, up: &Mat, down: &Mat, x: u64, y: u64, nt: usize, lim: f32, half: bool) -> Option<()> {
+            use crate::vulkan::nemo_chunk::{HALF_X, HALF_Y};
             let p = self.parts.first()?;
             let all = [*up, *down];
             if nt <= 4 || down.cols != up.rows || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
@@ -3276,9 +3290,12 @@ pub(crate) mod dev {
             if sc.as_ref().is_none_or(|b| b.len() < 4 * nt * up.rows) { *sc = None; *sc = Some(p.be.alloc(4 * nt * up.rows).ok()?); }
             let act = sc.as_ref()?.addr();
             let (owned, ts) = self.tensors(p, &[&all[..]])?;
-            p.be.gemm_dense(&ts[0], nt, x, up.cols, act, up.rows, 0).ok()?;
-            p.be.relu_sqr(act, nt * up.rows, lim).ok()?;
-            p.be.gemm_dense(&ts[1], nt, act, up.rows, y, down.rows, 0).ok()?;
+            let hx = p.be.gemm_relu_sqr(&ts[0], nt, x, up.cols, act, up.rows, lim, half).ok()?;
+            if !hx {
+                p.be.gemm_dense(&ts[0], nt, x, up.cols, act, up.rows, 0).ok()?;
+                p.be.relu_sqr(act, nt * up.rows, lim).ok()?;
+            }
+            p.be.gemm_dense(&ts[1], nt, act, up.rows, y, down.rows, if half { HALF_Y | if hx { HALF_X } else { 0 } } else { 0 }).ok()?;
             // Both matrices are resident: `owned` holds no staged copy the launches would read.
             drop(owned);
             Some(())
@@ -3485,7 +3502,7 @@ pub(crate) mod dev {
         /// floats at `x`, the output `nt` rows of `o.rows` floats go to `y`. The intermediates live in `nemo_scratch`. `again`: the call before was
         /// this layer on the chunk's tokens before these.
         #[allow(clippy::too_many_arguments)]
-        pub fn nemo_gdp_chunk_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, nt: usize, again: bool, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>) -> Option<()> {
+        pub fn nemo_gdp_chunk_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, nt: usize, again: bool, half: bool, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>) -> Option<()> {
             let p = self.parts.first()?;
             self.nemo_gdp_settle(g)?;
             let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
@@ -3502,22 +3519,29 @@ pub(crate) mod dev {
             for (i, s) in sizes.iter().enumerate() { at[i] = base + 4 * off; off += (s * nt) as u64; }
             let [qkv, mixed, al, be, gt, rd, rec] = at;
             let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
-            p.be.adapters_after(&mut || outs.iter().zip(&ts).enumerate().try_for_each(|(i, ((yo, st), w))| {
+            // `half`: y as halves, and with the kernels for it q, k and v too.
+            let hs = [(qkv, ch), (qkv + 2 * (h * dk) as u64, ch), (qkv + 2 * (h * dk * (1 + r)) as u64, ch), outs[3], outs[4], outs[5]];
+            let abreast = nt > 4 && p.be.nemo_mixer_chunk(&[&ts[0], &ts[1], &ts[2], &ts[3], &ts[4], &ts[5]], nt, x, n_in, if half { &hs } else { &outs }, again, half).ok()?;
+            if !abreast { p.be.adapters_after(&mut || outs.iter().zip(&ts).enumerate().try_for_each(|(i, ((yo, st), w))| {
                 // All six projections read the same normalized input.
                 let flags = if i == 0 { 0 } else { crate::backend::SAME_X } | if again { crate::backend::SAME_W } else { 0 };
                 if nt <= 4 { p.be.gemvn(w, x, n_in, *yo, *st, nt) } else { p.be.gemm_dense(w, nt, x, n_in, *yo, *st, flags) }
-            })).ok()?;
+            })).ok()?; }
             // The blocked scan takes a long chunk a few hundred tokens at a time (`nemo_gdp_wy_rows`): what the convolution writes for them and
             // the scan's workspace then stay in the card's cache. Both lie in `mixed`; the last run takes what would be a short one after it.
             let run = p.be.nemo_gdp_wy_rows();
             let wy = (dk, dv, r) == (128, 64, 3) && (run > 0 || p.be.name() == "cuda");
             let runs = wy && run > 0 && nt >= 4 * run;
-            let mut t = 0;
+            let all = runs && p.be.nemo_scan_chunk(&crate::backend::NemoScan { qkv, conv: g.conv.addr(), conv_w: g.conv_w.addr(), mixed, al, be, gt, dtb: g.dtb.addr(), a: g.a.addr(), norm: g.norm.addr(),
+                state: g.state.addr(), o: rd, ws: mixed + (4 * 2 * run * ch) as u64 }, half && abreast, h, nt, run, eps, dmin).expect("nemochonk: blocked prompt scan");
+            let mut t = if all { nt } else { 0 };
             while t < nt {
                 let n = if runs && nt - t >= 2 * run { run } else { nt - t };
                 let at = |b: u64, w: usize| b + (4 * t * w) as u64;
-                p.be.nemo_conv_chunk(at(qkv, ch), g.conv.addr(), g.conv_w.addr(), mixed, ch, n, h * (1 + r)).ok()?;
-                p.be.nemo_conv_state(at(qkv, ch), g.conv.addr(), ch, n).ok()?;
+                if half && abreast { p.be.nemo_conv_chunk_f16(qkv + (2 * t * ch) as u64, g.conv.addr(), g.conv_w.addr(), mixed, ch, n, h * (1 + r)).ok()?; } else {
+                    p.be.nemo_conv_chunk(at(qkv, ch), g.conv.addr(), g.conv_w.addr(), mixed, ch, n, h * (1 + r)).ok()?;
+                    p.be.nemo_conv_state(at(qkv, ch), g.conv.addr(), ch, n).ok()?;
+                }
                 // conv_state was the last reader of these rows of qkv: a chunk in one run lends them.
                 let scratch = if runs { mixed + (4 * 2 * run * ch) as u64 } else { qkv };
                 let blocked = wy && p.be.nemo_gdp_wy(
@@ -3529,7 +3553,12 @@ pub(crate) mod dev {
                 }
                 t += n;
             }
-            if nt <= 4 { p.be.gemvn(&ts[6], rd, o.cols, y, o.rows, nt).ok()?; } else { p.be.gemm_dense(&ts[6], nt, rd, o.cols, y, o.rows, 0).ok()?; }
+            if nt <= 4 { p.be.gemvn(&ts[6], rd, o.cols, y, o.rows, nt).ok()?; } else {
+                let flags = if abreast { crate::vulkan::nemo_chunk::KEEP_W | if again { crate::backend::SAME_W } else { 0 } } else { 0 };
+                let out = p.be.gemm_dense(&ts[6], nt, rd, o.cols, y, o.rows, flags | if half { crate::vulkan::nemo_chunk::HALF_Y } else { 0 });
+                // The state has moved on: nothing else may run this chunk again.
+                if half { out.expect("nemochonk: mixer output as halves"); } else { out.ok()?; }
+            }
             // All seven matrices are resident: `owned` holds no staged copy the launches would read.
             drop(owned);
             Some(())

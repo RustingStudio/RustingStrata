@@ -448,6 +448,9 @@ in 98.7% of 491,059 positions, and the mean KL divergence is only 0.0016.
 This was measured while reading prompts on an RX 9070 XT. The fast GPU paths were on (`STRATA_NEMO_FAST=1`), and the matrices for
 which Mistral's checkpoint provides FP8 scales were stored in 8 bits (`STRATA_NEMO_FP8=1`).
 
+These values are from before prompts were computed in 8-bit integers on RDNA4. On 21 of the conversations, that change lowers the
+agreement from 98.9% to 98.2% and raises the KL divergence from 0.0013 to 0.0025.
+
 The speeds of the RX 9070 XT above were measured with the projections of the recurrent layers and the output head in 8 bits as
 well (`STRATA_NEMO_FP8=2`). This is faster because more experts fit into VRAM, but it costs some accuracy. On 83 of these
 conversations, it lowers the agreement from 98.8% to 97.6%.

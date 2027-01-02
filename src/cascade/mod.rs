@@ -442,6 +442,7 @@ impl<'a> Moe<'a> {
             b.addr() + o[1] as u64,
             x.len() / WIDTH,
             0.,
+            false,
         )?;
         p.be.get(&b, o[1] / 4, x.len()).ok()
     }

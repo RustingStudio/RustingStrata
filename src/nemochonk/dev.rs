@@ -580,11 +580,12 @@ impl NemoDev {
     pub fn streams(&self, d: &Dev) -> Option<Vec<f32>> { self.settle(d)?; be(d).get::<f32>(&self.xs, 0, 3 * self.n).ok() }
 
     /// The head on the streams of one token at device address `xs`.
-    pub fn head_at(&self, d: &Dev, out_w: &Mat, xs: u64, eps: f32) -> Option<Vec<f32>> {
+    pub fn head_at(&self, d: &Dev, out_w: &Mat, xs: u64, half: bool, eps: f32) -> Option<Vec<f32>> {
         if !resident(d, &[out_w]) { return None; }
         let p = &d.parts[0];
         let (owned, ts) = d.tensors(p, &[&[*out_w][..]])?;
-        p.be.nemo_read(xs, Self::a(&self.head_read), Self::a(&self.out_norm), Self::a(&self.cur), self.n, eps).ok()?;
+        if half { p.be.nemo_read_f16(xs, Self::a(&self.head_read), Self::a(&self.out_norm), Self::a(&self.cur), self.n, eps, true, 1).ok()?; }
+        else { p.be.nemo_read(xs, Self::a(&self.head_read), Self::a(&self.out_norm), Self::a(&self.cur), self.n, eps).ok()?; }
         p.be.gemv(&ts[0], Self::a(&self.cur), Self::a(&self.logits)).ok()?;
         crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
         let y = p.be.get::<f32>(&self.logits, 0, out_w.rows).ok()?;
@@ -662,27 +663,56 @@ impl NemoDev {
 /// `ids`: the router's choice, `k` expert ids then `k` weights a token (`cap * k` words each); `host`: the same in
 /// host-mapped memory (buffer, pointer), where the host reads the choice without waiting for later work. None where
 /// the backend has no such memory.
-pub(super) struct ChunkDev { pub cap: usize, pub xs: Buf, pub cur: Buf, pub routed: Buf, pub upd: Buf, pub shared: Buf, pub logits: Buf, pub lat: Buf, pub sums: Buf, pub att: Buf,
+pub(super) struct ChunkDev { /// The chunk's streams, block outputs and the shared expert's rows are halves.
+                             pub half: std::sync::atomic::AtomicBool,
+                             /// They can be (`Dev::nemo_halves_ok`).
+                             halves: bool,
+                             /// The shared expert's rows are still to be added to the block output: the streams' kernel does it.
+                             pub split: std::sync::atomic::AtomicBool,
+                             /// The last block input `chunk_out_next` made is int8 rows only, its floats nowhere.
+                             pub rounded: std::sync::atomic::AtomicBool,
+                             pub cap: usize, pub xs: Buf, pub cur: Buf, pub routed: Buf, pub upd: Buf, pub shared: Buf, pub logits: Buf, pub lat: Buf, pub sums: Buf, pub att: Buf,
                              pub ids: Buf, pub host: Option<(Buf, usize)>,
                              /// What `start` writes the embedding into each stream with: three ones, then a mix of nine zeros.
                              first: Buf }
 
 impl ChunkDev {
     /// The VRAM `new` takes for `cap` tokens.
-    pub fn bytes(n: usize, ne: usize, nl: usize, k: usize, cap: usize) -> usize { 4 * cap * (7 * n + ne + 2 * nl + 2 * k) }
+    pub fn bytes(halves: bool, n: usize, ne: usize, nl: usize, k: usize, cap: usize) -> usize { 4 * (Self::streams(halves, n, cap) + cap * (4 * n + ne + 2 * nl + 2 * k)) }
+
+    /// The floats the streams of `cap` tokens take: half as many where they are halves, which those of a chunk under `HALF_FROM` are not.
+    fn streams(halves: bool, n: usize, cap: usize) -> usize { 3 * n * if halves { cap.div_ceil(2).max(cap.min(Self::HALF_FROM)) } else { cap } }
+    const HALF_FROM: usize = 512;
 
     #[allow(clippy::too_many_arguments)]
-    pub fn new(d: &Dev, n: usize, ne: usize, nl: usize, k: usize, cap: usize, att: Buf) -> Option<Self> {
+    pub fn new(d: &Dev, halves: bool, n: usize, ne: usize, nl: usize, k: usize, cap: usize, att: Buf) -> Option<Self> {
         let host = be(d).alloc_host_mapped(8 * k * cap).ok().flatten().map(|(b, p)| (b, p as usize));
         let first = zeros(d, 12)?;
         be(d).put(&[1f32; 3], &first, 0).ok()?;
-        Some(ChunkDev { first, cap, xs: zeros(d, 3 * n * cap)?, cur: zeros(d, n * cap)?, routed: zeros(d, n * cap)?, upd: zeros(d, n * cap)?,
+        Some(ChunkDev { half: Default::default(), halves, split: Default::default(), rounded: Default::default(), first, cap, xs: zeros(d, Self::streams(halves, n, cap))?, cur: zeros(d, n * cap)?, routed: zeros(d, n * cap)?, upd: zeros(d, n * cap)?,
                         shared: zeros(d, n * cap)?, logits: zeros(d, ne * cap)?, lat: zeros(d, nl * cap)?, sums: zeros(d, nl * cap)?,
                         att, ids: zeros(d, 2 * k * cap)?, host })
     }
 
     /// The streams of token `t`.
-    pub fn row(&self, n: usize, t: usize) -> u64 { self.xs.addr() + 4 * (3 * n * t) as u64 }
+    pub fn row(&self, n: usize, t: usize) -> u64 { self.xs.addr() + self.out_bytes() * (3 * n * t) as u64 }
+    pub fn half(&self) -> bool { self.half.load(Relaxed) }
+    /// Bytes of a value of the streams and of `upd`.
+    pub fn out_bytes(&self) -> u64 { if self.half() { 2 } else { 4 } }
+    /// Host rows as the block output.
+    pub fn put_out(&self, d: &Dev, rows: &[Vec<f32>]) -> Option<()> {
+        self.split.store(false, Relaxed);
+        if !self.half() { return Self::up(d, &self.upd, rows); }
+        let flat: Vec<u16> = rows.iter().flatten().map(|&v| half::f16::from_f32(v).to_bits()).collect();
+        be(d).put(&flat, &self.upd, 0).ok()
+    }
+    /// What the streams' kernel adds to `upd`: the shared expert's rows, once, or nothing (0).
+    fn added(&self) -> u64 { if self.split.swap(false, Relaxed) { self.shared.addr() } else { 0 } }
+    /// The shared expert's rows on the host.
+    pub fn get_shared(&self, d: &Dev, len: usize) -> Option<Vec<f32>> {
+        if !self.half() { return be(d).get::<f32>(&self.shared, 0, len).ok(); }
+        Some(be(d).get::<u16>(&self.shared, 0, len).ok()?.into_iter().map(|v| half::f16::from_bits(v).to_f32()).collect())
+    }
 
     /// `nt` rows of `buf` as host rows of `n`.
     pub fn down(d: &Dev, buf: &Buf, n: usize, nt: usize) -> Option<Vec<Vec<f32>>> {
@@ -705,6 +735,9 @@ impl ChunkDev {
         // Cleared first: a mix of zeros would keep a NaN of the chunk before.
         be(d).memset(&self.xs).ok()?;
         let one = self.first.addr();
+        self.split.store(false, Relaxed);
+        self.half.store(nt >= Self::HALF_FROM && self.halves, Relaxed);
+        if self.half() { return be(d).nemo_streams_f16(self.xs.addr(), one + 12, one, self.shared.addr(), true, 0, &[], n, 0.0, nt).ok(); }
         be(d).nemo_write_rows(self.xs.addr(), one + 12, one, self.shared.addr(), n, nt).ok()
     }
 
@@ -716,33 +749,42 @@ impl ChunkDev {
 }
 
 impl NemoDev {
+    #[allow(clippy::too_many_arguments)]
+    fn chunk_read(&self, d: &Dev, c: &ChunkDev, w: u64, norm: u64, o: u64, eps: f32, keep: bool, nt: usize) -> Option<()> {
+        if c.half() { be(d).nemo_read_f16(c.xs.addr(), w, norm, o, self.n, eps, keep, nt).ok() } else { be(d).nemo_read_rows(c.xs.addr(), w, norm, o, self.n, eps, nt).ok() }
+    }
+    fn chunk_write(&self, d: &Dev, c: &ChunkDev, mix: u64, wr: u64, nt: usize) -> Option<()> {
+        if !c.half() { return be(d).nemo_write_rows(c.xs.addr(), mix, wr, c.upd.addr(), self.n, nt).ok(); }
+        be(d).nemo_streams_f16(c.xs.addr(), mix, wr, c.upd.addr(), false, c.added(), &[], self.n, 0.0, nt).ok()
+    }
+
     /// The mixer's block input of layer `il` for the chunk's `nt` tokens into `c.cur`.
     pub fn chunk_mixer_in(&self, d: &Dev, c: &ChunkDev, il: usize, nt: usize, eps: f32) -> Option<()> {
         let l = &self.layers[il];
-        be(d).nemo_read_rows(c.xs.addr(), l.attn_hc.read(), Self::a(&l.attn_norm), c.cur.addr(), self.n, eps, nt).ok()
+        self.chunk_read(d, c, l.attn_hc.read(), Self::a(&l.attn_norm), c.cur.addr(), eps, false, nt)
     }
 
     /// The router input of layer `il` (the streams before its mixer) into `c.routed`; nothing on a layer without experts.
     pub fn chunk_route_in(&self, d: &Dev, c: &ChunkDev, il: usize, nt: usize, eps: f32) -> Option<()> {
         let Some(DevFfn { route: Some((w, norm)), .. }) = &self.layers[il].ffn else { return Some(()) };
-        be(d).nemo_read_rows(c.xs.addr(), Self::a(w), Self::a(norm), c.routed.addr(), self.n, eps, nt).ok()
+        self.chunk_read(d, c, Self::a(w), Self::a(norm), c.routed.addr(), eps, false, nt)
     }
 
     /// The mixer's output `c.upd` into the streams.
     pub fn chunk_mixer_out(&self, d: &Dev, c: &ChunkDev, il: usize, nt: usize) -> Option<()> {
         let l = &self.layers[il];
-        be(d).nemo_write_rows(c.xs.addr(), l.attn_hc.mix(), l.attn_hc.write(), c.upd.addr(), self.n, nt).ok()
+        self.chunk_write(d, c, l.attn_hc.mix(), l.attn_hc.write(), nt)
     }
 
     /// The FFN's block input of layer `il` into `c.cur`.
     pub fn chunk_ffn_in(&self, d: &Dev, c: &ChunkDev, il: usize, nt: usize, eps: f32) -> Option<()> {
         let f = self.layers[il].ffn.as_ref()?;
-        be(d).nemo_read_rows(c.xs.addr(), f.hc.read(), Self::a(&f.norm), c.cur.addr(), self.n, eps, nt).ok()
+        self.chunk_read(d, c, f.hc.read(), Self::a(&f.norm), c.cur.addr(), eps, false, nt)
     }
 
     /// The normed trunk row of every token of the chunk (what the head reads) into `c.cur`, queued.
     pub fn chunk_rows_queue(&self, d: &Dev, c: &ChunkDev, nt: usize, eps: f32) -> Option<()> {
-        be(d).nemo_read_rows(c.xs.addr(), Self::a(&self.head_read), Self::a(&self.out_norm), c.cur.addr(), self.n, eps, nt).ok()
+        self.chunk_read(d, c, Self::a(&self.head_read), Self::a(&self.out_norm), c.cur.addr(), eps, true, nt)
     }
 
     /// `chunk_rows_queue`, read back.
@@ -753,8 +795,8 @@ impl NemoDev {
 
     /// The output `c.upd` of layer `il`'s mixer (`ffn` false) or FFN into the streams, and from the new values, not read back, what reads
     /// them next: the FFN's block input, or the next layer's router and mixer inputs. True when it did both: the backend has the kernel
-    /// (`Backend::nemo_streams`) and a block follows.
-    pub fn chunk_out_next(&self, d: &Dev, c: &ChunkDev, il: usize, ffn: bool, nt: usize, eps: f32) -> Option<bool> {
+    /// (`Backend::nemo_streams`) and a block follows. `up`: what reads the FFN's input next, and alone: then it may leave as its int8 rows only.
+    pub fn chunk_out_next(&self, d: &Dev, c: &ChunkDev, il: usize, ffn: bool, nt: usize, eps: f32, up: Option<&crate::backend::GpuTensor>) -> Option<bool> {
         let (l, n) = (&self.layers[il], self.n);
         if !be(d).nemo_streams_ok() { return Some(false); }
         let hc = if ffn { &l.ffn.as_ref()?.hc } else { &l.attn_hc };
@@ -767,6 +809,10 @@ impl NemoDev {
             }
             _ => return Some(false),
         }
+        let rounded = if let ([read], Some(up)) = (&reads[..], up) { be(d).nemo_streams_i8(c.xs.addr(), hc.mix(), hc.write(), c.upd.addr(), *read, n, eps, nt, up, c.half()).ok()? } else { false };
+        c.rounded.store(rounded, std::sync::atomic::Ordering::Relaxed);
+        if rounded { return Some(true); }
+        if c.half() { be(d).nemo_streams_f16(c.xs.addr(), hc.mix(), hc.write(), c.upd.addr(), false, c.added(), &reads, n, eps, nt).ok()?; return Some(true); }
         be(d).nemo_streams(c.xs.addr(), hc.mix(), hc.write(), c.upd.addr(), 0, &reads, n, eps, nt).ok()?;
         Some(true)
     }
@@ -774,6 +820,6 @@ impl NemoDev {
     /// The FFN's output `c.upd` into the streams.
     pub fn chunk_ffn_out(&self, d: &Dev, c: &ChunkDev, il: usize, nt: usize) -> Option<()> {
         let f = self.layers[il].ffn.as_ref()?;
-        be(d).nemo_write_rows(c.xs.addr(), f.hc.mix(), f.hc.write(), c.upd.addr(), self.n, nt).ok()
+        self.chunk_write(d, c, f.hc.mix(), f.hc.write(), nt)
     }
 }

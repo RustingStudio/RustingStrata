@@ -1,0 +1,3 @@
+#version 460
+#define HALVES
+#include "quant_i8.glsl"

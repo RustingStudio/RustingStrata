@@ -1,0 +1,3 @@
+#version 460
+#define F16
+#include "gemm_i8d_col_256.glsl"

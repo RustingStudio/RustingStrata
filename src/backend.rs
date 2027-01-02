@@ -175,6 +175,8 @@ pub const MOE_GATE_X: i32 = 16;
 /// `gemm_dense` `act` flag: W is unchanged since an earlier call on it in the same sequence of launches, so a backend that turned its weights into
 /// another format for that call may still use them.
 pub const SAME_W: i32 = 32;
+/// What `Backend::nemo_scan_chunk` reads and writes, as in `nemo_conv_chunk` and `nemo_gdp_wy`; ws lies behind what the convolution of one run writes to `mixed`.
+pub struct NemoScan { pub qkv: u64, pub conv: u64, pub conv_w: u64, pub mixed: u64, pub al: u64, pub be: u64, pub gt: u64, pub dtb: u64, pub a: u64, pub norm: u64, pub state: u64, pub o: u64, pub ws: u64 }
 
 /// Runs of `pos` (M-RoPE positions, one a token) in which each section stays or moves by one a token: (first token,
 /// tokens, whether section s moves). One row of an image grid is one run.
@@ -461,6 +463,8 @@ pub trait Backend: Send {
     /// fails as out of memory, so the caller's fallback runs instead of the desktop losing its framebuffer. 0, the
     /// default, sets no floor. Backends that do not check it ignore it.
     fn set_vram_margin(&self, _bytes: usize) {}
+    /// Whether a prompt chunk may run on the kernels of `vulkan::nemo_chunk`, where the card takes them: off until a model asks.
+    fn set_chunk_kernels(&self, _on: bool) {}
     /// Pre-allocate the growable int8 activation scratch for `bytes` at load time so the first full-chunk prompt
     /// does not hit `--vram-margin` after other processes lower free VRAM while idle. Returns `true` if reserved.
     fn reserve_q8(&self, _bytes: usize) -> anyhow::Result<bool> { Ok(false) }
@@ -931,6 +935,28 @@ pub trait Backend: Send {
     /// For `rows` tokens as `nemo_write_rows`.
     #[allow(clippy::too_many_arguments)]
     fn nemo_streams(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _add: u64, _reads: &[(u64, u64, u64, usize)], _n: usize, _eps: f32, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_streams not implemented", self.name()) }
+    /// NemoChonk's Q, K, V, alpha, beta and gate of a prompt chunk of `n` rows side by side, their adapters in the weights. `again`: the weights of the call before;
+    /// `half`: Q, K and V as rows of halves (`nemo_halves_ok`). False: nothing done.
+    fn nemo_mixer_chunk(&self, _ws: &[&GpuTensor; 6], _n: usize, _x: u64, _xs: usize, _outs: &[(u64, usize); 6], _again: bool, _half: bool) -> anyhow::Result<bool> { Ok(false) }
+    /// `gemm_dense` and `relu_sqr` on its result in one launch, with `half` into rows of halves. False: nothing done.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_relu_sqr(&self, _w: &GpuTensor, _n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _lim: f32, _half: bool) -> anyhow::Result<bool> { Ok(false) }
+    /// `nemo_streams` with one read, which leaves only as the int8 rows of the product with `up` that comes next, its floats nowhere. False: nothing done.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_streams_i8(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _read: (u64, u64, u64, usize), _n: usize, _eps: f32, _rows: usize, _up: &GpuTensor, _half: bool) -> anyhow::Result<bool> { Ok(false) }
+    /// Convolution and blocked scan of a recurrent mixer's `nt` tokens, `run` at a time; `half`: Q, K and V are halves. False: nothing done.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_scan_chunk(&self, _at: &NemoScan, _half: bool, _h: usize, _nt: usize, _run: usize, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<bool> { Ok(false) }
+    /// Whether the streams and block outputs of a prompt chunk, `n` floats wide, can be rows of halves (f16): then the three kernels below and `half` above run.
+    fn nemo_halves_ok(&self, _n: usize) -> bool { false }
+    /// Whether `gemm_dense` of `w` over a prompt chunk can write rows of halves, with `x` from rows of them too.
+    fn gemm_writes_halves(&self, _w: &GpuTensor, _x: bool) -> bool { false }
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_streams_f16(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _uf: bool, _add: u64, _reads: &[(u64, u64, u64, usize)], _n: usize, _eps: f32, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: no streams of halves", self.name()) }
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_read_f16(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32, _keep: bool, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: no streams of halves", self.name()) }
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_conv_chunk_f16(&self, _qkv: u64, _st: u64, _w: u64, _y: u64, _ch: usize, _nt: usize, _nn: usize) -> anyhow::Result<()> { anyhow::bail!("{}: no streams of halves", self.name()) }
     /// Whether `nemo_streams` runs.
     fn nemo_streams_ok(&self) -> bool { false }
     /// `nemo_read` on `rows` tokens: token r reads the streams at `x + r * 3n` and writes `o + r * n`.
