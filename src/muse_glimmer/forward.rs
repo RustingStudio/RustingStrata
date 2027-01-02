@@ -9,6 +9,9 @@ use crate::ops::{sigmoid, silu};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 
+#[path = "forward/talk.rs"]
+pub mod talk;
+
 pub const ARCH: &str = "muse-glimmer";
 
 #[derive(Debug, Clone)]
@@ -179,6 +182,11 @@ pub struct MuseModel<'a> {
     pending_feats: Vec<Vec<f32>>,
     /// Set when the whole model runs on the GPU; the K/V caches above then stay empty.
     dev: Option<MuseDev>,
+    /// For `talk`: where the last prompt ended, rows the sliding-window layers gave up, whose conversation it is, and whether it can go on.
+    end: usize,
+    marks: Vec<talk::Mark>,
+    owner: u64,
+    keeps: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -313,6 +321,10 @@ impl<'a> MuseModel<'a> {
             capture_layers: Vec::new(),
             pending_feats: Vec::new(),
             dev: None,
+            end: 0,
+            marks: Vec::new(),
+            owner: 0,
+            keeps: false,
             cfg,
         };
         if let Some(d) = crate::deepseek::mat::dev::get() {
@@ -348,6 +360,8 @@ impl<'a> MuseModel<'a> {
         self.cache_base.fill(0);
         self.toks.clear();
         self.pending_feats.clear();
+        self.marks.clear();
+        self.end = 0;
         if let (Some(m), Some(d)) = (&mut self.dev, crate::deepseek::mat::dev::get()) { m.reset(&d.lock().unwrap(), &self.cfg); }
     }
 
@@ -472,6 +486,7 @@ impl<'a> MuseModel<'a> {
     fn forward_seq(&mut self, seq: &[(u32, Option<&[f32]>)], want: Want) -> Vec<Vec<f32>> {
         let nt = seq.len();
         if nt == 0 { return Vec::new(); }
+        if self.dev.as_ref().is_some_and(|d| d.shifts(self.toks.len(), nt)) { self.mark_end(); }
         let cfg = &self.cfg;
         let n = cfg.n_embd;
         let verify = want == Want::All;
@@ -583,6 +598,8 @@ impl<'a> MuseModel<'a> {
 
     fn trim_cache(&mut self) {
         if self.dev.is_some() { return; }
+        let (slack, held) = (self.cfg.window + 256, self.toks.len());
+        if self.cfg.swa.iter().zip(&self.cache_base).any(|(&swa, b)| swa && held - b > slack) { self.mark_end(); }
         // Sliding-window layers only ever read the last `window` rows: trim in slack chunks so a
         // long context does not keep their whole K/V history (the global layers still need it).
         let cfg = &self.cfg;
@@ -618,13 +635,19 @@ impl<'a> MuseModel<'a> {
     /// Feed a prompt (with optional projector embedding per token) and return the last token's logits.
     /// `flush` runs after every forwarded chunk when layer capture is enabled, so a drafter can
     /// consume captured features without holding the whole prompt in memory.
-    pub fn prefill_seq_with(&mut self, seq: &[(u32, Option<&[f32]>)], mut flush: impl FnMut(&mut Self)) -> Vec<f32> {
+    pub fn prefill_seq_with(&mut self, seq: &[(u32, Option<&[f32]>)], flush: impl FnMut(&mut Self)) -> Vec<f32> {
+        self.prefill_marked(seq, None, flush)
+    }
+
+    /// `prefill_seq_with` that keeps the sliding-window layers' rows at position `mark`, when a chunk ends there.
+    pub fn prefill_marked(&mut self, seq: &[(u32, Option<&[f32]>)], mark: Option<usize>, mut flush: impl FnMut(&mut Self)) -> Vec<f32> {
         let Some((last, head)) = seq.split_last() else { return Vec::new() };
         let chunk = prompt_chunk();
         for c in head.chunks(chunk) {
             if crate::serve::prefill_cancelled() { return vec![]; }
             self.forward_seq(c, Want::None);
             crate::term::prefilled(c.len());
+            if mark == Some(self.toks.len()) { self.mark(self.toks.len()); }
             if !self.capture_layers.is_empty() { flush(self); }
         }
         let logits = self.forward_seq(std::slice::from_ref(last), Want::Last).into_iter().next().unwrap_or_default();
@@ -755,6 +778,10 @@ mod tests {
             cfg, tok_embd: mat(), out_norm: norm(), out_w: mat(), layers: vec![layer],
             k_cache: vec![vec![]], v_cache: vec![vec![]],
             cache_base: vec![0], toks: vec![], capture_layers: vec![0], pending_feats: vec![], dev: None,
+            end: 0,
+            marks: vec![],
+            owner: 0,
+            keeps: false,
         }
     }
 

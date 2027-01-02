@@ -747,6 +747,7 @@ pub fn serve<'a>(
     mmproj: Option<std::path::PathBuf>,
     draft_model: Option<std::path::PathBuf>,
     think_default: bool,
+    cache_ram: usize,
 ) -> Result<crate::serve::Own<'a>> {
     use serde_json::json;
     gpu_defaults();
@@ -757,7 +758,8 @@ pub fn serve<'a>(
     let projector = mmproj.as_deref().map(crate::vision::VisionProjector::open).transpose()?;
     if let Some(p) = &projector { crate::vision::validate_projection(p.cfg(), m.cfg.n_embd)?; }
     let max_ctx = m.cfg.n_ctx;
-    let mut state_has_images = false;
+    let mut lot = forward::talk::Lot::new(cache_ram);
+    let user = tok.encode(&format!("{START}user{MESSAGE}")).unwrap_or_default();
     let mut req_n = 0u64;
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         req_n += 1;
@@ -782,24 +784,17 @@ pub fn serve<'a>(
         ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         let t = std::time::Instant::now();
-        let keep = if !has_images && !state_has_images {
-            let k = m.reuse_prefix(&ids, df.is_none());
-            if k == 0 && let Some(d) = df.as_mut() { d.reset(); }
-            k
-        } else {
-            m.reset();
-            if let Some(d) = df.as_mut() { d.reset(); }
-            0
-        };
-        state_has_images = has_images;
-        let keep_seq = if has_images { 0 } else { keep };
+        let keep_seq = if has_images { m.leave(&mut lot, &mut df); 0 } else { m.turn_to(&mut lot, &ids, q.owner, &mut df) };
+        let start = ids.windows(user.len().max(1)).rposition(|w| w == user);
+        let mark = if lot.room > 0 && !has_images { m.mark_at(keep_seq, start, ids.len()) } else { None };
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         let logits = crate::serve::read_prompt(c, q, name, ids.len(), || {
             crate::term::reused(keep_seq);
-            Ok(m.prefill_seq_with(&seq[keep_seq..], |m| {
+            Ok(m.prefill_marked(&seq[keep_seq..], mark, |m| {
                 if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats); }
             }))
         })?;
+        if lot.room > 0 && !has_images { m.prompt_read(); }
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let mut drafts = (0, 0);

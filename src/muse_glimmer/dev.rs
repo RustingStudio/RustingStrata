@@ -191,6 +191,33 @@ impl MuseDev {
     /// Position of row 0 of the sliding-window caches.
     pub fn swa_base(&self) -> usize { self.base }
 
+    /// What `write` is to fill: sliding-window caches whose row 0 is position `base`.
+    pub fn set_swa_base(&mut self, base: usize) { self.base = base; }
+
+    /// Whether the sliding-window caches give up rows for `nt` more after position `p0`.
+    pub fn shifts(&self, p0: usize, nt: usize) -> bool { self.kv.iter().any(|c| c.window && p0 - self.base + nt > c.rows) }
+
+    /// K and V of layer `il` at positions `from..to`.
+    pub fn read(&self, d: &Dev, cfg: &MuseConfig, il: usize, from: usize, to: usize) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+        let (be, (rk, rv), c) = (&*d.parts[self.layer_part[il]].be, self.row, &self.kv[il]);
+        let (at, n) = (from - if cfg.swa[il] { self.base } else { 0 }, to - from);
+        let (mut k, mut v) = (vec![0u8; n * rk], vec![0u8; n * rv]);
+        be.dtoh(&c.k, at * rk, &mut k)?;
+        be.dtoh(&c.v, at * rv, &mut v)?;
+        Ok((k, v))
+    }
+
+    /// Puts what `read` gave for positions from `from` on back, up to position `to`. A global layer must get all its rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write(&mut self, d: &Dev, cfg: &MuseConfig, il: usize, from: usize, to: usize, k: &[u8], v: &[u8]) -> anyhow::Result<()> {
+        let (be, (rk, rv)) = (&*d.parts[self.layer_part[il]].be, self.row);
+        if !cfg.swa[il] { self.grow(be, cfg, il, to, 0)?; }
+        let (at, n, c) = (from - if cfg.swa[il] { self.base } else { 0 }, to - from, &self.kv[il]);
+        be.htod(&k[..n * rk], &c.k, at * rk)?;
+        be.htod(&v[..n * rv], &c.v, at * rv)?;
+        be.sync()
+    }
+
     /// An empty cache of `rows` in VRAM, else in host memory. A global one counts against `vram_max`, less the `freed`
     /// bytes it replaces.
     fn cache(&self, be: &dyn Backend, rows: usize, window: bool, freed: usize) -> anyhow::Result<Kv> {
@@ -236,11 +263,24 @@ impl MuseDev {
         Ok(())
     }
 
+    /// Room for `need` rows in the cache of global layer `il`, whose first `n` rows stay.
+    fn grow(&mut self, be: &dyn Backend, cfg: &MuseConfig, il: usize, need: usize, n: usize) -> anyhow::Result<()> {
+        let c = &self.kv[il];
+        if need <= c.rows { return Ok(()); }
+        let was_vram = !c.host;
+        let new = self.cache(be, grown(c.rows, need, cfg.n_ctx), false, if was_vram { c.bytes() } else { 0 })?;
+        self.replace(be, il, new, n)?;
+        // The old and the new cache may not fit side by side where the new one alone does: the old one is gone now.
+        if was_vram && self.kv[il].host && let Some(new) = self.cache_vram(be, self.kv[il].rows, false, 0) {
+            self.replace(be, il, new, n)?;
+        }
+        Ok(())
+    }
+
     /// Room for `nt` more rows after position `p0` in every cache.
     fn make_room(&mut self, d: &Dev, cfg: &MuseConfig, p0: usize, nt: usize) -> anyhow::Result<()> {
         let (rk, rv) = self.row;
-        let shift = cfg.swa.iter().zip(&self.kv).any(|(&w, c)| w && p0 - self.base + nt > c.rows);
-        if shift {
+        if self.shifts(p0, nt) {
             let from = p0 - cfg.window;
             for il in (0..cfg.n_layer).filter(|&i| cfg.swa[i]) {
                 let be = &*d.parts[self.layer_part[il]].be;
@@ -252,16 +292,7 @@ impl MuseDev {
         }
         let before = self.placement().0;
         for il in (0..cfg.n_layer).filter(|&i| !cfg.swa[i]) {
-            let c = &self.kv[il];
-            if p0 + nt <= c.rows { continue; }
-            let be = &*d.parts[self.layer_part[il]].be;
-            let was_vram = !c.host;
-            let new = self.cache(be, grown(c.rows, p0 + nt, cfg.n_ctx), false, if was_vram { c.bytes() } else { 0 })?;
-            self.replace(be, il, new, p0)?;
-            // The old and the new cache may not fit side by side where the new one alone does: the old one is gone now.
-            if was_vram && self.kv[il].host && let Some(new) = self.cache_vram(be, self.kv[il].rows, false, 0) {
-                self.replace(be, il, new, p0)?;
-            }
+            self.grow(&*d.parts[self.layer_part[il]].be, cfg, il, p0 + nt, p0)?;
         }
         let (host, vram_mb, host_mb) = self.placement();
         if host > before { crate::say!("K/V: {vram_mb} MiB in VRAM, {host_mb} MiB of {host} global layers in host memory"); }

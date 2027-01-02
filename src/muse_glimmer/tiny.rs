@@ -6,7 +6,7 @@
 //! (or leave unset to probe all available backends). Backends lacking `has_rope_pairs()` are
 //! explicitly skipped and never counted as GPU attention coverage via host fallback.
 
-use super::forward::{MuseConfig, MuseModel};
+use super::forward::{MuseConfig, MuseModel, talk::Lot};
 use crate::gguf::{Gguf, push_gguf_kv, push_gguf_str, write_gguf_file};
 use crate::ops::{argmax, top_k};
 use std::borrow::Cow;
@@ -879,4 +879,104 @@ fn gpu_forward_parity_when_supported() {
     eprintln!(
         "muse-tiny GPU summary: executed={executed:?}, skipped={skipped:?}"
     );
+}
+
+/// Tokens without a period, so that a row from the wrong position shows.
+fn text(len: usize, seed: u32) -> Vec<u32> {
+    let mut r = Lcg::new(seed);
+    (0..len).map(|_| { r.unit_nonzero(); (r.0 >> 9) % N_VOCAB as u32 }).collect()
+}
+
+/// A turn as `serve` does it: the prompt `ids`, whose last message begins at `start`, then the reply. Returns the prompt tokens kept, and the
+/// logits after the prompt and after the reply.
+fn turn(m: &mut MuseModel, lot: &mut Lot, ids: &[u32], start: usize, owner: u64, reply: &[u32]) -> (usize, Vec<f32>, Vec<f32>) {
+    let keep = m.turn_to(lot, ids, owner, &mut None);
+    let seq: Vec<(u32, Option<&[f32]>)> = ids[keep..].iter().map(|&t| (t, None)).collect();
+    let mark = if lot.room > 0 { m.mark_at(keep, Some(start), ids.len()) } else { None };
+    let first = m.prefill_marked(&seq, mark, |_| {});
+    if lot.room > 0 { m.prompt_read(); }
+    let mut last = first.clone();
+    for &t in reply { last = m.step(t); }
+    (keep, first, last)
+}
+
+/// Conversations that take turns, each time against the same tokens read from the start. `chunk`: what a prompt is read in.
+fn take_turns(label: &str, m: &mut MuseModel, chunk: usize, tol: f32) {
+    let join = |parts: &[&[u32]]| parts.concat();
+    // Long enough for the sliding-window layers to give up the rows at the end of the prompt.
+    let (reply, long) = (text(12, 90), text(CPU_TRIM_SLACK + 60, 91));
+    let (a, b, sys) = (text(560, 1), text(540, 2), text(600, 3));
+    let a2 = join(&[&a, &text(40, 4)]);
+    let b2 = join(&[&b, &reply, &text(20, 5)]);
+    let (c, d) = (join(&[&sys, &text(200, 6)]), join(&[&sys, &text(90, 7)]));
+    let c2 = join(&[&c, &long, &text(30, 8)]);
+    let split = sys.len() / chunk * chunk;
+    // It leaves the others' beginning a little before its end, where only the card's window caches still reach.
+    let e = join(&[&sys[..split - 6], &text(120, 9)]);
+    let e2 = join(&[&e[..split + 20], &text(50, 10)]);
+    let near = if chunk < CPU_TRIM_SLACK { split - 6 } else { 0 };
+    // Prompt, start of its last message, owner, reply, tokens kept.
+    let turns: [(&str, &[u32], usize, u64, &[u32], usize); 11] = [
+        ("a", &a, 30, 0, &long, 0),
+        ("b", &b, 30, 0, &reply, 0),
+        ("a without its reply", &a2, a.len(), 0, &reply, a.len()),
+        ("b with its reply", &b2, b.len() + reply.len(), 0, &reply, b.len() + reply.len()),
+        ("c", &c, sys.len(), 0, &long, 0),
+        ("d begins as c", &d, sys.len(), 0, &reply, split),
+        ("d again", &d, sys.len(), 0, &reply, d.len() - 1),
+        ("c with its reply", &c2, c.len() + long.len(), 0, &reply, c.len() + long.len()),
+        ("e leaves the beginning", &e, 30, 0, &long, near),
+        ("e leaves itself there", &e2, 30, 0, &reply, near),
+        ("d of another key", &d, sys.len(), 7, &reply, 0),
+    ];
+    let whole: Vec<_> = turns.iter().map(|&(_, ids, _, _, reply, _)| {
+        m.reset();
+        (m.prefill(ids), m.prefill(reply))
+    }).collect();
+    m.reset();
+    let mut lot = Lot::new(1 << 30);
+    for ((name, ids, start, owner, reply, kept), (first, last)) in turns.into_iter().zip(&whole) {
+        let (keep, f, l) = turn(m, &mut lot, ids, start, owner, reply);
+        assert_eq!(keep, kept, "{label}, {name}: tokens kept");
+        assert_logits_close(&format!("{label}, {name}: prompt"), first, &f, tol, false);
+        assert_logits_close(&format!("{label}, {name}: reply"), last, &l, tol, false);
+    }
+    assert_eq!(lot.len(), 6, "{label}: a, b, c, d, e and e2 wait");
+
+    // What does not fit is given up, the oldest first; images leave nothing behind.
+    lot.room = 1;
+    turn(m, &mut lot, &a, 30, 0, &reply);
+    assert_eq!(lot.len(), 0, "{label}: no room");
+    lot.room = 1 << 30;
+    m.leave(&mut lot, &mut None);
+    assert_eq!((lot.len(), m.toks.len()), (1, 0), "{label}: a waits");
+    m.prefill(&b);
+    assert_eq!(turn(m, &mut lot, &b2, 30, 0, &[]).0, 0, "{label}: a prompt with images is not kept");
+    assert_eq!(turn(m, &mut lot, &a2, a.len(), 0, &[]).0, a.len(), "{label}: a goes on");
+
+    // Without room only the conversation that the model holds goes on.
+    let mut none = Lot::new(0);
+    m.reset();
+    turn(m, &mut none, &a, 30, 0, &reply);
+    assert_eq!(turn(m, &mut none, &a2, a.len(), 0, &[]).0, a.len(), "{label}: --cache-ram 0, same conversation");
+    assert_eq!(turn(m, &mut none, &b, 30, 0, &[]).0, 0);
+    assert_eq!((turn(m, &mut none, &a2, 30, 0, &[]).0, none.len()), (0, 0), "{label}: --cache-ram 0, another one");
+}
+
+#[test]
+fn conversations_take_turns() {
+    let g = open_tiny_gguf("take-turns");
+    take_turns("cpu", &mut load_cpu_model(&g), 256, CPU_LOGIT_TOL);
+    let sel = selected_backends();
+    if sel.is_some_and(|s| !s.iter().any(|n| n == "hip")) || !crate::backend::open(Some("hip"), 0).is_ok_and(|b| b.has_rope_pairs()) {
+        eprintln!("SKIP: no HIP device, the whole model on the GPU is not covered");
+        return;
+    }
+    let _lock = env_lock();
+    crate::deepseek::mat::dev::free();
+    let _env = EnvGuard::new(&[("STRATA_DS_GPU", Some("1")), ("STRATA_DS_BACKEND", Some("hip")), ("STRATA_MUSE_DEV", Some("1")), ("STRATA_MUSE_CHUNK", Some("16"))]);
+    let mut m = MuseModel::new(&g).unwrap();
+    assert!(m.has_dev(), "the whole model on the GPU");
+    take_turns("hip", &mut m, 16, GPU_LOGIT_TOL);
+    eprintln!("EXECUTED: hip");
 }
