@@ -16,7 +16,7 @@ pub mod weights;
 
 pub use adaptive::{
     effective_placement_controls, select_adaptive_placement, set_process_placement_controls,
-    PlacementControls, PlacementDiagnostics, PlacementStrategy,
+    OutputHeadPolicy, PlacementControls, PlacementDiagnostics, PlacementStrategy,
 };
 pub use budget::{
     device_reserve_bytes, room_from_usage, tier_headroom_bytes, wddm_slack_bytes,

@@ -48,12 +48,44 @@ impl PlacementStrategy {
     }
 }
 
+/// Opt-in independent output projection (`lm_head`) placement policy (`--output-head` / `STRATA_OUTPUT_HEAD`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputHeadPolicy {
+    /// Conservative automatic policy: GPU head when full GPU residency fits, else CPU head.
+    #[default]
+    Auto,
+    /// Force final output projection onto CPU regardless of GPU transformer layer count.
+    Cpu,
+    /// Require final output projection on GPU regardless of GPU transformer layer count (including 0 GPU layers).
+    Gpu,
+}
+
+impl OutputHeadPolicy {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "cpu" => Ok(Self::Cpu),
+            "gpu" => Ok(Self::Gpu),
+            other => bail!("unsupported --output-head {other:?} (expected auto, cpu, or gpu)"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+        }
+    }
+}
+
 /// Opt-in user/test controls for complete-layer placement and artificial budget testing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlacementControls {
     pub strategy: Option<PlacementStrategy>,
     pub gpu_layers: Option<usize>,
     pub gpu_budget_bytes: Option<usize>,
+    pub output_head: Option<OutputHeadPolicy>,
     pub diagnostics: bool,
 }
 
@@ -80,6 +112,7 @@ pub fn effective_placement_controls() -> Result<PlacementControls> {
             strategy: p.strategy.or(env_c.strategy),
             gpu_layers: p.gpu_layers.or(env_c.gpu_layers),
             gpu_budget_bytes: p.gpu_budget_bytes.or(env_c.gpu_budget_bytes),
+            output_head: p.output_head.or(env_c.output_head),
             diagnostics: p.diagnostics || env_c.diagnostics,
         },
         None => env_c,
@@ -90,7 +123,14 @@ impl PlacementControls {
     /// Returns `true` only when the user or test explicitly opted into shared layer placement.
     /// When `false`, existing default execution paths remain 100% unchanged.
     pub fn is_active(&self) -> bool {
-        self.strategy.is_some() || self.gpu_layers.is_some() || self.gpu_budget_bytes.is_some()
+        self.strategy.is_some()
+            || self.gpu_layers.is_some()
+            || self.gpu_budget_bytes.is_some()
+            || self.output_head.is_some()
+    }
+
+    pub fn resolved_output_head(&self) -> OutputHeadPolicy {
+        self.output_head.unwrap_or(OutputHeadPolicy::Auto)
     }
 
     /// Resolve controls from environment variables:
@@ -131,6 +171,10 @@ impl PlacementControls {
                 _ => None,
             },
         };
+        let output_head = match std::env::var("STRATA_OUTPUT_HEAD") {
+            Ok(v) if !v.trim().is_empty() => Some(OutputHeadPolicy::parse(&v)?),
+            _ => None,
+        };
         let diagnostics = std::env::var("STRATA_PLACEMENT_DIAG")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
@@ -138,18 +182,24 @@ impl PlacementControls {
             strategy,
             gpu_layers,
             gpu_budget_bytes,
+            output_head,
             diagnostics,
         })
     }
 
-    /// Resolved strategy when active: explicit `strategy`, else `Mixed` when `gpu_layers` is set,
-    /// else `Adaptive` when `gpu_budget_bytes` is set.
+    /// Resolved strategy when active: explicit `strategy`, else `Mixed` when `gpu_layers` is set
+    /// (unless `gpu_layers == Some(0)` with CPU/Auto head -> `Cpu`, whereas `gpu_layers == Some(0)`
+    /// with `OutputHeadPolicy::Gpu` -> `Mixed`), else `Adaptive`.
     pub fn resolved_strategy(&self) -> PlacementStrategy {
         if let Some(s) = self.strategy {
             return s;
         }
         if self.gpu_layers == Some(0) {
-            return PlacementStrategy::Cpu;
+            return if self.resolved_output_head() == OutputHeadPolicy::Gpu {
+                PlacementStrategy::Mixed
+            } else {
+                PlacementStrategy::Cpu
+            };
         }
         if self.gpu_layers.is_some() {
             return PlacementStrategy::Mixed;
@@ -160,6 +210,7 @@ impl PlacementControls {
     /// Convert user controls and device characteristics into a deterministic [`PlacementRequest`].
     pub fn to_placement_request(&self, dev: Option<&DeviceCapabilityDesc>) -> PlacementRequest {
         let strat = self.resolved_strategy();
+        let output_head_policy = self.resolved_output_head();
         // On UMA hosts without an artificial test budget, Adaptive policy keeps a conservative
         // working-set safety reserve (1/8 of shared pool, clamped to [128 MiB, 1536 MiB]) so
         // OS + mmap page cache + CPU worker threads never thrash swap.
@@ -180,17 +231,19 @@ impl PlacementControls {
                 uma_extra_reserve_bytes: 0,
                 reject_software_adapter: true,
                 expert_reservation: None,
+                output_head_policy,
             },
             PlacementStrategy::Gpu => PlacementRequest {
                 force_cpu: false,
-                require_full_gpu: true,
-                allow_mixed: false,
+                require_full_gpu: output_head_policy != OutputHeadPolicy::Cpu,
+                allow_mixed: output_head_policy == OutputHeadPolicy::Cpu,
                 manual_gpu_layers: self.gpu_layers,
                 strict_manual: true,
                 artificial_budget_bytes: self.gpu_budget_bytes,
                 uma_extra_reserve_bytes: 0,
                 reject_software_adapter: true,
                 expert_reservation: None,
+                output_head_policy,
             },
             PlacementStrategy::Mixed => PlacementRequest {
                 force_cpu: false,
@@ -204,6 +257,7 @@ impl PlacementControls {
                 uma_extra_reserve_bytes: 0,
                 reject_software_adapter: true,
                 expert_reservation: None,
+                output_head_policy,
             },
             PlacementStrategy::Adaptive => PlacementRequest {
                 force_cpu: false,
@@ -215,6 +269,7 @@ impl PlacementControls {
                 uma_extra_reserve_bytes: uma_extra,
                 reject_software_adapter: true,
                 expert_reservation: None,
+                output_head_policy,
             },
         }
     }
@@ -244,7 +299,12 @@ pub struct PlacementDiagnostics {
     pub n_layer: usize,
     pub gpu_layers: usize,
     pub cpu_layers: usize,
+    pub output_head_policy: OutputHeadPolicy,
     pub head_on_gpu: bool,
+    pub head_weight_quant: String,
+    pub head_weight_bytes: usize,
+    pub head_norm_bytes: usize,
+    pub head_workspace_bytes: usize,
     pub planned_weight_bytes: usize,
     pub planned_kv_device_bytes: usize,
     pub planned_kv_host_bytes: usize,
@@ -258,11 +318,17 @@ pub struct PlacementDiagnostics {
     pub tracked_allocated_bytes: Option<usize>,
     pub activation_transfer_bytes: u64,
     pub activation_transfers: u64,
+    pub head_transfers: u64,
+    pub head_hidden_transfer_bytes: u64,
+    pub logits_readback_bytes: u64,
+    pub argmax_readback_bytes: u64,
     pub promotions: u64,
     pub demotions: u64,
+    pub head_migrations: u64,
     pub rollbacks: u64,
     pub hysteresis_suppressed: u64,
     pub fallback_reason: Option<String>,
+    pub head_fallback_reason: Option<String>,
 }
 
 impl PlacementDiagnostics {
@@ -293,7 +359,12 @@ impl PlacementDiagnostics {
             n_layer: plan.n_layer,
             gpu_layers: plan.gpu_layers,
             cpu_layers: plan.cpu_layers,
+            output_head_policy: plan.output_head_policy,
             head_on_gpu: plan.head_device.is_gpu(),
+            head_weight_quant: plan.head_weight_quant.clone(),
+            head_weight_bytes: plan.planned_head_weight_bytes,
+            head_norm_bytes: plan.planned_head_norm_bytes,
+            head_workspace_bytes: plan.planned_head_workspace_bytes,
             planned_weight_bytes: plan.planned_weight_bytes,
             planned_kv_device_bytes: plan.planned_kv_device_bytes,
             planned_kv_host_bytes: plan.planned_kv_host_bytes,
@@ -307,11 +378,17 @@ impl PlacementDiagnostics {
             tracked_allocated_bytes,
             activation_transfer_bytes: 0,
             activation_transfers: 0,
+            head_transfers: 0,
+            head_hidden_transfer_bytes: 0,
+            logits_readback_bytes: 0,
+            argmax_readback_bytes: 0,
             promotions: 0,
             demotions: 0,
+            head_migrations: 0,
             rollbacks: 0,
             hysteresis_suppressed: 0,
             fallback_reason: plan.fallback_reason.clone(),
+            head_fallback_reason: plan.head_fallback_reason.clone(),
         }
     }
 
@@ -323,7 +400,12 @@ impl PlacementDiagnostics {
         self.mode = plan.mode;
         self.gpu_layers = plan.gpu_layers;
         self.cpu_layers = plan.cpu_layers;
+        self.output_head_policy = plan.output_head_policy;
         self.head_on_gpu = plan.head_device.is_gpu();
+        self.head_weight_quant = plan.head_weight_quant.clone();
+        self.head_weight_bytes = plan.planned_head_weight_bytes;
+        self.head_norm_bytes = plan.planned_head_norm_bytes;
+        self.head_workspace_bytes = plan.planned_head_workspace_bytes;
         self.planned_weight_bytes = plan.planned_weight_bytes;
         self.planned_kv_device_bytes = plan.planned_kv_device_bytes;
         self.planned_kv_host_bytes = plan.planned_kv_host_bytes;
@@ -338,6 +420,9 @@ impl PlacementDiagnostics {
         if plan.fallback_reason.is_some() {
             self.fallback_reason = plan.fallback_reason.clone();
         }
+        if plan.head_fallback_reason.is_some() {
+            self.head_fallback_reason = plan.head_fallback_reason.clone();
+        }
     }
 
     pub fn record_handoff(&mut self, bytes: usize) {
@@ -345,6 +430,27 @@ impl PlacementDiagnostics {
             self.activation_transfer_bytes =
                 self.activation_transfer_bytes.saturating_add(bytes as u64);
             self.activation_transfers = self.activation_transfers.saturating_add(1);
+        }
+    }
+
+    pub fn record_head_hidden_transfer(&mut self, bytes: usize) {
+        if bytes > 0 {
+            self.head_hidden_transfer_bytes =
+                self.head_hidden_transfer_bytes.saturating_add(bytes as u64);
+            self.head_transfers = self.head_transfers.saturating_add(1);
+            self.record_handoff(bytes);
+        }
+    }
+
+    pub fn record_logits_readback(&mut self, bytes: usize) {
+        if bytes > 0 {
+            self.logits_readback_bytes = self.logits_readback_bytes.saturating_add(bytes as u64);
+        }
+    }
+
+    pub fn record_argmax_readback(&mut self, bytes: usize) {
+        if bytes > 0 {
+            self.argmax_readback_bytes = self.argmax_readback_bytes.saturating_add(bytes as u64);
         }
     }
 
@@ -357,6 +463,9 @@ impl PlacementDiagnostics {
                 self.demotions = self.demotions.saturating_add(1);
             }
             MigrationDirection::NoChange { .. } => {}
+        }
+        if rec.head_changed {
+            self.head_migrations = self.head_migrations.saturating_add(1);
         }
     }
 
@@ -375,8 +484,12 @@ impl PlacementDiagnostics {
             .fallback_reason
             .as_deref()
             .map_or_else(String::new, |r| format!(", fallback={r:?}"));
+        let hfb = self
+            .head_fallback_reason
+            .as_deref()
+            .map_or_else(String::new, |r| format!(", head_fallback={r:?}"));
         format!(
-            "placement[{}]: strategy={} mode={} device={}:{} (uma={}, sw_adapter={}) gpu_layers={}/{} cpu_layers={} head_gpu={} | planned: weights={:.2} MiB kv_dev={:.2} MiB kv_cpu={:.2} MiB scratch={:.2} MiB aux={:.2} MiB reserve={:.2} MiB avail={:.2} MiB (cap={budget_cap}) | tracked={tracked} | handoff={} B ({} xfers) | migrations: +{} -{} rollbacks={} suppressed={}{fb}",
+            "placement[{}]: strategy={} mode={} device={}:{} (uma={}, sw_adapter={}) gpu_layers={}/{} cpu_layers={} output_head={} (policy={}, quant={}, head_w={:.2} MiB, head_norm={:.2} MiB, head_ws={:.2} MiB) | planned: weights={:.2} MiB kv_dev={:.2} MiB kv_cpu={:.2} MiB scratch={:.2} MiB aux={:.2} MiB reserve={:.2} MiB avail={:.2} MiB (cap={budget_cap}) | tracked={tracked} | handoff={} B ({} xfers), head_in={} B ({} xfers), logits_d2h={} B, argmax_d2h={} B | migrations: +{} -{} head={} rollbacks={} suppressed={}{fb}{hfb}",
             self.arch,
             self.strategy.as_str(),
             self.mode.as_str(),
@@ -387,7 +500,12 @@ impl PlacementDiagnostics {
             self.gpu_layers,
             self.n_layer,
             self.cpu_layers,
-            self.head_on_gpu,
+            if self.head_on_gpu { "gpu" } else { "cpu" },
+            self.output_head_policy.as_str(),
+            self.head_weight_quant,
+            self.head_weight_bytes as f64 / 1048576.0,
+            self.head_norm_bytes as f64 / 1048576.0,
+            self.head_workspace_bytes as f64 / 1048576.0,
             self.planned_weight_bytes as f64 / 1048576.0,
             self.planned_kv_device_bytes as f64 / 1048576.0,
             self.planned_cpu_tail_kv_bytes as f64 / 1048576.0,
@@ -397,8 +515,13 @@ impl PlacementDiagnostics {
             self.available_bytes as f64 / 1048576.0,
             self.activation_transfer_bytes,
             self.activation_transfers,
+            self.head_hidden_transfer_bytes,
+            self.head_transfers,
+            self.logits_readback_bytes,
+            self.argmax_readback_bytes,
             self.promotions,
             self.demotions,
+            self.head_migrations,
             self.rollbacks,
             self.hysteresis_suppressed,
         )
@@ -416,7 +539,13 @@ impl PlacementDiagnostics {
             "n_layer": self.n_layer,
             "gpu_layers": self.gpu_layers,
             "cpu_layers": self.cpu_layers,
+            "output_head_policy": self.output_head_policy.as_str(),
+            "output_head": if self.head_on_gpu { "gpu" } else { "cpu" },
             "head_on_gpu": self.head_on_gpu,
+            "head_weight_quant": self.head_weight_quant,
+            "head_weight_bytes": self.head_weight_bytes,
+            "head_norm_bytes": self.head_norm_bytes,
+            "head_workspace_bytes": self.head_workspace_bytes,
             "planned_weight_bytes": self.planned_weight_bytes,
             "planned_kv_device_bytes": self.planned_kv_device_bytes,
             "planned_kv_host_bytes": self.planned_kv_host_bytes,
@@ -430,11 +559,17 @@ impl PlacementDiagnostics {
             "tracked_allocated_bytes": self.tracked_allocated_bytes,
             "activation_transfer_bytes": self.activation_transfer_bytes,
             "activation_transfers": self.activation_transfers,
+            "head_transfers": self.head_transfers,
+            "head_hidden_transfer_bytes": self.head_hidden_transfer_bytes,
+            "logits_readback_bytes": self.logits_readback_bytes,
+            "argmax_readback_bytes": self.argmax_readback_bytes,
             "promotions": self.promotions,
             "demotions": self.demotions,
+            "head_migrations": self.head_migrations,
             "rollbacks": self.rollbacks,
             "hysteresis_suppressed": self.hysteresis_suppressed,
             "fallback_reason": self.fallback_reason,
+            "head_fallback_reason": self.head_fallback_reason,
         })
     }
 }

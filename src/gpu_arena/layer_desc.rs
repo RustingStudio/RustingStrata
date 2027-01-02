@@ -137,7 +137,17 @@ impl LayerResourceDesc {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeadResourceDesc {
     pub tensors: Vec<LayerTensorSpec>,
+    /// Human-readable quantization type of `output.weight` (e.g. `"Q5_K"`, `"Q6_K"`, `"IQ3_S"`).
+    pub weight_quant: String,
+    /// Output RMS normalization weight buffer bytes on GPU (after backend alignment).
+    pub norm_device_bytes: usize,
+    /// Hidden-state input buffer bytes on GPU (`n_embd * 4`, after backend alignment).
+    pub hidden_input_bytes: usize,
+    /// Optional GPU argmax output buffer bytes (4 B aligned; 0 if unavailable).
+    pub argmax_bytes: usize,
+    /// Additional per-head auxiliary device buffers (quantized activation staging `hq`, etc.).
     pub aux_device_bytes: usize,
+    /// Output logits buffer / projection workspace bytes on GPU.
     pub logits_scratch_bytes: usize,
     pub support: DeviceSupport,
     pub ownership: LayerOwnership,
@@ -184,8 +194,12 @@ pub struct DeviceCapabilityDesc {
     pub uma: bool,
     /// Whether HIP 64 MiB chunk packing is active for eligible dense tensors on this device.
     pub arena_packing: bool,
-    /// Whether the backend supports all kernels needed to execute full layers of this model on GPU.
+    /// Whether the backend supports all kernels needed to execute full transformer layers on GPU.
     pub supports_layer_kernels: bool,
+    /// Whether the backend supports executing the final output projection (`lm_head`) on GPU.
+    pub supports_head_kernels: bool,
+    /// Whether the backend supports reduced-readback GPU greedy argmax (`argmax_rows`).
+    pub supports_gpu_argmax: bool,
 }
 
 impl DeviceCapabilityDesc {

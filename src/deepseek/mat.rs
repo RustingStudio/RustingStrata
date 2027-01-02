@@ -1042,6 +1042,8 @@ pub(crate) mod dev {
                 uma: p.be.is_uma(),
                 arena_packing: self.arena_on_part(d),
                 supports_layer_kernels,
+                supports_head_kernels: true,
+                supports_gpu_argmax: true,
             })
         }
         /// Synchronize and release a single resident dense matrix `id` previously uploaded from `data`,

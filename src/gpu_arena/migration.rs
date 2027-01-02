@@ -12,6 +12,7 @@
 
 use std::fmt;
 
+use super::adaptive::OutputHeadPolicy;
 use super::budget::{BudgetCategory, DeviceLedger, ReservationError};
 use super::layer_desc::{DeviceCapabilityDesc, ModelPlacementDesc};
 use super::layer_placement::{
@@ -154,7 +155,9 @@ pub struct MigrationRecord {
     pub direction: MigrationDirection,
     pub from_gpu_layers: usize,
     pub to_gpu_layers: usize,
+    pub from_head_on_gpu: bool,
     pub head_on_gpu: bool,
+    pub head_changed: bool,
     pub peak_reserved_bytes: usize,
     pub kv_transferred_bytes: usize,
     pub token_pos: usize,
@@ -257,6 +260,7 @@ pub struct MigrationTransaction {
     pub direction: MigrationDirection,
     pub replacement_plan: LayerPlacementPlan,
     pub peak_additional_gpu_bytes: usize,
+    from_head_on_gpu: bool,
     reserved_in_ledger: bool,
     prev_available_bytes: usize,
     prev_reserve_bytes: usize,
@@ -325,6 +329,21 @@ impl MigrationTransaction {
         target_gpu_layers: Option<usize>,
         trigger: MigrationTrigger,
     ) -> Result<Self, MigrationError> {
+        Self::begin_with_head(desc, dev, req, current_plan, ledger, target_gpu_layers, None, trigger)
+    }
+
+    /// Steps 1–3 with explicit optional `target_head_on_gpu` for independent output-head migration.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_with_head(
+        desc: &ModelPlacementDesc,
+        dev: &DeviceCapabilityDesc,
+        req: &PlacementRequest,
+        current_plan: &LayerPlacementPlan,
+        ledger: &mut DeviceLedger,
+        target_gpu_layers: Option<usize>,
+        target_head_on_gpu: Option<bool>,
+        trigger: MigrationTrigger,
+    ) -> Result<Self, MigrationError> {
         // Step 0: Reject immediately if a conflicting active or retained reservation exists,
         // before mutating any ledger budget fields.
         if let Some(active) = ledger.active_reservation {
@@ -338,8 +357,8 @@ impl MigrationTransaction {
         }
 
         // Step 1: Calculate replacement placement.
-        let replacement_plan = match target_gpu_layers {
-            Some(target) => {
+        let replacement_plan = match (target_gpu_layers, target_head_on_gpu) {
+            (Some(target), Some(head_gpu)) => {
                 if target > desc.n_layer {
                     return Err(MigrationError::RejectedBeforeMutation {
                         step: MigrationStep::CalculatePlacement,
@@ -349,32 +368,79 @@ impl MigrationTransaction {
                         ),
                     });
                 }
-                let try_gpu_head = target == desc.n_layer
-                    && !req.force_cpu
-                    && desc.head.support.allows_gpu();
-                if try_gpu_head {
-                    evaluate_prefix_placement(desc, dev, req, target, true)
-                        .or_else(|e| {
-                            if req.require_full_gpu {
-                                Err(e)
-                            } else {
-                                evaluate_prefix_placement(desc, dev, req, target, false)
+                evaluate_prefix_placement(desc, dev, req, target, head_gpu).map_err(|e| {
+                    MigrationError::RejectedBeforeMutation {
+                        step: MigrationStep::CalculatePlacement,
+                        reason: e.to_string(),
+                    }
+                })?
+            }
+            (Some(target), None) => {
+                if target > desc.n_layer {
+                    return Err(MigrationError::RejectedBeforeMutation {
+                        step: MigrationStep::CalculatePlacement,
+                        reason: format!(
+                            "target gpu_layers={target} exceeds n_layer={}",
+                            desc.n_layer
+                        ),
+                    });
+                }
+                match req.output_head_policy {
+                    OutputHeadPolicy::Gpu => {
+                        evaluate_prefix_placement(desc, dev, req, target, true).map_err(|e| {
+                            MigrationError::RejectedBeforeMutation {
+                                step: MigrationStep::CalculatePlacement,
+                                reason: e.to_string(),
                             }
-                        })
-                        .map_err(|e| MigrationError::RejectedBeforeMutation {
-                            step: MigrationStep::CalculatePlacement,
-                            reason: e.to_string(),
                         })?
-                } else {
-                    evaluate_prefix_placement(desc, dev, req, target, false).map_err(|e| {
-                        MigrationError::RejectedBeforeMutation {
-                            step: MigrationStep::CalculatePlacement,
-                            reason: e.to_string(),
+                    }
+                    OutputHeadPolicy::Cpu => {
+                        evaluate_prefix_placement(desc, dev, req, target, false).map_err(|e| {
+                            MigrationError::RejectedBeforeMutation {
+                                step: MigrationStep::CalculatePlacement,
+                                reason: e.to_string(),
+                            }
+                        })?
+                    }
+                    OutputHeadPolicy::Auto => {
+                        let try_gpu_head = target == desc.n_layer
+                            && !req.force_cpu
+                            && desc.head.support.allows_gpu()
+                            && dev.supports_head_kernels;
+                        if try_gpu_head {
+                            evaluate_prefix_placement(desc, dev, req, target, true)
+                                .or_else(|e| {
+                                    if req.require_full_gpu {
+                                        Err(e)
+                                    } else {
+                                        evaluate_prefix_placement(desc, dev, req, target, false)
+                                    }
+                                })
+                                .map_err(|e| MigrationError::RejectedBeforeMutation {
+                                    step: MigrationStep::CalculatePlacement,
+                                    reason: e.to_string(),
+                                })?
+                        } else {
+                            evaluate_prefix_placement(desc, dev, req, target, false).map_err(|e| {
+                                MigrationError::RejectedBeforeMutation {
+                                    step: MigrationStep::CalculatePlacement,
+                                    reason: e.to_string(),
+                                }
+                            })?
                         }
-                    })?
+                    }
                 }
             }
-            None => plan_layer_placement(desc, Some(dev), req).map_err(|e| {
+            (None, Some(head_gpu)) => {
+                let target = current_plan.gpu_layers;
+                evaluate_prefix_placement(desc, dev, req, target, head_gpu).map_err(|e| {
+                    MigrationError::RejectedBeforeMutation {
+                        step: MigrationStep::CalculatePlacement,
+                        reason: e.to_string(),
+                    }
+                })?
+            }
+            (None, None) => plan_layer_placement(desc, Some(dev), req).map_err(|e| {
                 MigrationError::RejectedBeforeMutation {
                     step: MigrationStep::CalculatePlacement,
                     reason: e.to_string(),
@@ -451,6 +517,7 @@ impl MigrationTransaction {
             direction,
             replacement_plan,
             peak_additional_gpu_bytes,
+            from_head_on_gpu: current_plan.head_device.is_gpu(),
             reserved_in_ledger,
             prev_available_bytes,
             prev_reserve_bytes,
@@ -522,12 +589,15 @@ impl MigrationTransaction {
             let _ = ledger.commit_reservation(self.replacement_plan.planned_weight_bytes);
         }
         sync_ledger_to_plan(ledger, &self.replacement_plan);
+        let head_on_gpu = self.replacement_plan.head_device.is_gpu();
         let record = MigrationRecord {
             trigger: self.trigger,
             direction: self.direction,
             from_gpu_layers,
             to_gpu_layers: self.replacement_plan.gpu_layers,
-            head_on_gpu: self.replacement_plan.head_device.is_gpu(),
+            from_head_on_gpu: self.from_head_on_gpu,
+            head_on_gpu,
+            head_changed: self.from_head_on_gpu != head_on_gpu,
             peak_reserved_bytes: self.peak_additional_gpu_bytes,
             kv_transferred_bytes,
             token_pos,
@@ -618,6 +688,10 @@ mod tests {
             layers,
             head: HeadResourceDesc {
                 tensors: vec![LayerTensorSpec::new(None, layer_w, layer_w, false)],
+                weight_quant: "F32".to_string(),
+                norm_device_bytes: 512,
+                hidden_input_bytes: 512,
+                argmax_bytes: 256,
                 aux_device_bytes: 0,
                 logits_scratch_bytes: 1 << 20,
                 support: DeviceSupport::CpuAndGpu,
@@ -638,6 +712,8 @@ mod tests {
             uma: false,
             arena_packing: false,
             supports_layer_kernels: true,
+            supports_head_kernels: true,
+            supports_gpu_argmax: true,
         }
     }
 
@@ -798,5 +874,84 @@ mod tests {
         p_old.planned_kv_device_bytes = 2 << 20;
         p_new.planned_kv_device_bytes = 8 << 20;
         assert_eq!(migration_peak_additional_bytes(&p_old, &p_new, false), 6 << 20);
+    }
+
+    #[test]
+    fn independent_head_migration_and_pinned_gpu_head_demotion() {
+        let desc = make_desc(4, 16 << 20, 2 << 20, 4 << 20);
+        let dev = make_dev(128 << 20);
+
+        let mut req = PlacementRequest::adaptive_default();
+        req.output_head_policy = OutputHeadPolicy::Gpu;
+        req.artificial_budget_bytes = Some(80 << 20);
+        // 80 - 4 margin = 76 MiB usable. Head takes 16+1=17 MiB; 2 layers take 36+4=40 MiB -> total 57 MiB <= 76 MiB;
+        // 3 layers take 54+4+17=75 MiB <= 76 MiB.
+        let plan_start = plan_layer_placement(&desc, Some(&dev), &req).unwrap();
+        assert!(plan_start.head_device.is_gpu());
+        assert!(plan_start.gpu_layers >= 2);
+
+        let mut ledger = DeviceLedger::new(
+            dev.total_bytes,
+            plan_start.planned_budget.available_bytes,
+            plan_start.effective_reserve_bytes,
+            dev.uma,
+            StorageStrategy::Contiguous,
+        );
+        sync_ledger_to_plan(&mut ledger, &plan_start);
+
+        // Adaptive demotion under tight 26 MiB budget (22 MiB usable): must demote to 0 GPU layers
+        // while preserving mandatory GPU output head (~17 MiB)!
+        req.artificial_budget_bytes = Some(26 << 20);
+        let tx = MigrationTransaction::begin_with_head(
+            &desc,
+            &dev,
+            &req,
+            &plan_start,
+            &mut ledger,
+            None,
+            None,
+            MigrationTrigger::BudgetUpdate,
+        )
+        .unwrap();
+        assert_eq!(tx.replacement_plan.gpu_layers, 0);
+        assert!(tx.replacement_plan.head_device.is_gpu());
+        let (plan_0g, rec_0g) = tx.commit(&mut ledger, plan_start.gpu_layers, 0, 5);
+        assert!(!rec_0g.head_changed);
+
+        // Explicit head-only demotion (0, GPU) -> (0, CPU) without changing layer count.
+        req.output_head_policy = OutputHeadPolicy::Cpu;
+        let tx_hc = MigrationTransaction::begin_with_head(
+            &desc,
+            &dev,
+            &req,
+            &plan_0g,
+            &mut ledger,
+            Some(0),
+            Some(false),
+            MigrationTrigger::ExplicitRequest,
+        )
+        .unwrap();
+        let (plan_0c, rec_hc) = tx_hc.commit(&mut ledger, 0, 0, 6);
+        assert!(!plan_0c.head_device.is_gpu());
+        assert!(rec_hc.head_changed);
+        assert!(rec_hc.from_head_on_gpu && !rec_hc.head_on_gpu);
+
+        // Explicit head-only promotion (0, CPU) -> (0, GPU).
+        req.output_head_policy = OutputHeadPolicy::Gpu;
+        let tx_hg = MigrationTransaction::begin_with_head(
+            &desc,
+            &dev,
+            &req,
+            &plan_0c,
+            &mut ledger,
+            Some(0),
+            Some(true),
+            MigrationTrigger::ExplicitRequest,
+        )
+        .unwrap();
+        let (plan_0g2, rec_hg) = tx_hg.commit(&mut ledger, 0, 0, 7);
+        assert!(plan_0g2.head_device.is_gpu());
+        assert!(rec_hg.head_changed);
+        assert!(!rec_hg.from_head_on_gpu && rec_hg.head_on_gpu);
     }
 }

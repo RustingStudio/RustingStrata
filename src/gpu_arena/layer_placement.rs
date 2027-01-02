@@ -5,6 +5,7 @@
 
 use anyhow::{ensure, Result};
 
+use super::adaptive::OutputHeadPolicy;
 use super::budget::{
     device_reserve_bytes, DeviceBudget, DeviceBudgetParts, ExpertBudgetReservation,
 };
@@ -57,6 +58,8 @@ pub struct PlacementRequest {
     /// Optional protected routed-expert cache reservation (PR #525 / #670 / #472).
     /// Dense-only models leave this `None` (zero expert overhead).
     pub expert_reservation: Option<ExpertBudgetReservation>,
+    /// Independent output projection (`lm_head`) placement policy (`auto`, `cpu`, `gpu`).
+    pub output_head_policy: OutputHeadPolicy,
 }
 
 impl PlacementRequest {
@@ -71,6 +74,7 @@ impl PlacementRequest {
             uma_extra_reserve_bytes: 0,
             reject_software_adapter: true,
             expert_reservation: None,
+            output_head_policy: OutputHeadPolicy::Auto,
         }
     }
 }
@@ -83,7 +87,12 @@ pub struct LayerPlacementPlan {
     pub gpu_layers: usize,
     pub cpu_layers: usize,
     pub layer_devices: Vec<ExecDevice>,
+    pub output_head_policy: OutputHeadPolicy,
     pub head_device: ExecDevice,
+    pub head_weight_quant: String,
+    pub planned_head_weight_bytes: usize,
+    pub planned_head_norm_bytes: usize,
+    pub planned_head_workspace_bytes: usize,
     pub planned_budget: DeviceBudget,
     pub planned_weight_bytes: usize,
     pub planned_logical_weight_bytes: usize,
@@ -99,6 +108,7 @@ pub struct LayerPlacementPlan {
     /// Bytes of hidden activation transferred across GPU<->CPU per token at segment boundaries.
     pub activation_handoff_bytes_per_token: usize,
     pub fallback_reason: Option<String>,
+    pub head_fallback_reason: Option<String>,
 }
 
 impl LayerPlacementPlan {
@@ -221,7 +231,12 @@ pub fn evaluate_prefix_placement(
             gpu_layers: 0,
             cpu_layers: desc.n_layer,
             layer_devices: vec![ExecDevice::Cpu; desc.n_layer],
+            output_head_policy: req.output_head_policy,
             head_device: ExecDevice::Cpu,
+            head_weight_quant: desc.head.weight_quant.clone(),
+            planned_head_weight_bytes: 0,
+            planned_head_norm_bytes: 0,
+            planned_head_workspace_bytes: 0,
             planned_budget: budget,
             planned_weight_bytes: 0,
             planned_logical_weight_bytes: 0,
@@ -236,16 +251,28 @@ pub fn evaluate_prefix_placement(
             artificial_budget_bytes: req.artificial_budget_bytes,
             activation_handoff_bytes_per_token: 0,
             fallback_reason: None,
+            head_fallback_reason: None,
         });
     }
 
-    ensure!(
-        dev.supports_layer_kernels,
-        "backend '{}' ({}) lacks required layer kernels for '{}' GPU placement",
-        dev.backend_name,
-        dev.device_name,
-        desc.arch
-    );
+    if gpu_layers > 0 {
+        ensure!(
+            dev.supports_layer_kernels,
+            "backend '{}' ({}) lacks required layer kernels for '{}' GPU placement",
+            dev.backend_name,
+            dev.device_name,
+            desc.arch
+        );
+    }
+    if head_on_gpu {
+        ensure!(
+            dev.supports_head_kernels,
+            "backend '{}' ({}) lacks required output-head kernels for '{}' GPU head placement",
+            dev.backend_name,
+            dev.device_name,
+            desc.arch
+        );
+    }
     if req.reject_software_adapter {
         ensure!(
             !dev.is_software_adapter(),
@@ -281,13 +308,29 @@ pub fn evaluate_prefix_placement(
     }
     let (weight_bytes, logical_weight_bytes) =
         deduplicated_weight_alloc_bytes(tensor_specs, &dev.backend_name, dev.arena_packing)?;
+    let (planned_head_weight_bytes, _) = if head_on_gpu {
+        deduplicated_weight_alloc_bytes(desc.head.tensors.iter(), &dev.backend_name, dev.arena_packing)?
+    } else {
+        (0, 0)
+    };
+    let planned_head_norm_bytes = if head_on_gpu { desc.head.norm_device_bytes } else { 0 };
+    let planned_head_workspace_bytes = if head_on_gpu {
+        desc.head
+            .logits_scratch_bytes
+            .saturating_add(desc.head.hidden_input_bytes)
+            .saturating_add(desc.head.argmax_bytes)
+            .saturating_add(desc.head.aux_device_bytes)
+    } else {
+        0
+    };
 
     let mut kv_device_bytes = 0usize;
     let mut kv_host_bytes = 0usize;
     let mut saved_state_bytes = 0usize;
     let mut max_layer_scratch = 0usize;
     let mut max_layer_staging = 0usize;
-    let mut aux_bytes = if gpu_layers > 0 || head_on_gpu { desc.fixed_aux_bytes } else { 0 };
+    // Only charge full-layer fixed auxiliary buffers when GPU transformer layers are active.
+    let mut aux_bytes = if gpu_layers > 0 { desc.fixed_aux_bytes } else { 0 };
 
     for l in &desc.layers[..gpu_layers] {
         kv_device_bytes = kv_device_bytes
@@ -314,6 +357,9 @@ pub fn evaluate_prefix_placement(
     if head_on_gpu {
         aux_bytes = aux_bytes
             .checked_add(desc.head.aux_device_bytes)
+            .and_then(|v| v.checked_add(desc.head.norm_device_bytes))
+            .and_then(|v| v.checked_add(desc.head.hidden_input_bytes))
+            .and_then(|v| v.checked_add(desc.head.argmax_bytes))
             .ok_or_else(|| anyhow::anyhow!("head aux byte overflow"))?;
         scratch_bytes = scratch_bytes
             .checked_add(desc.head.logits_scratch_bytes)
@@ -378,7 +424,12 @@ pub fn evaluate_prefix_placement(
         gpu_layers,
         cpu_layers,
         layer_devices,
+        output_head_policy: req.output_head_policy,
         head_device,
+        head_weight_quant: desc.head.weight_quant.clone(),
+        planned_head_weight_bytes,
+        planned_head_norm_bytes,
+        planned_head_workspace_bytes,
         planned_budget: budget,
         planned_weight_bytes: weight_bytes,
         planned_logical_weight_bytes: logical_weight_bytes,
@@ -393,6 +444,7 @@ pub fn evaluate_prefix_placement(
         artificial_budget_bytes: req.artificial_budget_bytes,
         activation_handoff_bytes_per_token: 0,
         fallback_reason: None,
+        head_fallback_reason: None,
     };
     let transitions = plan.device_transitions();
     plan.activation_handoff_bytes_per_token = transitions * desc.n_embd * std::mem::size_of::<f32>();
@@ -434,9 +486,20 @@ pub fn plan_layer_placement(
         uma: true,
         arena_packing: false,
         supports_layer_kernels: false,
+        supports_head_kernels: false,
+        supports_gpu_argmax: false,
     };
 
-    if req.force_cpu || req.manual_gpu_layers == Some(0) {
+    ensure!(
+        !(req.force_cpu && req.output_head_policy == OutputHeadPolicy::Gpu),
+        "conflicting placement configuration: --layer-placement cpu cannot be combined with --output-head gpu (use --layer-placement mixed --gpu-layers 0 --output-head gpu)"
+    );
+    ensure!(
+        !(req.require_full_gpu && req.output_head_policy == OutputHeadPolicy::Cpu),
+        "conflicting placement configuration: --layer-placement gpu requires GPU head when --output-head cpu is forbidden"
+    );
+
+    if req.force_cpu || (req.manual_gpu_layers == Some(0) && req.output_head_policy != OutputHeadPolicy::Gpu) {
         let d = dev.unwrap_or(&cpu_fallback_dev);
         let mut plan = evaluate_prefix_placement(desc, d, req, 0, false)?;
         if req.force_cpu {
@@ -445,10 +508,13 @@ pub fn plan_layer_placement(
         return Ok(plan);
     }
 
+    let head_mandatory_gpu = req.output_head_policy == OutputHeadPolicy::Gpu;
+    let head_forced_cpu = req.output_head_policy == OutputHeadPolicy::Cpu;
+
     let Some(dev) = dev else {
         ensure!(
-            !req.require_full_gpu && !req.strict_manual,
-            "GPU placement requested, but no GPU backend is open"
+            !req.require_full_gpu && !req.strict_manual && !head_mandatory_gpu,
+            "GPU placement or --output-head gpu requested, but no GPU backend is open"
         );
         let mut plan = evaluate_prefix_placement(desc, &cpu_fallback_dev, req, 0, false)?;
         plan.fallback_reason = Some("no GPU backend available".to_string());
@@ -457,7 +523,7 @@ pub fn plan_layer_placement(
 
     if req.reject_software_adapter && dev.is_software_adapter() {
         ensure!(
-            !req.require_full_gpu && !req.strict_manual,
+            !req.require_full_gpu && !req.strict_manual && !head_mandatory_gpu,
             "refusing required GPU placement on software Vulkan adapter '{}'",
             dev.device_name
         );
@@ -467,6 +533,73 @@ pub fn plan_layer_placement(
             dev.device_name
         ));
         return Ok(plan);
+    }
+
+    let cap_layers = req.manual_gpu_layers.unwrap_or(desc.n_layer);
+
+    // === Mandatory GPU output head (`--output-head gpu`) ===
+    // Reserve sufficient GPU memory for the output head FIRST, then fit as many transformer layers
+    // as permitted by `cap_layers` and remaining budget. Never silently fall back to CPU head.
+    if head_mandatory_gpu {
+        ensure!(
+            dev.supports_head_kernels,
+            "backend '{}' ({}) lacks required GPU output-head kernels for '{}'",
+            dev.backend_name,
+            dev.device_name,
+            desc.arch
+        );
+        ensure!(
+            desc.head.support.allows_gpu(),
+            "model '{}' output head does not support GPU execution",
+            desc.arch
+        );
+        if cap_layers == 0 {
+            return evaluate_prefix_placement(desc, dev, req, 0, true);
+        }
+        if !dev.supports_layer_kernels {
+            ensure!(
+                !req.require_full_gpu && !req.strict_manual,
+                "backend '{}' ({}) lacks required layer kernels for '{}' ({cap_layers} GPU layers requested)",
+                dev.backend_name,
+                dev.device_name,
+                desc.arch
+            );
+            let mut plan = evaluate_prefix_placement(desc, dev, req, 0, true)?;
+            plan.fallback_reason = Some(format!(
+                "backend '{}' lacks full-layer GPU kernels for '{}'; running CPU layers with GPU output head",
+                dev.backend_name, desc.arch
+            ));
+            return Ok(plan);
+        }
+        if req.require_full_gpu {
+            return evaluate_prefix_placement(desc, dev, req, desc.n_layer, true);
+        }
+        if req.strict_manual
+            && let Some(target) = req.manual_gpu_layers
+        {
+            return evaluate_prefix_placement(desc, dev, req, target, true);
+        }
+        let mut last_err = None;
+        for k in (0..=cap_layers).rev() {
+            match evaluate_prefix_placement(desc, dev, req, k, true) {
+                Ok(mut plan) => {
+                    if k < cap_layers {
+                        plan.fallback_reason = Some(format!(
+                            "clamped GPU layers from {cap_layers} to {k} while preserving mandatory GPU output head"
+                        ));
+                    }
+                    return Ok(plan);
+                }
+                Err(e) => {
+                    if last_err.is_none() {
+                        last_err = Some(e);
+                    }
+                }
+            }
+        }
+        return Err(last_err.unwrap_or_else(|| {
+            anyhow::anyhow!("mandatory --output-head gpu does not fit within GPU memory budget")
+        }));
     }
 
     if !dev.supports_layer_kernels {
@@ -485,10 +618,9 @@ pub fn plan_layer_placement(
         return Ok(plan);
     }
 
-    let cap_layers = req.manual_gpu_layers.unwrap_or(desc.n_layer);
-
-    // 1. Try FullGpu (all layers + GPU head, 0 device transitions) whenever cap_layers == n_layer.
-    if cap_layers == desc.n_layer && desc.head.support.allows_gpu() {
+    // 1. Try FullGpu (all layers + GPU head, 0 device transitions) whenever cap_layers == n_layer
+    //    and CPU head was not explicitly forced.
+    if !head_forced_cpu && cap_layers == desc.n_layer && desc.head.support.allows_gpu() && dev.supports_head_kernels {
         match evaluate_prefix_placement(desc, dev, req, desc.n_layer, true) {
             Ok(plan) => return Ok(plan),
             Err(e) if req.require_full_gpu => return Err(e),
@@ -498,12 +630,11 @@ pub fn plan_layer_placement(
         anyhow::bail!(
             "full GPU residency required, but manual_gpu_layers={:?} or head GPU support={} prevents it",
             req.manual_gpu_layers,
-            desc.head.support.allows_gpu()
+            desc.head.support.allows_gpu() && dev.supports_head_kernels
         );
     }
 
-    // 2. If manual_gpu_layers is strict, evaluate that exact prefix (with CPU head when < n_layer,
-    //    or CPU head fallback when == n_layer and GPU head did not fit).
+    // 2. If manual_gpu_layers is strict, evaluate that exact prefix with CPU head.
     if req.strict_manual
         && let Some(target) = req.manual_gpu_layers
     {
@@ -594,6 +725,10 @@ mod tests {
                     layer_weight_bytes,
                     false,
                 )],
+                weight_quant: "F32".to_string(),
+                norm_device_bytes: 512,
+                hidden_input_bytes: 512,
+                argmax_bytes: 256,
                 aux_device_bytes: 0,
                 logits_scratch_bytes: 1 << 20,
                 support: DeviceSupport::CpuAndGpu,
@@ -618,6 +753,8 @@ mod tests {
             uma,
             arena_packing: false,
             supports_layer_kernels: true,
+            supports_head_kernels: true,
+            supports_gpu_argmax: true,
         }
     }
 
@@ -686,5 +823,66 @@ mod tests {
         assert_eq!(plan_hw.gpu_layers, 2);
         assert!(plan_hw.head_device.is_gpu());
         assert_eq!(plan_hw.planned_weight_bytes, 32 << 20);
+    }
+
+    #[test]
+    fn independent_output_head_policies_and_head_only_capability() {
+        let desc = make_synthetic_desc(4, 16 << 20, false);
+        let dev = make_dev(256 << 20, "Intel(R) Iris(R) Xe Graphics", false);
+
+        // 1. Conflicting --layer-placement cpu + --output-head gpu must fail explicitly.
+        let mut conflict = PlacementRequest::adaptive_default();
+        conflict.force_cpu = true;
+        conflict.output_head_policy = OutputHeadPolicy::Gpu;
+        assert!(plan_layer_placement(&desc, Some(&dev), &conflict).is_err());
+
+        // 2. 0 GPU layers + GPU output head: valid MixedCpuGpu with 0 KV and 1 device transition.
+        let mut head_only = PlacementRequest::adaptive_default();
+        head_only.manual_gpu_layers = Some(0);
+        head_only.output_head_policy = OutputHeadPolicy::Gpu;
+        let p0g = plan_layer_placement(&desc, Some(&dev), &head_only).unwrap();
+        assert_eq!(p0g.gpu_layers, 0);
+        assert_eq!(p0g.cpu_layers, 4);
+        assert!(p0g.head_device.is_gpu());
+        assert_eq!(p0g.mode, ExecutionMode::MixedCpuGpu);
+        assert_eq!(p0g.planned_kv_device_bytes, 0);
+        assert_eq!(p0g.device_transitions(), 1);
+
+        // 3. Backend with head kernels ONLY (`supports_layer_kernels = false`) must still allow (0, GPU).
+        let mut head_only_dev = dev.clone();
+        head_only_dev.supports_layer_kernels = false;
+        head_only_dev.supports_head_kernels = true;
+        let mut adapt_gpu_head = PlacementRequest::adaptive_default();
+        adapt_gpu_head.output_head_policy = OutputHeadPolicy::Gpu;
+        let p_cap = plan_layer_placement(&desc, Some(&head_only_dev), &adapt_gpu_head).unwrap();
+        assert_eq!(p_cap.gpu_layers, 0);
+        assert!(p_cap.head_device.is_gpu());
+
+        // 4. All GPU layers + forced CPU head: MixedCpuGpu with 1 transition.
+        let mut all_cpu_head = PlacementRequest::adaptive_default();
+        all_cpu_head.manual_gpu_layers = Some(4);
+        all_cpu_head.strict_manual = true;
+        all_cpu_head.output_head_policy = OutputHeadPolicy::Cpu;
+        let p4c = plan_layer_placement(&desc, Some(&dev), &all_cpu_head).unwrap();
+        assert_eq!(p4c.gpu_layers, 4);
+        assert!(!p4c.head_device.is_gpu());
+        assert_eq!(p4c.mode, ExecutionMode::MixedCpuGpu);
+        assert_eq!(p4c.device_transitions(), 1);
+
+        // 5. Partial GPU layers + GPU head: 2 transitions (GPU->CPU and CPU->GPU).
+        let mut part_gpu_head = PlacementRequest::adaptive_default();
+        part_gpu_head.manual_gpu_layers = Some(2);
+        part_gpu_head.strict_manual = true;
+        part_gpu_head.output_head_policy = OutputHeadPolicy::Gpu;
+        let p2g = plan_layer_placement(&desc, Some(&dev), &part_gpu_head).unwrap();
+        assert_eq!(p2g.gpu_layers, 2);
+        assert!(p2g.head_device.is_gpu());
+        assert_eq!(p2g.device_transitions(), 2);
+
+        // 6. Mandatory GPU head reserves head first; fails closed when budget < head requirement.
+        let mut tight_gpu_head = PlacementRequest::adaptive_default();
+        tight_gpu_head.output_head_policy = OutputHeadPolicy::Gpu;
+        tight_gpu_head.artificial_budget_bytes = Some(10 << 20); // head needs >17 MiB
+        assert!(plan_layer_placement(&desc, Some(&dev), &tight_gpu_head).is_err());
     }
 }
