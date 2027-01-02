@@ -1,0 +1,42 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// An MTP head's guess from its `n` logits: o[0] the greatest one's index (the first on ties, as ops::argmax), o[1] its probability (softmax,
+// float bits; what lies 30 or more below the best adds nothing to the sum that its rounding keeps).
+// STEP 0: grid = PARTS; the best of each workgroup's share into `part`. STEP 1: grid = PARTS; each share's sum of exp(x - best) behind
+// those. STEP 2: grid = 1; the result.
+layout(constant_id = 1) const uint STEP = 0;
+const uint PARTS = 64;
+layout(push_constant) uniform P { F32 x; U32 part; U32 o; uint n; } p;
+const float NONE = -1.0 / 0.0;
+shared float sv[8];
+shared uint si[8];
+void take(inout float b, inout uint bi, float v, uint vi) { if (v > b || (v == b && vi < bi)) { b = v; bi = vi; } }
+void reduce(inout float b, inout uint bi) { for (uint o = 16; o > 0; o >>= 1) take(b, bi, subgroupShuffleXor(b, o), subgroupShuffleXor(bi, o)); }
+void main() {
+    uint t = gl_LocalInvocationID.x, g = gl_WorkGroupID.x;
+    if (STEP == 1) {
+        float b = NONE, s = 0.0;
+        for (uint i = t; i < PARTS; i += 256) b = uintBitsToFloat(p.part.v[2 * i]);
+        b = warp_max(b);
+        if (LANE == 0) sv[WARP] = b;
+        barrier();
+        b = NONE;
+        [[unroll]] for (uint w = 0; w < 8; w++) b = max(b, sv[w]);
+        for (uint i = g * 256 + t; i < p.n; i += 256 * PARTS) { float v = p.x.v[i]; if (v > b - 30.0) s += exp(v - b); }
+        s = block_sum(s);
+        if (t == 0) p.part.v[2 * PARTS + g] = floatBitsToUint(s);
+        return;
+    }
+    float b = NONE;
+    uint bi = p.n;
+    if (STEP == 0) { for (uint i = g * 256 + t; i < p.n; i += 256 * PARTS) { float v = p.x.v[i]; if (v > b || bi == p.n) { b = v; bi = i; } } }
+    else if (t < PARTS) { b = uintBitsToFloat(p.part.v[2 * t]); bi = p.part.v[2 * t + 1]; }
+    reduce(b, bi);
+    if (LANE == 0) { sv[WARP] = b; si[WARP] = bi; }
+    barrier();
+    [[unroll]] for (uint w = 0; w < 8; w++) take(b, bi, sv[w], si[w]);
+    if (STEP == 0) { if (t == 0) { p.part.v[2 * g] = floatBitsToUint(b); p.part.v[2 * g + 1] = bi; } return; }
+    float s = block_sum(t < PARTS ? uintBitsToFloat(p.part.v[2 * PARTS + t]) : 0.0);
+    if (t == 0) { p.o.v[0] = bi; p.o.v[1] = floatBitsToUint(1.0 / s); }
+}

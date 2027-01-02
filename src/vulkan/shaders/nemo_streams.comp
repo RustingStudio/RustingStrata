@@ -1,0 +1,51 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// What lies between two blocks of a NemoChonk decode token (or of a few, a workgroup each), in one launch with the bits of the kernels it stands for: u += add (`add`), the
+// block output of nemo_write, x'[o] = sum_i mix[o * 3 + i] x[i] + wr[o] u, on the three streams in place, and from these values, not
+// read back, nemo_read's inputs of the next block or, before one with experts, of two (READS): o = rms_norm(w . x') * norm.
+// Each invocation issues all its loads before it uses the first one, as nemo_read.
+layout(constant_id = 1) const uint N = 3072;
+layout(constant_id = 2) const uint READS = 1;
+layout(constant_id = 3) const uint ADD = 0;
+const uint R = (N + 255) / 256;
+const bool FULL = N % 256 == 0;
+layout(push_constant) uniform P { F32 x; F32 mix; F32 wr; F32 u; F32 add; F32 w[2]; F32 norm[2]; F32 o[2]; uint n; float eps; uint os[2]; } p;  // os: floats from one token's input to the next
+shared float part[2][NWARPS];
+void main() {
+    uint t = gl_LocalInvocationID.x, tok = gl_WorkGroupID.y, xb = tok * 3 * N, ub = tok * N;
+    float x[3][R], u[R], v[R], g[2][R], m[9], wr[3], w[2][3], a[2][R];
+    [[unroll]] for (uint i = 0; i < 9; i++) m[i] = p.mix.v[i];
+    [[unroll]] for (uint i = 0; i < 3; i++) { wr[i] = p.wr.v[i]; [[unroll]] for (uint k = 0; k < READS; k++) w[k][i] = p.w[k].v[i]; }
+    [[unroll]] for (uint r = 0; r < R; r++) {
+        uint i = FULL ? t + 256 * r : min(t + 256 * r, N - 1);
+        [[unroll]] for (uint s = 0; s < 3; s++) x[s][r] = p.x.v[xb + s * N + i];
+        u[r] = p.u.v[ub + i];
+        if (ADD != 0) v[r] = p.add.v[ub + i];
+        [[unroll]] for (uint k = 0; k < READS; k++) g[k][r] = p.norm[k].v[i];
+    }
+    [[unroll]] for (uint r = 0; r < R; r++) {
+        bool in_ = FULL || t + 256 * r < N;
+        precise float ur = ADD != 0 ? u[r] + v[r] : u[r];
+        float y[3];
+        [[unroll]] for (uint o = 0; o < 3; o++) {
+            float q = m[o * 3] * x[0][r] + m[o * 3 + 1] * x[1][r] + m[o * 3 + 2] * x[2][r];
+            y[o] = q + wr[o] * ur;
+        }
+        [[unroll]] for (uint o = 0; o < 3; o++) { x[o][r] = y[o]; if (in_) p.x.v[xb + o * N + t + 256 * r] = y[o]; }
+    }
+    [[unroll]] for (uint k = 0; k < READS; k++) {
+        float s = uintBitsToFloat(p.n >> 31);  // 0, but not to the compiler (nemo_read)
+        [[unroll]] for (uint r = 0; r < R; r++) {
+            a[k][r] = w[k][0] * x[0][r] + w[k][1] * x[1][r] + w[k][2] * x[2][r];
+            if (FULL || t + 256 * r < N) s += a[k][r] * a[k][r];
+        }
+        s = warp_sum(s);
+        if (LANE == 0) part[k][WARP] = s;
+    }
+    barrier();
+    [[unroll]] for (uint k = 0; k < READS; k++) {
+        float inv = fdiv(1.0, sqrt_(warp_sum(LANE < NWARPS ? part[k][LANE] : 0.0) / float(p.n) + p.eps));
+        [[unroll]] for (uint r = 0; r < R; r++) if (FULL || t + 256 * r < N) p.o[k].v[tok * p.os[k] + t + 256 * r] = a[k][r] * inv * g[k][r];
+    }
+}

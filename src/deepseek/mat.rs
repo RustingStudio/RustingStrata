@@ -199,9 +199,13 @@ pub(crate) mod dev {
         pub fn truncate(&mut self, n: usize) { self.rows = self.rows.min(n); }
     }
 
+    /// Ops the caller of a block queues beside its step `i`, in the step's barrier-free batch: neither reads what the other writes.
+    pub type Beside<'a> = &'a dyn Fn(&Dev, usize) -> Option<()>;
     /// Buffers of one NemoChonk recurrent layer on the first GPU (see `Dev::nemo_gdp_new`). `snap`: a copy of the conv
     /// state and the state, for a pair of tokens whose second may be taken back (`nemo_gdp_dev`).
-    pub struct NemoGdp { conv_w: Buf, a: Buf, dtb: Buf, norm: Buf, conv: Buf, state: Buf, work: Buf, snap: Option<(Buf, Buf)> }
+    pub struct NemoGdp { conv_w: Buf, a: Buf, dtb: Buf, norm: Buf, conv: Buf, state: Buf, work: Buf, snap: Option<(Buf, Buf)>,
+        /// Where the state is: 0 in `conv` and `state`, else in copy `from - 1` of `snap`; and where the last step read it.
+        from: std::sync::atomic::AtomicUsize, was: std::sync::atomic::AtomicUsize }
     #[derive(Default)]
     pub struct Dev {
         pub(crate) parts: Vec<Part>,
@@ -245,10 +249,13 @@ pub(crate) mod dev {
         gdn: std::collections::HashMap<usize, Buf>,
         /// Use counts of expert matrices that missed, keyed like `ex` and halved with the slots' counts (see `admit`).
         seen: std::collections::HashMap<usize, f32>,
-        /// Device-route cache policy after Basalt's Mistral5 tier (`ExpertTier`): lookups per expert matrix (capped
-        /// at 15; every lookup counts, hits too) with the tick of the last lookup, miss counts that earn a slot at 2
-        /// (then start over), and the token count driving their halving (lookup counts 256, miss counts 128 tokens).
-        looks: KeyMap<(u16, u64)>,
+        /// Device-route cache policy after Basalt's Mistral5 tier (`ExpertTier`): lookups per expert matrix (every lookup counts, hits and
+        /// a prompt's too) with the tick of the last lookup.
+        looks: KeyMap<(f64, u64)>,
+        /// What a pick counts now: it grows instead of the counts before it shrinking (`note_device_picks`). Stays 1 where
+        /// the cache does not follow the text (`follows_text`).
+        look: f64,
+        /// HIP: miss counts that earn a slot at 2 and then start over (`miss_earns_slot`), halved every 128 tokens.
         miss_n: KeyMap<u16>,
         dev_tick: u64,
         dev_tok0: u64,
@@ -259,11 +266,16 @@ pub(crate) mod dev {
         /// by `restore`. While some are lent, a miss takes no free room.
         lent: Vec<(u32, usize, GpuTensor, u64, f32)>,
         lending: bool,
+        /// The arena could not take all its room back yet: some of what this process freed was still to come (`tier_grow`).
+        tier_short: bool,
         /// The first GPU's free bytes and heap usage when it was opened (`room_left`).
         free0: usize,
         used0: usize,
-        /// Absolute ceiling for the first GPU's weight budget (`STRATA_DS_GPU_EXPERTS`): what the expert arena is sized to.
+        /// Absolute ceiling for the first GPU's weight budget (`STRATA_DS_GPU_EXPERTS`).
         cache_limit: usize,
+        /// The weight budget was set by hand (`STRATA_DS_GPU_EXPERTS`, `STRATA_DS_GPU_FRACTION`): `cache_limit` then binds the
+        /// arena of a card whose prompts borrow it, which else takes all the room there is.
+        by_hand: bool,
         /// Host pages registered with the first GPU (`HostPins`).
         pub(in crate::deepseek) pins: crate::deepseek::host_pins::PinTable,
         /// Allocation-time `Part.bytes` charge for each non-arena `Part.ts` slot id `(d << SHIFT) | at`.
@@ -318,12 +330,17 @@ pub(crate) mod dev {
     /// lock poisoned by a panic is taken too.
     pub(in crate::deepseek) fn lock_as_is() -> std::sync::MutexGuard<'static, Dev> { DEV.lock().unwrap_or_else(|e| e.into_inner()) }
 
+    static KEY_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(4);
+    /// `Backend::idx_key_bytes` of the first GPU, without its lock.
+    pub fn idx_key_bytes() -> usize { KEY_BYTES.load(std::sync::atomic::Ordering::Relaxed) }
+
     /// DeepSeek knows the size of its layer matrices before the first upload.
     pub(in crate::deepseek) fn init(layer_bytes: Option<&[usize]>) -> Option<&'static Mutex<Dev>> {
         let mut on = OPEN.lock().unwrap();
         if on.is_none() {
             let d = open(layer_bytes);
             *on = Some(d.is_some());
+            if let Some(p) = d.as_ref().and_then(|d| d.parts.first()) { KEY_BYTES.store(p.be.idx_key_bytes(), std::sync::atomic::Ordering::Relaxed); }
             *DEV.lock().unwrap() = d.unwrap_or_default();
         }
         on.unwrap().then(|| &*DEV)
@@ -466,9 +483,12 @@ pub(crate) mod dev {
     /// search does not rescan the resident list for every candidate.
     #[derive(Default)]
     pub struct TierVictims { shapes: Vec<((u32, usize, usize), TierList)>, tick: u64, len: usize, built: bool }
-    /// Positions of one shape sorted by `(lookups << 96) | (tick << 32) | position`, taken from the front.
+    /// Positions of one shape sorted by `(lookups << 64) | (tick << 24) | position` (the lookups as the bits of a positive f64, which
+    /// sort as it does), taken from the front.
     #[derive(Default)]
     struct TierList { rows: Vec<u128>, at: usize }
+    /// The lookups a missed expert must have over the one that leaves for it (`Dev::admit_basalt`).
+    const LEAD: f64 = 3.0;
     /// Multiply-only hasher for the `usize` keys of the tier policy's lookup maps (the victim index looks up every
     /// resident matrix once a token; SipHash made that scan the largest part of the admission).
     #[derive(Default)]
@@ -783,7 +803,8 @@ pub(crate) mod dev {
                 total -= p.budget;
             }
         }
-        Some(Dev { parts, deepseek: layer_bytes.is_some(), free0: free.first().copied().unwrap_or(0), used0, cache_limit, ..Default::default() })
+        Some(Dev { parts, deepseek: layer_bytes.is_some(), free0: free.first().copied().unwrap_or(0), used0, cache_limit,
+            by_hand: gb.is_some() || std::env::var_os("STRATA_DS_GPU_FRACTION").is_some(), ..Default::default() })
     }
     /// One buffer for sections of these byte sizes, and the offset of each (a multiple of 16): the part's scratch,
     /// grown when short. Not zeroed: every caller uploads a section or has a kernel write all of it before reading.
@@ -835,16 +856,18 @@ pub(crate) mod dev {
         }
         /// Bind portions at the range's end while the card has room for them beside `leave` bytes. The room is this
         /// process's count, which sees a free at once, and the kernel driver's, which sees it a moment later: where only
-        /// the second lacks it, it is waited for (`FREE_SETTLE` in all).
-        fn grow(&mut self, be: &dyn Backend, leave: usize) {
+        /// the second lacks it, `wait` waits for what this process freed itself (`Count::settled`).
+        fn grow(&mut self, be: &dyn Backend, leave: usize, wait: bool) {
+            let t = std::time::Instant::now();
             let r = self.range.clone();
             let (free0, used0, keep) = (self.free0, self.used0, self.keep);
             let (from, done) = crate::gpu_arena::grow_portions(
                 &*r,
-                be,
-                |b| b.mem_used().map_or(usize::MAX, |u| Dev::room_from_usage(free0, used0, u, keep)),
+                || be.mem_used().map_or(usize::MAX, |u| Dev::room_from_usage(free0, used0, u, keep)),
+                &crate::gpu_arena::Count { free: || be.free_now(), returning: || rows::returning(be, t) },
                 leave,
                 keep,
+                wait,
             );
             if let Err(e) = done { crate::detail!("expert cache: the arena stays at {} MiB: {e:#}", r.bound() >> 20); }
             if r.bound() > from { self.give(r.addr() + from as u64, r.bound() - from); }
@@ -1183,9 +1206,8 @@ pub(crate) mod dev {
             Some((now, self.tensor(id).ptr))
         }
         /// Give the expert cache of a single Vulkan or HIP card its arena (`SlotArena`) for slots of `unit` bytes, when it
-        /// has none yet: as large as the cache may get (the requested weight budget less what the budget already
-        /// counts; where prompts borrow nothing, the budget that leaves the reserve of their buffers), less what must stay
-        /// free for the session's rows. The budget becomes what the arena holds. False
+        /// has none yet: an address range as large as the cache may get (`arena_limit`), bound as far as the card has room
+        /// (on Vulkan beside a decode step's buffers). The budget becomes what the arena holds. False
         /// where the cache keeps one buffer per matrix (another backend, more than one GPU, no room, no memory in
         /// portions, `Backend::portions`); prompts borrow nothing from it then.
         pub fn tier_open(&mut self, unit: usize) -> bool {
@@ -1194,13 +1216,14 @@ pub(crate) mod dev {
             self.reclaim();
             let unit = unit.next_multiple_of(SLOT_ALIGN);
             let keep = self.room_kept();
-            let want = self.arena_limit(TIER_LENDS.load(std::sync::atomic::Ordering::Relaxed)).saturating_sub(self.parts[0].bytes).min(self.room_left().saturating_sub(5 << 29)) / unit * unit;
+            let want = self.arena_limit(TIER_LENDS.load(std::sync::atomic::Ordering::Relaxed)) / unit * unit;
             if want < unit { return false; }
             let be = &*self.parts[0].be;
             let range = be.portions(want, PORTION, false).unwrap_or_else(|e| { crate::detail!("expert cache: no address range: {e:#}"); None });
             let Some(range) = range else { return false };
+            let leave = if self.follows_text() { DECODE_ROOM } else { 0 };
             let mut a = SlotArena::new(range, self.free0, self.used0, keep);
-            a.grow(be, 0);
+            a.grow(be, leave, true);
             if a.free_bytes() < unit { return false; }
             crate::detail!("expert cache: an arena of {} MiB in portions of {} MiB, {} MiB bound, for slots of {} KiB", want >> 20, PORTION >> 20, a.free_bytes() >> 20, unit >> 10);
             let p = &mut self.parts[0];
@@ -1214,17 +1237,44 @@ pub(crate) mod dev {
         pub fn tier_portion(&self) -> usize { tier().map_or(0, |t| t.lock().unwrap_or_else(|e| e.into_inner()).range.portion()) }
         /// Give up to `want` bytes of free portions at the arena's end back to the driver (`SlotArena::give_back`).
         pub fn tier_give_back(&mut self, want: usize) -> usize { tier().map_or(0, |t| t.lock().unwrap_or_else(|e| e.into_inner()).give_back(want)) }
-        /// Bind what the arena gave back again, as far as the card has room beside a decode step's buffers.
-        fn tier_grow(&mut self) {
-            if let (Some(t), Some(p)) = (tier(), self.parts.first()) { t.lock().unwrap_or_else(|e| e.into_inner()).grow(&*p.be, DECODE_ROOM); }
-        }
-        /// `tier_grow` where the card has the room now, without a wait for memory that other programs still hold; nothing while a
-        /// prompt borrows, whose buffers take that room.
+        /// Whether the expert cache of the device route follows the text and fills the card: a prompt's lookups count, the
+        /// counts fade within some hundred tokens, and the arena takes all the room there is. HIP counts and sizes as its
+        /// device route was written: whole lookups halved every 256 tokens, a slot after two misses, within the budget.
+        pub fn follows_text(&self) -> bool { self.parts.first().is_none_or(|p| p.be.name() != "hip") }
+        /// At a prompt's start, the room that other programs gave back goes to the experts again. On HIP only where the
+        /// card has it now, without a wait for memory that they still hold.
         pub fn tier_regrow(&mut self) {
-            if tier().is_some() && !self.lending && self.lacks(DECODE_ROOM + self.tier_portion()) == (0, 0) { self.tier_grow(); }
+            if self.follows_text() || tier().is_some() && !self.lending && self.lacks(DECODE_ROOM + self.tier_portion()) == (0, 0) { self.tier_grow(false); }
+        }
+        /// Bind what the arena gave back again, as far as the card has room beside a decode step's buffers; nothing while a
+        /// prompt borrows, whose buffers take that room. Without `wait` it takes what is there; what this process freed and the
+        /// driver does not count yet comes with `tier_catch_up`. HIP has no account of that and always waits.
+        pub fn tier_grow(&mut self, wait: bool) {
+            if self.lending { return; }
+            let (Some(t), Some(p)) = (tier(), self.parts.first()) else { return };
+            let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
+            // Asked before: with nothing on its way the arena has all it can get now.
+            let more = p.be.returning() > 0;
+            t.grow(&*p.be, DECODE_ROOM, wait || p.be.name() == "hip");
+            self.tier_short = more && t.range.bound() < t.range.len();
+        }
+        /// Whether the arena still waits for room (`tier_catch_up`). It binds on the queue the kernels run on, so not behind a step that waits
+        /// for its token.
+        pub fn tier_late(&self) -> bool { self.tier_short }
+        /// Between two tokens: the room the driver has counted as free since the arena last grew.
+        pub fn tier_catch_up(&mut self) { if self.tier_short { self.tier_grow(false); } }
+        /// `slot_or_alloc`, once more with the room that has come since where the arena is full.
+        fn slot_or_grow(&mut self, n: usize) -> Option<Buf> {
+            slot_or_alloc(&*self.parts[0].be, n).ok().or_else(|| {
+                if !self.tier_short { return None; }
+                self.tier_grow(false);
+                slot_or_alloc(&*self.parts[0].be, n).ok()
+            })
         }
         /// A free slot of `n` bytes in the arena, the lowest.
         pub fn slot_alloc(&self, n: usize) -> Option<Buf> { tier_slot(&tier()?, n, None) }
+        /// The expert matrices that are lent and wait for `restore`.
+        pub fn lent_keys(&self) -> std::collections::HashSet<usize> { self.lent.iter().map(|l| l.1).collect() }
         /// Give the lent slots' VRAM back to the arena (`lend`); `restore` takes slots for them again.
         pub fn lent_free(&mut self) {
             for (_, _, t, _, _) in &mut self.lent {
@@ -1282,63 +1332,64 @@ pub(crate) mod dev {
             out
         }
         /// Put the lent slots back (`lend`): each expert matrix is copied in again from host memory, into a free slot, with its last use and use count. Then `fill` (file address,
-        /// bytes, type, rows, cols, scale of expert matrices, most wanted first) takes the budget's room that is left.
-        /// Returns the bytes copied in.
+        /// bytes, type, rows, cols, scale of expert matrices, most wanted first) takes the budget's room that is left; with `fill_first` it goes
+        /// before the lent ones, which take what it leaves.
+        /// The driver counts the prompt's memory as free while the first ones are copied; `wait` waits for all of it before, so
+        /// that the same experts come back each time. Returns the bytes copied in.
         /// SAFETY: every file address (lent or in `fill`) must still be mapped: the caller lends only matrices of a
         /// model that restores, or drops the lent slots (`forget_lent`), before it unmaps its file.
-        pub unsafe fn restore(&mut self, fill: &[(usize, usize, GgmlType, usize, usize, f32)]) -> usize {
+        pub unsafe fn restore(&mut self, fill: &[(usize, usize, GgmlType, usize, usize, f32)], wait: bool, fill_first: bool) -> usize {
             self.reclaim();
             self.lending = false;
             if self.parts.is_empty() { self.lent.clear(); return 0; }
             let _ = self.parts[0].be.sync();
-            self.tier_grow();
+            self.tier_grow(wait);
             let mut lent = std::mem::take(&mut self.lent);
-            let lent_bytes: usize = lent.iter().map(|x| x.2.bytes()).sum();
-            let mut left = self.parts[0].budget.saturating_sub(self.parts[0].bytes + lent_bytes);
-            if tier().is_some() {
-                // The prompt's K/V rows may hold some of the room the arena had: the experts used last come back
-                // first, and the fill takes what is left after them.
-                lent.sort_by(|a, b| b.3.cmp(&a.3));
-                left = left.min(self.tier_free().saturating_sub(lent_bytes));
-            }
-            let mut more = vec![];
-            for &x in fill {
-                if x.1 > left { break; }
-                if self.ex.contains_key(&x.0) || lent.iter().any(|l| l.1 == x.0) { continue; }
-                left -= x.1;
-                more.push(x);
-            }
+            // The prompt's K/V rows may hold some of the room the arena had: the experts used last come back
+            // first, and the fill takes what is left after them.
+            if tier().is_some() { lent.sort_by(|a, b| b.3.cmp(&a.3)); }
             // SAFETY: the caller keeps the file mapped (above).
             let slice = |k: usize, n: usize| unsafe { std::slice::from_raw_parts(k as *const u8, n) };
-            let ms: Vec<&[u8]> = lent.iter().map(|x| slice(x.1, x.2.bytes())).chain(more.iter().map(|x| slice(x.0, x.1))).collect();
-            let mut done = 0;
-            for (x, m) in lent.into_iter().zip(ms.iter()) {
-                let (i, k, t, now, uses) = x;
-                // `lent_free` gave its slot back.
-                let Ok(b) = slot_or_alloc(&*self.parts[0].be, m.len()) else { continue };
-                let t = GpuTensor::new(t.ty, t.rows, t.cols, b).with_scale(t.scale);
-                if self.parts[0].be.htod(m, t.buf(), 0).is_err() { continue; }
-                let p = &mut self.parts[0];
-                p.ts[(i & (1 << SHIFT) - 1) as usize] = t;
-                p.bytes += m.len();
-                self.slot_charges.insert(i, m.len());
-                self.ex.insert(k, self.exs.len());
-                self.exs.push((i, k, now, uses));
-                done += m.len();
+            // What comes in, in order: a lent expert (its place in `lent`) or another one of `fill`.
+            let at: std::collections::HashMap<usize, usize> = lent.iter().enumerate().map(|(i, l)| (l.1, i)).collect();
+            let mut lent: Vec<_> = lent.into_iter().map(Some).collect();
+            let wanted: Vec<_> = fill.iter().map(|x| at.get(&x.0).copied().ok_or(x)).collect();
+            let all = (0..lent.len()).map(Ok);
+            let order: Vec<_> = if fill_first { wanted.into_iter().chain(all).collect() } else { all.chain(wanted).collect() };
+            let (mut done, mut new, mut full) = (0, vec![], false);
+            for w in order {
+                let (k, n) = match w {
+                    Ok(i) => { let Some(l) = &lent[i] else { continue }; (l.1, l.2.bytes()) }
+                    Err(x) => (x.0, x.1),
+                };
+                if (fill_first || w.is_err()) && self.parts[0].bytes + n > self.parts[0].budget || w.is_err() && (full || self.ex.contains_key(&k)) { continue; }
+                // `lent_free` gave a lent expert's slot back.
+                let Some(b) = self.slot_or_grow(n) else { full |= w.is_err(); continue };
+                if self.parts[0].be.htod(slice(k, n), &b, 0).is_err() { full |= w.is_err(); continue; }
+                self.parts[0].bytes += n;
+                done += n;
+                match w {
+                    Ok(i) => {
+                        let (id, _, t, now, uses) = lent[i].take().unwrap();
+                        self.parts[0].ts[(id & (1 << SHIFT) - 1) as usize] = GpuTensor::new(t.ty, t.rows, t.cols, b).with_scale(t.scale);
+                        self.slot_charges.insert(id, n);
+                        self.ex.insert(k, self.exs.len());
+                        self.exs.push((id, k, now, uses));
+                    }
+                    Err(x) => new.push((k, n, GpuTensor::new(x.2, x.3, x.4, b).with_scale(x.5))),
+                }
             }
-            let n_lent = ms.len() - more.len();
-            for (x, m) in more.iter().zip(&ms[n_lent..]) {
-                let p = &self.parts[0];
-                let Ok(b) = slot_or_alloc(&*p.be, m.len()) else { break };
-                if p.be.htod(m, &b, 0).is_err() { break; }
-                let p = &mut self.parts[0];
-                p.ts.push(GpuTensor::new(x.2, x.3, x.4, b).with_scale(x.5));
-                p.bytes += m.len();
-                let id = p.ts.len() as u32 - 1;
-                self.slot_charges.insert(id, m.len());
-                self.ex.insert(x.0, self.exs.len());
-                self.exs.push((id, x.0, self.now, 0.0));
-                done += m.len();
+            // The others get the numbers of the lent ones that stay out: else every prompt would use up some.
+            let mut free = lent.into_iter().flatten().map(|l| l.0);
+            for (k, n, t) in new {
+                let ts = &mut self.parts[0].ts;
+                let id = match free.next() {
+                    Some(id) => { ts[(id & (1 << SHIFT) - 1) as usize] = t; id }
+                    None => { ts.push(t); ts.len() as u32 - 1 }
+                };
+                self.slot_charges.insert(id, n);
+                self.ex.insert(k, self.exs.len());
+                self.exs.push((id, k, self.now, 0.0));
             }
             let _ = self.parts[0].be.sync();
             if done > 0 { self.res_gen += 1; self.placed_lru = None; }
@@ -1364,9 +1415,22 @@ pub(crate) mod dev {
                 None => p.be.mem_info().map_or(0, |m| m.0.saturating_sub(keep)),
             }
         }
-        /// The weight bytes an arena may bring the first GPU to: where prompts borrow from it (`lends`) the reserve too,
-        /// else the budget, which leaves the reserve free.
-        fn arena_limit(&self, lends: bool) -> usize { if lends { self.cache_limit } else { self.parts[0].budget } }
+        /// The bytes of the largest arena. Where prompts borrow from it (`lends`) all the room of the card (`room_left`),
+        /// within a budget set by hand: the rows and buffers that need some of it later take it from the experts
+        /// (`make_room`, `lend`). Else what the budget has beside the weights, and 2.5 GiB of the room stay for the rows. On
+        /// HIP the budget, with the reserve where prompts borrow, and never those 2.5 GiB (`follows_text`).
+        fn arena_limit(&self, lends: bool) -> usize {
+            let (p, room) = (&self.parts[0], self.room_left());
+            if !self.follows_text() {
+                let limit = if lends { self.cache_limit } else { p.budget };
+                return limit.saturating_sub(p.bytes).min(room.saturating_sub(5 << 29));
+            }
+            match (lends, self.by_hand) {
+                (true, false) => room,
+                (true, true) => room.min(self.cache_limit.saturating_sub(p.bytes)),
+                (false, _) => room.saturating_sub(5 << 29).min(p.budget.saturating_sub(p.bytes)),
+            }
+        }
         /// Before the first weight is up, on a single card: raise the weight budget to `weights` bytes by at most `give` of
         /// the reserve, for plain weights that do not fit beside the whole of it.
         pub fn reserve_give(&mut self, weights: usize, give: usize) {
@@ -1448,7 +1512,7 @@ pub(crate) mod dev {
             if !self.lent.is_empty() { self.res_gen += 1; }
             self.lent.clear();
             self.lending = false;
-            self.tier_grow();
+            self.tier_grow(false);
         }
         /// Free the least recently used expert slots of GPU `d` (on the device route the least looked up, as its
         /// admission picks victims) until `bytes` are freed or none is left, for state
@@ -1464,7 +1528,7 @@ pub(crate) mod dev {
             // The device route counts its lookups in `looks` and leaves the slots' last use alone: there the order
             // is `tier_victims`', fewest lookups first, then the one looked up longest ago.
             let route = self.dev_tick > 0;
-            let mut blocks: std::collections::HashMap<(u64, usize), ((u16, u64, u64), Vec<usize>)> = chunks.iter().map(|&c| (c, ((0, 0, 0), vec![]))).collect();
+            let mut blocks: std::collections::HashMap<(u64, usize), ((u64, u64, u64), Vec<usize>)> = chunks.iter().map(|&c| (c, ((0, 0, 0), vec![]))).collect();
             let mut held = std::collections::HashSet::new();
             for e in self.exs.iter().filter(|e| gpu_of(e.0) == d) {
                 let t = self.tensor(e.0);
@@ -1473,7 +1537,7 @@ pub(crate) mod dev {
                     (t.ptr, charge)
                 });
                 if self.pinned.contains(&e.1) { held.insert(block); continue; }
-                let (lk, stamp) = if route { self.looks_of(e.1) } else { (0, 0) };
+                let (lk, stamp) = if route { let (l, s) = self.looks_of(e.1); (l.to_bits(), s) } else { (0, 0) };
                 let b = blocks.entry(block).or_default();
                 b.0 = b.0.max((lk, stamp, e.2));
                 b.1.push(e.1);
@@ -1743,34 +1807,66 @@ pub(crate) mod dev {
             self.admit_tracked(cands).map(|x| x.0)
         }
         /// Count one token's device-side picks (all of them, hits and misses; each pick's up and down matrix) and
-        /// advance the token count: the lookup counts halve every 256 tokens and the miss counts every 128, as
-        /// Basalt's Mistral5 tier does. Marks the tick the token started at, so this token's picks are not victims.
+        /// advance the token count: the lookup counts fade by a tenth every 8 tokens, so they follow the text within some 80 tokens
+        /// (Basalt's Mistral5 tier halves them every 256). Marks the tick the token started at, so this token's picks are not victims.
         pub fn note_device_picks(&mut self, picks: &[usize], tokens: u64) {
             let t0 = self.dev_tokens;
             self.dev_tokens = t0 + tokens;
-            if t0 / 256 != self.dev_tokens / 256 { for v in self.looks.values_mut() { v.0 >>= 1; } }
-            if t0 / 128 != self.dev_tokens / 128 { for v in self.miss_n.values_mut() { *v >>= 1; } }
+            let follows = self.follows_text();
+            if self.look == 0.0 { self.look = 1.0; }
+            if follows {
+                for _ in t0 / 8..self.dev_tokens / 8 { self.look /= 0.9; }
+                if self.look > 1e100 { for v in self.looks.values_mut() { v.0 /= self.look; } self.look = 1.0; }
+            } else {
+                if t0 / 256 != self.dev_tokens / 256 { for v in self.looks.values_mut() { v.0 = (v.0 / 2.0).floor(); } }
+                if t0 / 128 != self.dev_tokens / 128 { for v in self.miss_n.values_mut() { *v >>= 1; } }
+            }
             self.dev_tok0 = self.dev_tick;
             for &ptr in picks {
                 if ptr == 0 { continue; }
                 self.dev_tick += 1;
-                let e = self.looks.entry(ptr).or_insert((0, self.dev_tick));
-                if e.0 < 15 { e.0 += 1; }
+                let e = self.looks.entry(ptr).or_insert((0.0, self.dev_tick));
+                e.0 += self.look;
+                if !follows { e.0 = e.0.min(15.0); }
                 e.1 = self.dev_tick;
             }
         }
-        /// One CPU miss of the expert whose up matrix is at `ptr`: true when its miss count reaches the threshold (2,
+        /// Count what a prompt of `tokens` tokens chose, (matrix, how often), as if the device route had run them: the counts before it fade over
+        /// its length, and its own picks count what they would have come to, spread evenly over it. Those of `keep` stay what they are: of
+        /// experts the prompt had no say about.
+        pub fn note_prompt_picks(&mut self, picks: &[(usize, f32)], tokens: f32, keep: &[usize]) {
+            let left = 0.9f64.powf(tokens as f64 / 8.0);
+            let was = self.look.max(1.0);
+            if was / left < 1e100 {
+                self.look = was / left;
+                for k in keep { if let Some(v) = self.looks.get_mut(k) { v.0 /= left; } }
+            } else {
+                let kept: Vec<_> = keep.iter().filter_map(|k| Some((*k, self.looks.get(k)?.0 / was))).collect();
+                for v in self.looks.values_mut() { v.0 *= left / was; }
+                for (k, n) in kept { self.looks.get_mut(&k).unwrap().0 = n; }
+                self.look = 1.0;
+            }
+            // A pick every token adds up to 8 / (1 - 0.9).
+            let each = self.look * 80.0 * (1.0 - left) / tokens as f64;
+            for &(ptr, n) in picks {
+                self.dev_tick += 1;
+                let e = self.looks.entry(ptr).or_insert((0.0, 0));
+                e.0 += each * n as f64;
+                e.1 = self.dev_tick;
+            }
+        }
+        /// HIP: one CPU miss of the expert whose up matrix is at `ptr`: true when its miss count reaches the threshold (2,
         /// after which the count starts over), the condition that earns a VRAM slot.
         pub fn miss_earns_slot(&mut self, ptr: usize) -> bool {
             let c = self.miss_n.entry(ptr).or_insert(0);
             *c += 1;
             if *c >= 2 { *c = 0; true } else { false }
         }
-        fn looks_of(&self, key: usize) -> (u16, u64) { self.looks.get(&key).copied().unwrap_or((0, 0)) }
-        /// Basalt's Mistral5 admission for the device route: of the candidates whose miss count earned a slot
+        fn looks_of(&self, key: usize) -> (f64, u64) { self.looks.get(&key).copied().unwrap_or((0.0, 0)) }
+        /// Basalt's Mistral5 admission for the device route: of the candidates that may have a slot
         /// (`earn`), the one with the most lookups takes the slot of the same matrix shape whose expert has the fewest
         /// lookups (the one looked up longest ago on ties, and not picked in this token), when the candidate has at
-        /// least two more lookups than that victim (a victim with no lookups yet warms at once). Returns the candidate index and the evicted keys, as `admit_tracked`.
+        /// least `LEAD` lookups (HIP: two) more than that victim (one without any leaves at once). Returns the candidate index and the evicted keys, as `admit_tracked`.
         pub fn admit_basalt(&mut self, cands: &[[(&[u8], GgmlType, usize, usize, f32); 2]], earn: &[bool], victims: &mut TierVictims) -> Option<(usize, Vec<usize>)> {
             self.admit_basalt_mode(cands, earn, false, victims).map(|(i, e, _)| (i, e))
         }
@@ -1794,7 +1890,7 @@ pub(crate) mod dev {
                 if stamp > out.tick { continue; }
                 let t = self.tensor(e.0);
                 let shape = (t.ty as u32, t.rows, t.cols);
-                let key = ((lk as u128) << 96) | ((stamp as u128) << 32) | p as u128;
+                let key = ((lk.to_bits() as u128) << 64) | ((stamp as u128) << 24) | p as u128;
                 let i = match out.shapes.iter().position(|(s, _)| *s == shape) {
                     Some(i) => i,
                     None => { out.shapes.push((shape, TierList::default())); out.shapes.len() - 1 }
@@ -1808,7 +1904,7 @@ pub(crate) mod dev {
             let tick = self.dev_tok0;
             if !victims.built || victims.tick != tick || victims.len != self.exs.len() { self.tier_victims(victims); }
             let mut order: Vec<usize> = (0..cands.len()).filter(|&i| earn[i]).collect();
-            order.sort_by_key(|&i| std::cmp::Reverse(self.looks_of(cands[i][0].0.as_ptr() as usize).0));
+            order.sort_by(|&a, &b| self.looks_of(cands[b][0].0.as_ptr() as usize).0.total_cmp(&self.looks_of(cands[a][0].0.as_ptr() as usize).0));
             for i in order {
                 let cand_looks = self.looks_of(cands[i][0].0.as_ptr() as usize).0;
                 let mut chosen: Vec<(usize, &[u8], f32)> = vec![];
@@ -1819,11 +1915,11 @@ pub(crate) mod dev {
                 for &(data, ty, rows, cols, scale) in cands[i].iter() {
                     if self.ex.contains_key(&(data.as_ptr() as usize)) { continue; }
                     let shape = (ty as u32, rows, cols);
-                    let bound = cand_looks.saturating_sub(2);
+                    let bound = (cand_looks - if self.follows_text() { LEAD * self.look } else { 2.0 }).max(0.0);
                     let extra = take.iter().find(|(s, _)| *s == shape).map_or(0, |(_, n)| *n);
                     let Some(l) = victims.shapes.iter().find(|(s, _)| *s == shape).map(|(_, l)| l) else { ok = false; break; };
                     let Some(&entry) = l.rows.get(l.at + extra) else { ok = false; break; };
-                    let (lk, p) = ((entry >> 96) as u16, (entry as u32) as usize);
+                    let (lk, p) = (f64::from_bits((entry >> 64) as u64), entry as usize & 0xff_ffff);
                     let id = self.exs[p].0;
                     if lk > bound || data.len() > self.tensor(id).bytes() { ok = false; break; }
                     match take.iter_mut().find(|(s, _)| *s == shape) {
@@ -2937,23 +3033,35 @@ pub(crate) mod dev {
             self.small_f32_on(0, v)
         }
         /// Device copy of one NemoChonk recurrent layer's state and small weights (`nemo_gdp_step`), on the first GPU.
-        /// `conv_w` is `[channel][tap]`; `a`, `dtb` and `norm` are the layer's f32 vectors.
-        pub fn nemo_gdp_new(&self, conv_w: &[f32], a: &[f32], dtb: &[f32], norm: &[f32], conv_len: usize, state_len: usize, work_len: usize, snap: bool) -> Option<NemoGdp> {
+        /// `conv_w` is `[channel][tap]`; `a`, `dtb` and `norm` are the layer's f32 vectors. `snaps`: room for so many copies of the states.
+        pub fn nemo_gdp_new(&self, conv_w: &[f32], a: &[f32], dtb: &[f32], norm: &[f32], conv_len: usize, state_len: usize, work_len: usize, snaps: usize) -> Option<NemoGdp> {
             self.parts.first()?;
             let up = |v: &[f32]| self.small_f32(v);
             let zero = |n: usize| -> Option<Buf> { up(&vec![0f32; n]) };
-            let snap = if snap { Some((zero(conv_len)?, zero(state_len)?)) } else { None };
-            Some(NemoGdp { snap, conv_w: up(conv_w)?, a: up(a)?, dtb: up(dtb)?, norm: up(norm)?, conv: zero(conv_len)?, state: zero(state_len)?, work: zero(work_len)? })
+            let zeros = |n: usize| if 4 * n > 1 << 20 { dev::big_alloc(&*self.parts[0].be, 4 * n).ok() } else { zero(n) };
+            let snap = if snaps > 0 { Some((zeros(snaps * conv_len)?, zeros(snaps * state_len)?)) } else { None };
+            Some(NemoGdp { from: Default::default(), was: Default::default(), snap, conv_w: up(conv_w)?, a: up(a)?, dtb: up(dtb)?, norm: up(norm)?, conv: zero(conv_len)?, state: zero(state_len)?, work: zero(work_len)? })
+        }
+        /// The layer of `g` for a second sequence: states of its own (zero), the weights and the work space shared.
+        pub fn nemo_gdp_beside(&self, g: &NemoGdp) -> Option<NemoGdp> {
+            let be = &*self.parts.first()?.be;
+            let zero = |b: &Buf| self.small_f32(&vec![0f32; b.len() / 4]);
+            // Written before they are read.
+            let copies = |b: &Buf| if b.len() > 1 << 20 { dev::big_alloc(be, b.len()).ok() } else { zero(b) };
+            let snap = match &g.snap { Some((c, s)) => Some((copies(c)?, copies(s)?)), None => None };
+            Some(NemoGdp { from: Default::default(), was: Default::default(), snap, conv_w: g.conv_w.clone(), a: g.a.clone(), dtb: g.dtb.clone(), norm: g.norm.clone(), conv: zero(&g.conv)?, state: zero(&g.state)?, work: g.work.clone() })
         }
         /// Replace the device conv state and delta-net state of `g` (host values are authoritative after a CPU forward).
         pub fn nemo_gdp_set(&self, g: &NemoGdp, conv: &[f32], state: &[f32]) -> Option<()> {
             let p = self.parts.first()?;
+            g.from.store(0, std::sync::atomic::Ordering::Relaxed);
             p.be.put(conv, &g.conv, 0).ok()?;
             p.be.put(state, &g.state, 0).ok()
         }
         /// The device conv state and delta-net state of `g`.
         pub fn nemo_gdp_get(&self, g: &NemoGdp, conv_len: usize, state_len: usize) -> Option<(Vec<f32>, Vec<f32>)> {
             let p = self.parts.first()?;
+            self.nemo_gdp_settle(g)?;
             trip();
             Some((p.be.get(&g.conv, 0, conv_len).ok()?, p.be.get(&g.state, 0, state_len).ok()?))
         }
@@ -3080,11 +3188,24 @@ pub(crate) mod dev {
             drop(owned);
             Some(())
         }
-        /// Put the state of `g` back to its snapshot (queued, no round trip).
-        pub fn nemo_gdp_restore(&self, g: &NemoGdp) -> Option<()> {
+        /// The state of `g` is its copy `i` from here on: the next `nemo_gdp_token` reads it there, anything else brings it back first.
+        pub fn nemo_gdp_restore(&self, g: &NemoGdp, i: usize) -> Option<()> {
+            g.snap.as_ref()?;
+            g.from.store(i + 1, std::sync::atomic::Ordering::Relaxed);
+            Some(())
+        }
+        /// The last step's launches for `g` were skipped: the next ones read the state where those would have.
+        pub fn nemo_gdp_skipped(&self, g: &NemoGdp) { g.from.store(g.was.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed); }
+        /// The state of `g` where the other kernels read it (queued, no round trip).
+        fn nemo_gdp_settle(&self, g: &NemoGdp) -> Option<()> {
+            let at = g.from.swap(0, std::sync::atomic::Ordering::Relaxed);
+            // For `nemo_gdp_skipped`: a step that runs again must queue these copies again, and HIP, which leaves out what is still queued,
+            // counts on it.
+            g.was.store(at, std::sync::atomic::Ordering::Relaxed);
+            let Some(i) = at.checked_sub(1) else { return Some(()) };
             let (p, (c, s)) = (self.parts.first()?, g.snap.as_ref()?);
-            p.be.dtod(c, 0, &g.conv, 0, g.conv.len()).ok()?;
-            p.be.dtod(s, 0, &g.state, 0, g.state.len()).ok()
+            p.be.dtod(c, i * g.conv.len(), &g.conv, 0, g.conv.len()).ok()?;
+            p.be.dtod(s, i * g.state.len(), &g.state, 0, g.state.len()).ok()
         }
         /// `nt` tokens (1, or 2 with room in `g.work`) through a NemoChonk recurrent layer in one round trip:
         /// `nemo_gdp_dev` on the host rows `x`, read back.
@@ -3094,7 +3215,7 @@ pub(crate) mod dev {
             let yo = x.len() + nt * (2 * h * (dk + r * (dk + dv)) + h + r * h + 2 * h * dv);
             if (yo + nt * o.rows) * 4 > g.work.len() { return None; }
             p.be.put(x, &g.work, 0).ok()?;
-            self.nemo_gdp_dev(g, ms, o, g.work.addr(), g.work.addr() + 4 * yo as u64, x.len() / nt, nt, snap, scan && nt == 1, h, dk, dv, r, eps, conv_eps, dmin)?;
+            self.nemo_gdp_dev(g, None, ms, o, g.work.addr(), g.work.addr() + 4 * yo as u64, x.len() / nt, nt, snap, scan && nt == 1, h, dk, dv, r, eps, conv_eps, dmin, None)?;
             trip();
             p.be.get(&g.work, yo, nt * o.rows).ok()
         }
@@ -3104,10 +3225,13 @@ pub(crate) mod dev {
         /// into the rows at `y`. `snap` keeps a copy of the state after the first token (`nemo_gdp_restore`). `scan`: the prompt
         /// chunk's kernels where they take it, else token by token. Scratch is
         /// the part of `g.work` after its first `nt * n_in` floats. None unless all seven matrices are in VRAM on the
-        /// first GPU.
+        /// first GPU. `beside`: see `Beside`; its steps are 0 before the projections, 1 the projections, 2 the conv and all up to the read
+        /// (`nemo_gdp_token`) and 3 the output projection, or without that kernel 2 the conv and 3 its state. `with`: the second of the two
+        /// rows is a token of another sequence, whose states these are (`nemo_gdp_beside`).
         #[allow(clippy::too_many_arguments)]
-        pub fn nemo_gdp_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, nt: usize, snap: bool, scan: bool, h: usize, dk: usize, dv: usize, r: usize, eps: f32, conv_eps: f32, dmin: Option<f32>) -> Option<()> {
+        pub fn nemo_gdp_dev(&self, g: &NemoGdp, with: Option<&NemoGdp>, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, nt: usize, snap: bool, scan: bool, h: usize, dk: usize, dv: usize, r: usize, eps: f32, conv_eps: f32, dmin: Option<f32>, beside: Option<Beside>) -> Option<()> {
             let p = self.parts.first()?;
+            if with.is_some() && (nt != 2 || snap) { return None; }
             let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
             if all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
             let (owned, ts) = self.tensors(p, &[&all])?;
@@ -3118,16 +3242,57 @@ pub(crate) mod dev {
             // The prompt chunk's kernels at nt = 1 or 2: nemo_gdp runs one workgroup per head with a state row per invocation,
             // uncoalesced, and took ~165 us a layer; the scan spreads the rows over h * dv / 4 waves. Its records per token
             // and head go to the end of `g.work`, where `nemo_gdp_new`'s caller leaves them room.
-            let scan = scan && (nt == 1) != snap && matches!(p.be.name(), "vulkan" | "hip") && dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3;
+            let scan = scan && ((nt == 1) != snap || with.is_some()) && matches!(p.be.name(), "vulkan" | "hip") && dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3;
             if used + if scan { 16 * nt * h } else { 0 } > g.work.len() / 4 { return None; }
             let at = |i: usize| g.work.addr() + 4 * (nt * sizes[..i].iter().sum::<usize>()) as u64;
             let (qkv, mixed, al, be, gt, rd) = (at(1), at(2), at(3), at(4), at(5), at(6));
             let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
             let mv = |t: &GpuTensor, x: u64, xs: usize, y: u64, ys: usize| if nt == 1 { p.be.gemv(t, x, y) } else { p.be.gemvn(t, x, xs, y, ys, nt) };
             let six = || -> anyhow::Result<()> { for (t, (y, ys)) in ts.iter().zip(outs) { mv(t, x, n_in, y, ys)?; } Ok(()) };
-            if scan { p.be.batch(&mut || six()) } else { six() }.ok()?;
-            if scan {
-                p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
+            // Step `i` in one batch with the caller's ops for it, which are queued first.
+            let step = |i: usize, f: &dyn Fn() -> anyhow::Result<()>| p.be.batch(&mut || {
+                if let Some(b) = beside { b(self, i).ok_or_else(|| anyhow::anyhow!("ops beside step {i}"))?; }
+                f()
+            }).ok();
+            if beside.is_some() { step(0, &|| Ok(()))?; }
+            if scan || beside.is_some() { step(1, &six)?; } else { six().ok()?; }
+            if scan && p.be.nemo_gdp_token_ok(dk, dv, r) {
+                let snaps = if snap { let (c, s) = g.snap.as_ref()?; (c.addr(), s.addr()) } else { (0, 0) };
+                // Two sequences: a row each, with its own states.
+                let seqs: Vec<(&NemoGdp, (u64, u64))> = [Some(g), with].into_iter().flatten().map(|g| {
+                    let at = g.from.swap(0, std::sync::atomic::Ordering::Relaxed);
+                    g.was.store(at, std::sync::atomic::Ordering::Relaxed);
+                    (g, match (at, &g.snap) {
+                        (i, Some((c, s))) if i > 0 => (c.addr() + ((i - 1) * g.conv.len()) as u64, s.addr() + ((i - 1) * g.state.len()) as u64),
+                        _ => (g.conv.addr(), g.state.addr()),
+                    })
+                }).collect();
+                step(2, &|| {
+                    for (t, &(s, from)) in seqs.iter().enumerate() {
+                        let row = |a: u64, n: usize| a + 4 * (t * n) as u64;
+                        p.be.nemo_gdp_token(row(qkv, ch), s.conv.addr(), g.conv_w.addr(), row(al, h), row(be, r * h), row(gt, h * dv), g.dtb.addr(), g.a.addr(), g.norm.addr(), s.state.addr(), row(rd, h * dv), snaps, from, h, nt / seqs.len(), 1.0 / (dk as f32).sqrt(), eps, dmin)?;
+                    }
+                    Ok(())
+                })?;
+                step(3, &|| mv(&ts[6], rd, h * dv, y, o.rows))?;
+                drop(owned);
+                return Some(());
+            }
+            self.nemo_gdp_settle(g)?;
+            if let Some(g) = with { self.nemo_gdp_settle(g)?; }
+            if beside.is_some() && !scan { for i in 2..4 { step(i, &|| Ok(()))?; } }
+            let row = |a: u64, t: usize, n: usize| a + 4 * (t * n) as u64;
+            if let Some(g2) = with.filter(|_| scan) {
+                let two = [g, g2];
+                step(2, &|| { for (t, s) in two.iter().enumerate() { p.be.nemo_conv_chunk(row(qkv, t, ch), s.conv.addr(), g.conv_w.addr(), row(mixed, t, ch), ch, 1, h * (1 + r))?; } Ok(()) })?;
+                step(3, &|| { for (t, s) in two.iter().enumerate() { p.be.nemo_conv_state(row(qkv, t, ch), s.conv.addr(), ch, 1)?; } Ok(()) })?;
+                for (t, s) in two.iter().enumerate() {
+                    let rec = g.work.addr() + (g.work.len() / 4 - 16 * (nt - t) * h) as u64 * 4;
+                    p.be.nemo_gdp_ring(row(mixed, t, ch), row(al, t, h), row(be, t, r * h), row(gt, t, h * dv), g.dtb.addr(), g.a.addr(), g.norm.addr(), s.state.addr(), row(rd, t, h * dv), rec, 0,
+                        h, dk, dv, r, 1, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+                }
+            } else if scan {
+                step(2, &|| p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)))?;
                 // The states after the first token: the conv's from its old one, the delta net's from within the scan.
                 let mut mid = 0;
                 if snap {
@@ -3136,13 +3301,14 @@ pub(crate) mod dev {
                     p.be.nemo_conv_state(qkv, c.addr(), ch, 1).ok()?;
                     mid = s.addr();
                 }
-                p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
+                step(3, &|| p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt))?;
                 let rec = g.work.addr() + (g.work.len() / 4 - 16 * nt * h) as u64 * 4;
                 p.be.nemo_gdp_ring(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, rec, mid, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
             } else { for t in 0..nt {
-                let row = |a: u64, n: usize| a + 4 * (t * n) as u64;
-                p.be.conv_silu(row(qkv, ch), g.conv.addr(), g.conv_w.addr(), row(mixed, ch), ch, 4, 0, conv_eps).ok()?;
-                p.be.nemo_gdp(row(mixed, ch), row(al, h), row(be, r * h), row(gt, h * dv), g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), row(rd, h * dv), h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+                let row = |a: u64, n: usize| row(a, t, n);
+                let s = with.filter(|_| t == 1).unwrap_or(g);
+                p.be.conv_silu(row(qkv, ch), s.conv.addr(), g.conv_w.addr(), row(mixed, ch), ch, 4, 0, conv_eps).ok()?;
+                p.be.nemo_gdp(row(mixed, ch), row(al, h), row(be, r * h), row(gt, h * dv), g.dtb.addr(), g.a.addr(), g.norm.addr(), s.state.addr(), row(rd, h * dv), h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
                 if snap && t == 0 {
                     let (c, s) = g.snap.as_ref()?;
                     p.be.dtod(&g.conv, 0, c, 0, g.conv.len()).ok()?;
@@ -3161,6 +3327,7 @@ pub(crate) mod dev {
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_gdp_chunk(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: &[f32], nt: usize, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>) -> Option<Vec<f32>> {
             let p = self.parts.first()?;
+            self.nemo_gdp_settle(g)?;
             let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
             if nt == 0 || x.len() % nt != 0 || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
             let (owned, ts) = self.tensors(p, &[&all])?;
@@ -3224,7 +3391,10 @@ pub(crate) mod dev {
             let m = c.capacity * 256;
             be.put(&k[c.rows * 256..], &c.buf, c.rows * 256).ok()?;
             be.put(&v[c.rows * 256..], &c.buf, m + c.rows * 256).ok()?;
-            be.put(&ik[c.rows * 128..], &c.buf, 2 * m + c.rows * 128).ok()?;
+            if be.idx_key_bytes() == 2 {
+                let half: Vec<u16> = ik[c.rows * 128..].iter().map(|&x| half::f16::from_f32(x).to_bits()).collect();
+                be.put(&half, &c.buf, 4 * m + c.rows * 128).ok()?;
+            } else { be.put(&ik[c.rows * 128..], &c.buf, 2 * m + c.rows * 128).ok()?; }
             c.rows = n;
             let (tmp, off) = sections(p, &[4*q.len(), 4*iq.len(), 4*iw.len(), 4*nt*n, 4*nt*2048, 4*q.len()])?;
             let addr = |i: usize| tmp.addr() + off[i] as u64;
@@ -3243,6 +3413,7 @@ pub(crate) mod dev {
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_gdp_chunk_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, nt: usize, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>) -> Option<()> {
             let p = self.parts.first()?;
+            self.nemo_gdp_settle(g)?;
             let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
             if nt == 0 || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
             let (owned, ts) = self.tensors(p, &[&all])?;
@@ -3371,7 +3542,7 @@ pub(crate) mod dev {
             p.be.get(&b, o[3] / 4, nt * down.rows).ok()
         }
         /// Rows `from..to` of NemoChonk's caches on the card, read back as f32: the K and V rows of `hd` under `kvkey`
-        /// (f16, as `kv_rows_f16`), the indexer keys of `id` under `ikey`. One trip. None unless both hold them.
+        /// (f16, as `kv_rows_f16`), the indexer keys of `id` under `ikey` (`Backend::idx_key_bytes`). One trip. None unless both hold them.
         pub fn kv_rows_back(&self, ikey: usize, kvkey: usize, from: usize, to: usize, hd: usize, id: usize) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
             let ((ib, fi), (kb, fk), (vb, _)) = (self.kv.get(&ikey)?, self.kv.get(&kvkey)?, self.kv.get(&v_key(kvkey))?);
             if to > *fi || to > *fk || from > to { return None; }
@@ -3381,7 +3552,8 @@ pub(crate) mod dev {
             trip();
             let k = f(be.get::<u16>(kb, from * hd, n * hd).ok()?);
             let v = f(be.get::<u16>(vb, from * hd, n * hd).ok()?);
-            Some((k, v, be.get::<f32>(ib, from * id, n * id).ok()?))
+            let ik = if be.idx_key_bytes() == 2 { f(be.get::<u16>(ib, from * id, n * id).ok()?) } else { be.get::<f32>(ib, from * id, n * id).ok()? };
+            Some((k, v, ik))
         }
 
         /// `rows` for several matrices: job i runs its matrix on its own `n` rows of `x` (after job i-1's rows).

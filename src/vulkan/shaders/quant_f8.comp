@@ -3,8 +3,11 @@
 // x + xs idx[r] values, `cols` of them, scaled by the power of two that brings its largest |value| into [128, 256),
 // rounded to E4M3 (to nearest even); s[r] gets the factor that undoes the scaling, and what that rounding left,
 // rounded to E4M3 as well, goes `cols` bytes further on in the same row (`moe_f8` multiplies both in). One workgroup a
-// row; `cols` and xs multiples of 4, `qs` the output row stride in words. mode: 1 halves in.
+// row; `cols` and xs multiples of 4, `qs` the output row stride in words. mode: 1 halves in. Built again with -DSOFT for devices without
+// 8-bit floats: the same rounding in integers.
+#ifndef SOFT
 #extension GL_EXT_float_e4m3 : require
+#endif
 layout(local_size_x = 256) in;
 #include "common.glsl"
 layout(push_constant) uniform P { F32 x; U32 q; F32 s; I32 idx; uint cols; uint xs; uint qs; uint mode; } p;
@@ -15,6 +18,20 @@ vec4 at4(uint o) {
     return vec4(unpackHalf2x16(h.x), unpackHalf2x16(h.y));
 }
 shared float red[32];
+
+#ifdef SOFT
+// v (below 448) to E4M3, to nearest even, and an E4M3 back to a float.
+uint to_e4m3(float v) {
+    uint u = floatBitsToUint(v), a = u & 0x7fffffffu, s = (u >> 24) & 0x80u;
+    if (a < 0x3c800000u) return s | uint(roundEven(abs(v) * 512.0));  // below 2^-6: steps of 2^-9
+    return s | (((a + 0x7ffffu + ((a >> 20) & 1u)) >> 20) - 960u);
+}
+float of_e4m3(uint q) {
+    uint m = q & 0x7fu;
+    float a = m < 8u ? float(m) * (1.0 / 512.0) : uintBitsToFloat((m + 960u) << 20);
+    return (q & 0x80u) != 0u ? -a : a;
+}
+#endif
 
 void main() {
     uint r = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
@@ -33,8 +50,19 @@ void main() {
     if (tid == 0) p.s.v[r] = ldexp(1.0, -k);
     for (uint c = tid; c < p.cols / 4; c += 256) {
         vec4 v = at4(xo + 4 * c) * f;
+#ifdef SOFT
+        uint hi = 0u, lo = 0u;
+        [[unroll]] for (uint i = 0; i < 4; i++) {
+            uint h = to_e4m3(v[i]);
+            hi |= h << (8u * i);
+            lo |= to_e4m3(v[i] - of_e4m3(h)) << (8u * i);
+        }
+        p.q.v[r * p.qs + c] = hi;
+        p.q.v[r * p.qs + p.cols / 4 + c] = lo;
+#else
         fe4m3vec4 h = fe4m3vec4(v);
         p.q.v[r * p.qs + c] = pack32(floate4m3BitsToUintEXT(h));
         p.q.v[r * p.qs + p.cols / 4 + c] = pack32(floate4m3BitsToUintEXT(fe4m3vec4(v - vec4(h))));
+#endif
     }
 }

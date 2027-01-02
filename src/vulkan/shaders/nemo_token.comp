@@ -1,0 +1,43 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_KHR_memory_scope_semantics : require
+// The start of a decode step that was submitted before its token was known: waits until the host has put the token's embedding into the
+// mailbox at `at` and the wait's number `id` into word `go`, then writes it into the three streams. When the host raises `stop` instead
+// (no such token comes, or it takes too long) or nothing comes for SPINS polls, `id` goes into word `left` and err[0] is set: the rest of
+// what was submitted for the step is skipped (conditional rendering), and the host can tell this from a combine that gave up. Only
+// invocation 0 polls.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#include "mailbox.glsl"
+layout(constant_id = 1) const uint N = 4096;
+const uint R = (N + 255) / 256;
+layout(push_constant) uniform P { MB mb; F32 x; U32 err; uint go; uint stop; uint left; uint at; uint id; } p;
+const uint SPINS = 1u << 19;  // as in nemo_moe_combine
+shared bool sh_ok;
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (t == 0) {
+        sh_ok = true;
+        for (uint i = 1u;; i++) {
+            if (atomicLoad(p.mb.v[p.go], gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire | gl_SemanticsMakeVisible) == p.id) break;
+            if ((i & 15u) == 0u && (i >= SPINS || atomicLoad(p.mb.v[p.stop], gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire | gl_SemanticsMakeVisible) == p.id)) {
+                atomicStore(p.mb.v[p.left], p.id, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+                p.err.v[0] = 1u;
+                sh_ok = false;
+                break;
+            }
+        }
+    }
+    barrier();
+    if (!sh_ok) return;
+    // Invocation 0 saw the flag: one load a wave, bounded all the same.
+    if (gl_SubgroupInvocationID == 0)
+        for (uint i = 0u; i < SPINS && atomicLoad(p.mb.v[p.go], gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire | gl_SemanticsMakeVisible) != p.id; i++) {}
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease | gl_SemanticsMakeVisible);
+    float e[R];
+    [[unroll]] for (uint r = 0; r < R; r++) e[r] = uintBitsToFloat(p.mb.v[p.at + min(t + 256 * r, N - 1)]);
+    [[unroll]] for (uint r = 0; r < R; r++) {
+        uint i = t + 256 * r;
+        if (i < N) { p.x.v[i] = e[r]; p.x.v[N + i] = e[r]; p.x.v[2 * N + i] = e[r]; }
+    }
+}

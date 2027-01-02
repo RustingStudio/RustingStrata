@@ -94,7 +94,7 @@ and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention
 ## NemoChonk Nano GPU paths
 
 `STRATA_NEMO_FAST=1` and its neighbours, as they run. The user-facing summary is in
-[MODELS.md](../MODELS.md#gpu-paths-fast-mode).
+[nemochonk.md](nemochonk.md#gpu-paths-fast-mode).
 
 ### Prompt and decode
 
@@ -110,22 +110,32 @@ and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention
   others on the CPU at the same time. This path holds up to 2048 tokens of context; a longer context reads the caches
   back. In fast mode it holds for any context.
 - The expert cache follows the text: the most used expert that missed takes the slots of a less used one, at most one a
-  layer a token. With a 14 GB budget a decode token had 57% of its experts in VRAM, against 24% without it. In device
-  decode the cache counts every lookup, forgets slowly, and gives the slot of the least used expert to one that was
-  missed twice and is used more; the refill after a prompt (`STRATA_NEMO_RESEED`) is off.
-- Where the card can choose a token's experts itself, a token, or a token and its MTP draft together, is one submission
-  instead of a round trip a layer. It needs MXFP4 experts, the dense matrices in VRAM, and a card with 8-bit float
-  cooperative matrices and conditional rendering (RDNA4 on RADV), or HIP on gfx12. Elsewhere the host chooses the
-  experts, and `--verbose` says at the start what is missing.
+  layer a token. With a 14 GB budget a decode token had 57% of its experts in VRAM, against 24% without it.
+- In device decode on Vulkan the cache counts every lookup, a prompt's too, and forgets within some hundred tokens. A
+  missed expert takes the slot of one that was used clearly less, in the layers that miss four or more. On HIP it
+  counts the lookups of the decode tokens, forgets slowly, and gives the slot of the least used expert to one that was
+  missed twice and is used more. The refill after a prompt (`STRATA_NEMO_RESEED`) is off on both.
+- Where the card can choose a token's experts itself, a token, or a token and its MTP drafts together, is one
+  submission instead of a round trip a layer. It needs MXFP4 experts, the dense matrices in VRAM, and a card with
+  conditional rendering and, on AMD, device-coherent memory, or HIP on gfx12. Elsewhere the host chooses the experts,
+  and `--verbose` says at the start what is missing.
+- There, on Vulkan, the start of the next token's step is submitted while the current one still runs, and waits on the
+  card for its token; with an MTP head only while nothing is drafted. This needs AMD's device-coherent memory. When the
+  reply ends, the card skips it.
+- There each step checks as many MTP drafts as pay: by the probability the head gives them, how often such drafts held,
+  and what steps with more tokens and the head itself take. The head guesses only among the first 131072 of the 262144
+  tokens, the more common ones, which halves the time of its output projection. The reply can take any token.
 - With `--arena` and every expert in that host memory, a prompt borrows the expert cache: each layer keeps its most
   recently used experts and the others are copied in two layers ahead; when decode resumes the cache takes its slots
   back. `RADV_EXPERIMENTAL=transfer_queue` lets those copies run beside the compute, on HIP also
   `STRATA_MLOCK_EXPERTS=1`. This needs a driver with sparse buffers. There the second matrix of each expert is stored by
-  column at load: most of its inputs are zero and their columns are not read. The values are the same.
+  column at load: most of its inputs are zero and their columns are not read. The values are the same. On Vulkan this
+  needs 8-bit float cooperative matrices too, since a prompt reads it with those.
 - MXFP4 experts run on 8-bit float cooperative matrices where the driver has them (RDNA4 on RADV), else on int8 ones.
   On HIP that is the float matrix cores on gfx1200 and gfx1201, the int8 GEMM elsewhere.
-- Past 2,048 keys the indexer, the key choice and the attention run on the card over K/V rows kept there (f16, and f32
-  indexer rows, whatever `--kv` says): 12 KB a token of context. Those rows grow in place; when the card is full the
+- Past 2,048 keys the indexer, the key choice and the attention run on the card over K/V rows kept there, whatever
+  `--kv` says: f16 K and V, and indexer rows in f16 on Vulkan and f32 on HIP. That is 11 KB a token of context on
+  Vulkan and 14 KB on HIP, and an MTP head adds 1.25 KB and 1.5 KB. Those rows grow in place; when the card is full the
   least used experts leave the cache for them, and when that is not enough the request ends with an error naming the
   context the card has room for.
 - Which of the two expert paths is faster for a short chunk is estimated from the chunks before: the share of experts
@@ -133,9 +143,24 @@ and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention
   round differently and flip near ties.
 - `serve` keeps up to 8 checkpoints of a conversation in RAM (about 32 MB each), so a follow-up request reads only what
   is new, also when the client leaves the thinking out of the history.
+- `serve` also keeps earlier conversations in RAM, up to `--cache-ram` MB (190-300 MB for one of 9,000-12,000 tokens,
+  its checkpoints included; K/V and indexer rows in f16). Several clients that take turns go on where they were, and a new
+  conversation starts behind a system prompt that another one has read. The ones unused the longest go first, also when
+  less than 2 GiB of RAM is available. One whose last reply ended with a tool call goes after all others, for up to an
+  hour: an agent outlasts the subagents it waits for. One that is larger than `--cache-ram` by itself is not kept, and
+  the others stay. Replies are generated one after the other, unless `--parallel 2` is given.
+- `serve --parallel 2` answers two requests at once, in fast mode where the card chooses the experts (Vulkan, HIP); a
+  higher number counts as 2. Each step feeds one token of both replies, without MTP drafts; a reply that is alone drafts
+  as usual. Two replies together came to about 80 tokens/s on HIP and 95 on Vulkan, against 65 and 75 for one at a time
+  with `--mtp 3` (RX 9070 XT, MXFP8, prompts of 10,000-12,000 tokens), so each one alone is slower. A prompt that comes
+  while a reply is being written is read in pieces of 4096 tokens, and the reply goes on for a second between them: its
+  stream is silent for 3 to 5 s at a time, and the prompt takes a few seconds longer. A reply beside another can differ
+  at near-ties from the same request run alone.
 - 1.25 GiB, 272 KiB a chunk token and 13 KiB a token of `--ctx` (65,536 without one) stay free of weights: about
   4.2 GiB at the defaults, 1.1 GiB less with `--chunk 4096`. With `--arena`, `dynamic` counts 1024 tokens here and a
-  larger fixed chunk 8192.
+  larger fixed chunk 8192. On Vulkan only the dense weights keep this free: the expert cache fills the card up to
+  `--vram-margin` (at least 650 MiB) and 256 MiB for a decode step, and gives room back as the context grows.
+  `STRATA_DS_GPU_EXPERTS` or `STRATA_DS_GPU_FRACTION` caps it.
 - The GPU attention path handles 16 heads of width 256 and four index heads of width 128, up to 32,768 keys, 1,024
   queries per chunk and 16,777,216 query-key pairs per chunk. Larger shapes or insufficient device memory use CPU
   attention; `STRATA_NEMO_NOGPUATT=1` disables it. On Vulkan chunks of 16 queries or more are scored on cooperative
@@ -167,9 +192,9 @@ chunk's scratch or the experts' three staging slots could miss their allocation,
 | `STRATA_NEMO_CPUMIN` | `24` (`4` in fast mode) | A prompt chunk runs the staged experts that get at most this many tokens on the CPU; `0` streams them all |
 | `STRATA_NEMO_NOGDPCHUNK` | unset | `1` runs the recurrent layers of a prompt chunk on the CPU |
 | `STRATA_NEMO_NOGPUATT` | unset | `1` uses CPU attention for prompt chunks and sparse decode |
-| `STRATA_NEMO_MTP_MIN_P` | `0.7` (`0.3` where the card chooses the experts) | A draft the MTP head gives less than this is not checked |
+| `STRATA_NEMO_MTP_MIN_P` | `0.7` (unset where the card chooses the experts: as many drafts as pay) | A draft the MTP head gives less than this is not checked |
 | `STRATA_NEMO_MTP_MIN_CTX` | `0` | Context length below which nothing is drafted |
-| `STRATA_NEMO_CHECK_MTP=1` | off | Runs every checked pair of tokens one at a time as well and prints both logits |
+| `STRATA_NEMO_CHECK_MTP=1` | off | Runs every token checked with its drafts one at a time as well and prints both logits |
 | `STRATA_NEMO_CHECK_GDP=1`, `STRATA_NEMO_CHECK_DEV=1` | off | Run each recurrent layer, and each decode token, on the host path too and print the difference |
 | `STRATA_NEMO_RESEED=N` | on | Caps the experts copied after a prompt, 0 turns it off |
 

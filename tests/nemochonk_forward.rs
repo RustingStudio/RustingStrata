@@ -8,7 +8,7 @@
 //! memory in portions, where nothing is lent.
 //! The tests set process-wide environment variables and share the GPU path: they take turns (`ENV_LOCK`).
 use rusting_strata::gguf::Gguf;
-use rusting_strata::nemochonk::forward::NemoModel;
+use rusting_strata::nemochonk::forward::{NemoModel, answer_late};
 use std::io::Write;
 
 const N: usize = 256;
@@ -604,6 +604,98 @@ fn restore_drops_the_rows_the_card_holds_past_the_checkpoint() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Conversations that take turns in one model (`NemoModel::park`, `resume`) against the same steps of each alone: one within the
+/// decode caches on the card (2048 tokens), whose rows the other overwrites there, and one past them; going on from the end, from a
+/// checkpoint taken before the turn of the other, and from a copy made at a checkpoint. With the MTP head, whose rows move too.
+#[test]
+fn parked_conversations_go_on_as_if_they_had_never_left() {
+    let _env = fresh();
+    let Some(bk) = card() else { return };
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_park_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_park.gguf");
+    build_mtp(&path);
+    // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
+    unsafe {
+        std::env::set_var("STRATA_DS_GPU", "1");
+        std::env::set_var("STRATA_DS_BACKEND", bk);
+        std::env::set_var("STRATA_NEMO_NOADMIT", "1");
+        std::env::set_var("STRATA_NEMO_FAST", "1");
+        std::env::set_var("STRATA_NEMO_MTP_MIN_P", "0");
+    }
+    let g = Gguf::open(&path).unwrap();
+    let mut m = NemoModel::new(&g).unwrap();
+    m.attach_mtp(&g).unwrap();
+    // Decode tokens, and one with a draft that is not taken: the logits after each.
+    let steps = |m: &mut NemoModel, from: u32| -> Vec<Vec<f32>> {
+        let mut out: Vec<Vec<f32>> = (0..3).map(|t| m.step((from + 5 * t) % VOCAB as u32).unwrap()).collect();
+        let d = m.draft(from % VOCAB as u32).expect("a draft");
+        let (a, b) = m.verify(from % VOCAB as u32, d).unwrap();
+        out.extend([a, b, m.rollback(Some((d + 1) % VOCAB as u32)).unwrap()]);
+        out
+    };
+    // (prompt, what follows) of a short and a long conversation.
+    let talks = [(toks(700, 5), toks(90, 9)), (toks(2300, 6), toks(120, 4))];
+    // Each alone: [after the prompt, gone on from the end, gone back to the checkpoint and on].
+    let alone: Vec<[Vec<Vec<f32>>; 3]> = talks.iter().map(|(prompt, more)| {
+        m.reset();
+        m.prefill(prompt).unwrap();
+        let ck = m.checkpoint();
+        let first = steps(&mut m, 40);
+        let mut on = vec![m.prefill(more).unwrap()];
+        on.extend(steps(&mut m, 7));
+        m.restore(&ck);
+        let mut back = steps(&mut m, 21);
+        back.push(m.prefill(more).unwrap());
+        [first, on, back]
+    }).collect();
+    m.reset();
+    let (mut parked, mut got) = (vec![], vec![]);
+    for (prompt, _) in &talks {
+        m.prefill(prompt).unwrap();
+        let ck = m.checkpoint();
+        got.push(vec![steps(&mut m, 40)]);
+        let s = m.park();
+        assert!(m.toks.is_empty() && s.bytes() > s.toks.len() * 4 * (2 * HD + ID));
+        parked.push((s, ck));
+    }
+    // A copy at the checkpoint, before the conversation itself goes on.
+    let copies: Vec<_> = parked.iter().map(|(s, ck)| s.at(ck)).collect();
+    let mut cks = vec![];
+    for (i, (s, ck)) in parked.into_iter().enumerate() {
+        let _ = m.park();
+        m.resume(s);
+        let mut on = vec![m.prefill(&talks[i].1).unwrap()];
+        on.extend(steps(&mut m, 7));
+        got[i].push(on);
+        cks.push((m.park(), ck));
+    }
+    for (i, (s, ck)) in cks.into_iter().enumerate() {
+        m.resume(s);
+        m.restore(&ck);
+        let mut back = steps(&mut m, 21);
+        back.push(m.prefill(&talks[i].1).unwrap());
+        got[i].push(back);
+    }
+    for (i, s) in copies.into_iter().enumerate() {
+        m.resume(s);
+        let mut back = steps(&mut m, 21);
+        back.push(m.prefill(&talks[i].1).unwrap());
+        got[i].push(back);
+    }
+    for (i, (got, want)) in got.iter().zip(&alone).enumerate() {
+        for (part, (a, b)) in got.iter().zip([&want[0], &want[1], &want[2], &want[2]]).enumerate() {
+            let far: Vec<f32> = a.iter().zip(b).map(|(x, y)| apart(x, y)).collect();
+            eprintln!("conversation {i}, part {part}: the logits differ by {far:.6?} of the range");
+            assert!(a == b, "conversation {i}, part {part}");
+        }
+    }
+    // SAFETY: ENV_LOCK held.
+    unsafe { for v in ["STRATA_NEMO_NOADMIT", "STRATA_NEMO_FAST", "STRATA_NEMO_MTP_MIN_P"] { std::env::remove_var(v); } }
+    drop(m);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The logits and the drafts of one session with an MTP head: a prompt in two pieces with a checkpoint after each, pairs
 /// of a token and a draft that are taken, taken back, and left pending at the reply's end; both checkpoints restored; pairs
 /// before and across the top-k; a chunk of 48 tokens, the shortest on the card. The tokens are given, so that a difference
@@ -806,6 +898,212 @@ fn cpu_experts_beside_the_mixer_keep_every_bit() {
     assert!(rows.iter().flatten().all(|x| x.is_finite()));
     let words = [steps, read].into_iter().chain(rows.iter().flatten().map(|x| x.to_bits()));
     std::fs::write(dir.join(&order), words.flat_map(u32::to_le_bytes).collect::<Vec<u8>>()).unwrap();
+}
+
+/// Two conversations that decode together (`NemoModel::step_both`) against each alone, with about a quarter of the experts in VRAM, where
+/// they stay: short and long ones and one that passes the top-k on the way, with and without an MTP head, a prompt of one between
+/// the tokens of the other, and drafts once one goes on by itself. What one conversation computes does not depend on the other.
+/// Again with a CPU worker that answers late, whose steps go on after waiting, and at the end with one that is gone.
+#[test]
+fn two_conversations_decode_together_as_each_alone() {
+    const NAME: &str = "two_conversations_decode_together_as_each_alone";
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !backend_open() { return; }
+    let Some(dir) = std::env::var_os("NEMO_TEST_BOTH").map(std::path::PathBuf::from) else {
+        rusting_strata::deepseek::mat::dev_free();
+        let dir = std::env::temp_dir().join(format!("strata_nemochonk_both_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        build_impl(&dir.join("tiny.gguf"), 7, Exps::Mxfp4, 32, 6, LAT, 256, true);
+        let ok = [false, true].map(|late| {
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", NAME, "--nocapture"]).env("NEMO_TEST_BOTH", &dir).env("NEMO_TEST_BACKEND", backend_name()).env_remove("STRATA_DS_PROF");
+            if late { c.env("NEMO_TEST_LATE", "1"); }
+            let out = c.output().unwrap();
+            eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+            out.status.success()
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ok, [true; 2], "a run failed (in time, late)");
+        return;
+    };
+    let g = Gguf::open(&dir.join("tiny.gguf")).unwrap();
+    let (mut plain, mut exps) = (0usize, 0usize);
+    for t in g.tensors.values() { if t.name.contains("_exps") { exps += g.bytes(t).len() } else if t.dims.len() == 2 && t.name != "token_embd.weight" { plain += g.bytes(t).len() } }
+    // SAFETY: this child runs only this test; set before the GPU path opens.
+    unsafe {
+        std::env::set_var("STRATA_DS_GPU", "1");
+        std::env::set_var("STRATA_DS_BACKEND", backend_name());
+        std::env::set_var("STRATA_DS_GPU_EXPERTS", format!("{}", (plain + exps / 4) as f64 / 1e9));
+        std::env::set_var("STRATA_DS_ARENA", "0");
+        std::env::set_var("STRATA_NEMO_FAST", "1");
+        std::env::set_var("STRATA_FIXED_EXPERTS", "1");
+        std::env::set_var("STRATA_NEMO_MTP_MIN_P", "0");
+    }
+    let slow = std::env::var_os("NEMO_TEST_LATE").is_some();
+    const LENS: [(usize, usize); 4] = [(300, 5), (2300, 6), (2040, 3), (700, 8)];
+    let tok = |i: usize, t: usize| toks(40, i + 1)[t];
+    let best = |v: &[f32]| (0..v.len()).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap();
+    let near = |got: &[f32], want: &[f32], what: &str| {
+        let d = apart(got, want);
+        assert!(d < 2e-4 && best(got) == best(want), "{what}: {d:.2e} of the range apart, best {} against {}", best(got), best(want));
+        d
+    };
+    // Every other step asks only for the best logits, and then for all of them: this conversation's, and the other's after the seats changed.
+    let both = |m: &mut NemoModel, mine: u32, other: u32, t: usize| -> [Vec<f32>; 2] {
+        use rusting_strata::nemochonk::forward::Logits;
+        let out = m.step_both(mine, other, (t % 2 == 1).then_some(0.5)).unwrap().expect("the card takes both");
+        out.map(|l| {
+            let row = match l {
+                Logits::Row(row) => row,
+                Logits::Best(top, floor) => {
+                    let row = m.last_row();
+                    for (i, x) in row.iter().enumerate() { assert!(top.iter().find(|b| b.0 as usize == i).map_or(*x <= floor, |b| b.1 == *x), "logit {i}: {x}, floor {floor}"); }
+                    row
+                }
+            };
+            m.swap_seats();
+            row
+        })
+    };
+    for head in [true, false] {
+        let mut m = NemoModel::new(&g).unwrap();
+        if head { m.attach_mtp(&g).unwrap(); }
+        // After 20 tokens: a prompt of 60, 4 tokens, two drafts.
+        let tail = |m: &mut NemoModel, i: usize| -> Vec<Vec<f32>> {
+            let mut out = vec![m.prefill(&toks(60, i + 20)).unwrap()];
+            for t in 20..24 { out.push(m.step(tok(i, t)).unwrap()); }
+            if !head { return out; }
+            m.draft(tok(i, 24)).unwrap();
+            let (a, b) = m.verify(tok(i, 24), tok(i, 25)).unwrap();
+            m.accept();
+            out.extend([a, b]);
+            m.draft(tok(i, 26)).unwrap();
+            let (a, b) = m.verify(tok(i, 26), tok(i, 27)).unwrap();
+            out.extend([a, b, m.rollback(Some(tok(i, 28))).unwrap()]);
+            out
+        };
+        // The first prompt settles which experts are in VRAM.
+        m.prefill(&toks(300, 1)).unwrap();
+        let alone: Vec<(Vec<Vec<f32>>, Vec<Vec<f32>>)> = LENS.iter().enumerate().map(|(i, &(n, seed))| {
+            m.reset();
+            m.prefill(&toks(n, seed)).unwrap();
+            let steps = (0..20).map(|t| m.step(tok(i, t)).unwrap()).collect();
+            (steps, tail(&mut m, i))
+        }).collect();
+        // A prompt in two pieces, as a server reads it while the other conversation goes on in between.
+        let long = toks(LENS[1].0, LENS[1].1);
+        m.reset();
+        m.expect_prompt(long.len());
+        let pieces = [m.prefill(&long[..1200]).unwrap(), m.prefill(&long[1200..]).unwrap(), m.step(tok(1, 0)).unwrap()];
+        m.reset();
+        if !m.open_second() { return eprintln!("SKIP {}: no second conversation on this card", backend_name()); }
+        let experts = m.experts_on_card();
+        let before = rusting_strata::nemochonk::forward::routed();
+        let mut worst = 0f32;
+        let (resumed, mut late) = (|| rusting_strata::nemochonk::forward::routed().resumed, 0);
+        m.prefill(&toks(LENS[0].0, LENS[0].1)).unwrap();
+        m.swap_seats();
+        m.reset();
+        m.expect_prompt(long.len());
+        for (k, want) in pieces.iter().enumerate() {
+            let got = match k { 0 => m.prefill(&long[..1200]), 1 => m.prefill(&long[1200..]), _ => m.step(tok(1, 0)) }.unwrap();
+            worst = worst.max(near(&got, want, &format!("piece {k} of a prompt beside 0")));
+            m.swap_seats();
+            for t in 5 * k..5 * k + 5 { worst = worst.max(near(&m.step(tok(0, t)).unwrap(), &alone[0].0[t], &format!("token {t} of 0 between the pieces"))); }
+            m.swap_seats();
+        }
+        m.swap_seats();
+        // [what conversation 0 gave beside each of the others]
+        let mut first: Vec<Vec<Vec<f32>>> = vec![];
+        for j in [1, 2, 3] {
+            m.reset();
+            m.prefill(&toks(LENS[0].0, LENS[0].1)).unwrap();
+            m.swap_seats();
+            m.reset();
+            m.prefill(&toks(LENS[j].0, LENS[j].1)).unwrap();
+            m.swap_seats();
+            let mut mine = vec![];
+            for t in 0..20 {
+                let was = resumed();
+                // Not every step asks the worker.
+                answer_late((slow && t % 5 == 2) as u32);
+                let [a, b] = both(&mut m, tok(0, t), tok(j, t), t);
+                answer_late(0);
+                late += resumed() - was;
+                worst = worst.max(near(&a, &alone[0].0[t], &format!("token {t} of 0 beside {j}"))).max(near(&b, &alone[j].0[t], &format!("token {t} of {j} beside 0")));
+                mine.push(a);
+            }
+            first.push(mine);
+            // Each goes on by itself, the other in between.
+            m.swap_seats();
+            for (t, (a, b)) in tail(&mut m, j).iter().zip(&alone[j].1).enumerate() { worst = worst.max(near(a, b, &format!("{t} after the steps with 0 of {j}"))); }
+            let s = m.park();
+            m.swap_seats();
+            for (t, (a, b)) in tail(&mut m, 0).iter().zip(&alone[0].1).enumerate() { worst = worst.max(near(a, b, &format!("{t} of 0 after the steps with {j}"))); }
+            m.swap_seats();
+            m.resume(s);
+            assert!(m.step_both(1, 2, None).unwrap().is_some(), "a resumed conversation beside one with drafts behind it");
+            m.swap_seats();
+        }
+        let bits = |v: &[Vec<f32>]| -> Vec<u32> { v.iter().flatten().map(|x| x.to_bits()).collect() };
+        assert!(first.iter().all(|f| bits(f) == bits(&first[0])), "what a conversation computes depends on the other one");
+        // A prompt that borrows the expert cache between the tokens of the other conversation, which stays at the row it had.
+        m.reset();
+        m.prefill(&toks(LENS[1].0, LENS[1].1)).unwrap();
+        for t in 0..10 { near(&m.step(tok(1, t)).unwrap(), &alone[1].0[t], "alone with a second seat"); }
+        m.swap_seats();
+        m.reset();
+        m.prefill(&toks(LENS[2].0, LENS[2].1)).unwrap();
+        for t in 10..20 {
+            let [b, a] = both(&mut m, tok(2, t - 10), tok(1, t), t);
+            worst = worst.max(near(&a, &alone[1].0[t], "after the other's prompt")).max(near(&b, &alone[2].0[t - 10], "after its prompt"));
+        }
+        // A third conversation that begins as this one, whose prompt ended 10 tokens ago, in the other seat.
+        m.reset();
+        m.prefill(&toks(LENS[2].0, LENS[2].1)).unwrap();
+        let ck = m.checkpoint();
+        for t in 0..10 { m.step(tok(2, t)).unwrap(); }
+        let copy = m.copy_at(&ck);
+        for t in 10..12 { near(&m.step(tok(2, t)).unwrap(), &alone[2].0[t], "after a copy of its beginning"); }
+        m.swap_seats();
+        let held = m.park();
+        m.resume(copy);
+        for t in 0..8 {
+            let [a, b] = both(&mut m, tok(2, t), tok(2, t + 12), t);
+            near(&a, &alone[2].0[t], "the copy");
+            near(&b, &alone[2].0[t + 12], "beside its copy");
+        }
+        m.resume(held);
+        m.swap_seats();
+        // The other conversation ends, this one goes on.
+        m.reset();
+        m.swap_seats();
+        for (a, b) in tail(&mut m, 1).iter().zip(&alone[1].1) { near(a, b, "after the other ended"); }
+        assert!(m.step_both(1, 2, None).unwrap().is_none(), "an empty conversation has no next token");
+        let after = rusting_strata::nemochonk::forward::routed();
+        // The up and the down matrix of each expert of three layers.
+        let all = 2 * 3 * 32;
+        eprintln!("two conversations together, {} MTP head: at most {worst:.2e} of the logits' range from each alone, {} of {all} expert matrices in VRAM", if head { "with an" } else { "no" }, experts.len());
+        assert!(!experts.is_empty() && experts.len() < all * 2 / 3 && after.layers > before.layers, "{} of {all} expert matrices in VRAM", experts.len());
+        assert_eq!(experts, m.experts_on_card(), "the experts moved");
+        eprintln!("{late} steps of both went on after waiting for the CPU");
+        assert_eq!(late > 0, slow, "{late} steps of both waited for the worker");
+        // Without the worker the host chooses the experts: nothing runs together, and a draft of a short conversation finds its rows.
+        m.reset();
+        m.prefill(&toks(LENS[0].0, LENS[0].1)).unwrap();
+        m.step(tok(0, 0)).unwrap();
+        assert!(m.end_route_worker());
+        for t in 1..20 { near(&m.step(tok(0, t)).unwrap(), &alone[0].0[t], "after the worker's end"); }
+        let off = tail(&mut m, 0).iter().zip(&alone[0].1).map(|(a, b)| { assert_eq!(best(a), best(b), "drafts after the worker's end"); apart(a, b) }).fold(0f32, f32::max);
+        // The host's choice of experts rounds like that with one conversation too.
+        eprintln!("without the worker: drafts at most {off:.2e} of the range apart");
+        assert!(off < 1e-2, "drafts after the worker's end: {off:.2e} of the range apart");
+        m.swap_seats();
+        m.reset();
+        m.prefill(&toks(LENS[3].0, LENS[3].1)).unwrap();
+        m.swap_seats();
+        assert!(m.step_both(1, 2, None).unwrap().is_none(), "no worker, no step of both");
+    }
 }
 
 /// A card with room for a token and not for its draft beside it: `verify` fails and leaves the model and its head as before

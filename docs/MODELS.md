@@ -32,7 +32,7 @@ The `general.architecture` value is what `--verbose` prints and what a bug repor
 | [Inkling 2 Mini](#inkling-2-mini-iq4_nl-176-gb) | `inkling2_loop`, `inkling2` | CUDA or Vulkan | sampling | |
 | <a name="raon-1-mini"></a>Raon-1 mini | `raon1` | CUDA or Vulkan | greedy only | |
 | [Nemotron Labs Cascade 3 30B-A3B](#nemotron-labs-cascade-3-30b-a3b) | `nemotron_h_moe` | CPU with GPU offload | greedy only | text only, 52-layer variant |
-| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) | `nemochonk` | Vulkan, HIP and CUDA tested | sampling | [images](VISION.md), tool calls |
+| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-ud-iq2_xxs-27-gb-and-ud-q8_k_xl-58-gb) | `nemochonk` | Vulkan, HIP and CUDA tested | sampling | [images](VISION.md), tool calls |
 | [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) | `muse-glimmer` | CPU with GPU offload | greedy | optional image projector and DFlash2 drafter |
 
 The rows from Gemma 4 down have their own forward:
@@ -402,89 +402,114 @@ default path.
 Chat uses the embedded template. Generation is greedy and the server accepts text without tools.
 CPU and GPU quantized operations can give different continuations.
 
-## NemoChonk Nano 95B-A7B (IQ2_M 35 GB, Q4_K_M 59 GB, MXFP4 60 GB)
+## NemoChonk Nano 95B-A7B (UD-IQ2_XXS, 27 GB, and UD-Q8_K_XL, 58 GB)
 
-NemoChonk Gyro files such as Gyro-M-Fast need an input rotation that this forward does not implement.
-Both `check` and model loading reject files with `prism.hadamard.version`. Use a non-Gyro GGUF.
+NemoChonk Nano is an open model from Mistral with 95 billion parameters. Only about 7 billion of them are active for each
+token, which makes it fast for its size. It understands text and images, calls tools and can handle up to 1 million tokens
+of context.
 
-A Mistral hybrid model: recurrent layers and attention layers over three residual streams, a latent MoE with 512
-experts.
+The model is larger than the VRAM of most graphics cards. RustingStrata keeps the experts that are used most on the GPU, and
+the CPU computes the others at the same time.
 
-The model's own precision is MXFP4: the file llama.cpp's converter
-makes from Mistral's weights (MXFP4 experts, the rest BF16, the MTP head inside) runs on Vulkan, HIP and the CPU.
-ggml-org's MXFP4 file has the head in a separate `mtp-*.gguf`. HIP also runs AtomicChat's MXFP4_MOE build (MXFP4
-experts, the rest Q8_0). CUDA also supports MXFP4 experts. Use `STRATA_DS_GPU=0` to run on the CPU.
+| card and file | prefill, 4K prompt | decode after it |
+|---|---:|---:|
+| RX 9070 XT 16 GB, Vulkan, `UD-Q8_K_XL` | 2,638 | 101 |
+| RTX 3060 12 GB, CUDA, `UD-IQ2_XXS` | 942 | 45 |
+
+All values are tokens per second from `rustingstrata bench --pp 512,4096 --tg 128 --reps 3` without MTP. The first PC has a Ryzen 9
+5950X and 64 GB of DDR4, the second a Ryzen 7 3700X and 32 GB of DDR4.
+
+<details><summary>Commands</summary>
 
 ```bash
-rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
-rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
+# RX 9070 XT
+RADV_EXPERIMENTAL=transfer_queue STRATA_NEMO_FAST=1 STRATA_NEMO_FP8=2 \
+rustingstrata bench --gpu --backend vulkan --arena --vram-margin 1024 \
+  --model UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf \
+  --mtp 0 --pp 512,4096 --tg 128 --reps 3
+
+# RTX 3060
+STRATA_NEMO_FAST=1 rustingstrata bench --gpu --backend cuda \
+  --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf \
+  --mtp 0 --pp 512,4096 --tg 128 --reps 3
 ```
 
-- Images: with a projector (`--mmproj`), see [VISION.md](VISION.md).
-- `--mtp 1` drafts one token a step with the MTP head in the main file. A file without one takes
-  `mtp-<model file name>` from its folder, or the only MTP head there; `--mtp-model PATH` names another head file and
-  wins over both. Without either flag nothing is drafted.
-- An accepted draft costs no step of its own, and any sampler and grammar work; a rejected one can flip a near tie.
-  `timings` carry `draft_n` and `draft_n_accepted`.
-  - A guess the head gives less than `STRATA_NEMO_MTP_MIN_P` is not checked, since a failed check costs most of a step
-    (default 0.7). Where the card chooses the experts itself (see [below](#gpu-paths-fast-mode)) a check costs less, and the default is 0.3. `STRATA_NEMO_MTP_MIN_CTX` (default 0) sets a context length below which nothing is drafted.
-  - `STRATA_NEMO_CHECK_MTP=1` runs every checked pair of tokens one at a time as well and prints the logits' relative
-    error and argmax of both.
-- After a prompt the expert cache takes the experts the prompt used most, before the first reply token.
+</details>
 
-  `STRATA_NEMO_RESEED=N` caps the experts copied, 0 turns it off, as do
-  `STRATA_NEMO_NOADMIT=1` and `--fixed-experts`.
-- `--vram-margin` caps the weight budget, which is `STRATA_DS_GPU_FRACTION` (default 0.8) of the free VRAM; in fast mode
-  on Vulkan a prompt's buffers leave the margin free too.
-  A fraction of 0.95 on a 16 GB card slowed long prompts by a third to a half and decode gained 2-3 % at most.
-  `--kv-host` has no effect: the K/V is on the card up to 2048 tokens and on the host past that, in fast mode on Vulkan
-  on the card there too.
-- Tool calls: the template renders `tools`, earlier calls and `tool` messages as llama.cpp does; a reply's
-  `[TOOL_CALLS]name[ARGS]{...}` goes out as OpenAI `tool_calls` (finish reason `tool_calls`), and a call that does not
-  parse stays in `content` as the model wrote it. `tool_choice` `none` bans the call token; `required` makes the reply
-  start with a call (after the think block, if the model opens one); a named function also forces its name, and its
-  arguments are held to a JSON object by a grammar (to the function's `parameters` when they have `properties`).
-  `parallel_tool_calls: false` keeps the first call. Content given as a list of text parts is joined without a
-  separator, as the template does.
-- The engine's sampler applies (the GGUF's `general.sampling.*`, the flags, a request's sampling fields, `seed`,
-  `logit_bias` and grammar); without a temperature decoding is greedy. The text between `[THINK]` and `[/THINK]`
-  arrives as `reasoning_content`, the rest as `content`. `--thinking-budget` and a request's `thinking_budget` end
-  the reasoning with `[/THINK]` after that many tokens.
-- `reasoning_effort` takes the template's levels `low`, `high` and `max`; `none`, `off` and `minimal` give `low`,
-  `medium` gives `high`, `xhigh` gives `max`, a number from 0 to 1 picks by thirds. No value is `high`, the template's
-  default (`--reasoning-effort` sets another for `serve` and `chat`); `--think false` or `enable_thinking: false`
-  gives `low`. The template has no level without reasoning, so thinking cannot be switched off.
-- The model card says it was trained on sequences of 2048 tokens. Longer prompts run, but their quality is not
-  measured here.
-- The recurrent state and the K/V cannot be cut back. A request reuses the cache only when its prompt starts with
-  every token fed before, otherwise the prompt is read again from the start. The template leaves the thinking out of
-  an earlier answer, so a second turn in `serve` usually reads the whole conversation again; `chat` keeps the
-  cache and the thinking.
-- The UD-IQ2_XXS GGUF was tested on an RTX 3060 with CUDA and Vulkan. The Q4_K_M file was run on an RX 9070 XT with Vulkan and HIP.
+MTP makes decode faster still. How much depends on the text. With `--mtp 3`, the RX 9070 XT reached 126 tokens per second in a
+German chat, 158 when writing code and 182 when turning notes into JSON. These were single runs without sampling. With sampling,
+MTP gains less.
 
-### GPU paths (fast mode)
+### How close it is to the original
 
-`STRATA_NEMO_FAST=1` runs the prompt and the decode token on the card: the recurrent layers, the indexer and the
-attention, and the experts that fit in VRAM, with the rest computed by the CPU at the same time. It is the path to
-use on a 16 GB card. The measured speed is in
-[results/nemochonk-9070xt.md](results/nemochonk-9070xt.md), and the mechanism, the per-backend kernels and the
-tuning variables are in [dev/internals.md](dev/internals.md#nemochonk-nano-gpu-paths).
+We compared RustingStrata with Mistral's original model in vLLM on 417 conversations. Both agree on the most likely next token
+in 98.7% of 491,059 positions, and the mean KL divergence is only 0.0016.
 
-What to set:
+This was measured while reading prompts on an RX 9070 XT. The fast GPU paths were on (`STRATA_NEMO_FAST=1`), and the matrices for
+which Mistral's checkpoint provides FP8 scales were stored in 8 bits (`STRATA_NEMO_FP8=1`).
 
-- `STRATA_NEMO_CHUNK` is the prompt chunk in tokens and goes before `--chunk`. With neither: 1024, or 8192 in fast
-  mode. `--chunk dynamic` takes the largest size that fits.
-- On a 16 GB card leave the expert cache a budget: `STRATA_DS_GPU_EXPERTS` in GB, or `--vram-margin`. A fraction of
-  0.95 slowed long prompts by a third to a half and gained 2-3% of decode at most.
-- `--arena` on a discrete card moves the routed experts into host RAM the GPU copies from directly. The MXFP4 file
-  needs 48 GB for it, and all of them fit with 64 GB of RAM; on RADV the GTT size is a limit too.
-- `--fixed-experts` (or `STRATA_FIXED_EXPERTS=1`) keeps the experts in VRAM as they are after the first prompt, so a
-  repeated prompt gives the same text. It is slower.
-- On HIP cap the expert cache as on [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb).
+The speeds of the RX 9070 XT above were measured with the projections of the recurrent layers and the output head in 8 bits as
+well (`STRATA_NEMO_FP8=2`). This is faster because more experts fit into VRAM, but it costs some accuracy. On 83 of these
+conversations, it lowers the agreement from 98.8% to 97.6%.
 
-Fast mode rounds differently from the default path and can flip near ties.
+The small file `UD-IQ2_XXS` is further away from the original. On 21 of the conversations, it agrees with the original in 84% of
+the positions. An RTX 3060 on CUDA and an RX 9070 XT on Vulkan reach the same value with it, and they agree with each other in
+98.5% of the positions.
 
-[Precision options and quality checks](dev/nemochonk.md)
+The [Basalt](https://github.com/jesdga95/basalt) project recorded the [outputs of the original
+model](https://huggingface.co/datasets/jesdga/basalt-quality-v2) and wrote the
+[quality suite](https://github.com/jesdga95/basalt/blob/main/docs/precision/quality-suite.md) that we used for the comparison.
+
+### Which file to download
+
+[Unsloth](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) offers the model in several sizes. What matters most is
+how much RAM you have.
+
+With 64 GB of RAM, take `UD-Q8_K_XL` (58 GB). `UD-Q4_K_XL` (53 GB) is a slightly smaller download, and gives the same
+top token in 98% of all positions, according to Unsloth.
+
+With 32 GB of RAM, take `UD-IQ2_XXS` (27 GB). It is recommended for cards with 12 GB, such as the RTX 3060. Its quality is noticeably
+lower, with the same top token in 82% of all positions.
+
+### How to run it
+
+On an NVIDIA card, this starts the small file with CUDA:
+
+```bash
+STRATA_NEMO_FAST=1 rustingstrata serve --gpu --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
+```
+
+On an AMD card with 64 GB of RAM, this starts the large file with Vulkan and MTP:
+
+```bash
+RADV_EXPERIMENTAL=transfer_queue STRATA_NEMO_FAST=1 STRATA_NEMO_FP8=2 \
+rustingstrata serve --gpu --backend vulkan --arena \
+  --model UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf \
+  --mtp 3 --mtp-model mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
+```
+
+- `STRATA_NEMO_FAST=1` turns on the fast GPU paths. They round slightly differently, so a reply can differ from one without them.
+- `STRATA_NEMO_FP8=2` stores the large BF16 matrices in 8 bits, which leaves more VRAM for experts. Use `1` if accuracy matters
+  more to you than speed. CUDA does not support this setting.
+- `--mtp 3` lets the model draft up to three tokens ahead. It drafts fewer when that would not pay off.
+- `--arena` keeps the experts in RAM that the GPU can read directly. The large files need about 48 GB for that. If RustingStrata
+  warns that the experts don't fit, leave out `--arena`, because decode can be much slower when only some of them fit.
+- `RADV_EXPERIMENTAL=transfer_queue` lets AMD cards on Linux copy experts while they compute.
+
+By default, the AMD driver on Linux lets the GPU use only half of your RAM. For `--arena` with 64 GB of RAM, raise the limit to
+56 GB with the kernel parameter `ttm.pages_limit=14680064`.
+
+AMD cards can also use HIP with `--backend hip`.
+
+### Good to know
+
+- Mistral recommends `--temp 1.0 --top-p 1.0 --min-p 0.005`.
+- `--reasoning-effort` takes `low`, `high` and `max`. The default is `high`, and thinking can't be turned off completely.
+- Images need a projector file, which you pass with `--mmproj`. [VISION.md](VISION.md) explains how.
+- Gyro versions of the model, such as Gyro-M-Fast, are not supported.
+
+[dev/internals.md](dev/internals.md#nemochonk-nano-gpu-paths) explains how the fast paths work and lists all settings.
+[dev/nemochonk.md](dev/nemochonk.md) covers the MXFP4 files, MTP, tool calls, precision and tuning.
 
 ## GigaChat 4 (37B-A4B Q4_K_M, 23 GB)
 

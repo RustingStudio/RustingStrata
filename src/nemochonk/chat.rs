@@ -2,10 +2,13 @@
 //! template's reasoning effort; the projections and resident experts on the GPU when it is open, the K/V and the
 //! recurrent state kept across requests while the new prompt extends them or a checkpoint of them (`serve`).
 //! Tool calls (`[TOOL_CALLS]name[ARGS]{..}`) go out as OpenAI `tool_calls`, `tool_choice` is enforced; `serve` takes images.
-use super::forward::NemoModel;
+use super::forward::{Logits, NemoModel};
 use crate::{chat::{Json, Msg}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{BufRead, Write};
+
+mod room;
+use room::Feed;
 
 const THINK: &str = "[THINK]";
 const THINK_END: &str = "[/THINK]";
@@ -277,6 +280,8 @@ pub struct Steer {
     /// The prompt ends inside a thinking block (an assistant message last with reasoning and no text): the reply
     /// starts in the reasoning.
     pub think_open: bool,
+    /// The text may end the reply (stop strings): no token is read before its text is out, so the next request goes on from the end.
+    stops: bool,
 }
 
 impl Steer {
@@ -287,6 +292,7 @@ impl Steer {
     /// `new` with the request's `thinking_budget` (else `budget`) and `tool_choice`.
     pub fn for_request(tok: &Tokenizer, q: &crate::serve::ChatRequest, budget: usize) -> Result<Self> {
         let mut s = Steer::new(tok, q.thinking_budget.unwrap_or(budget));
+        s.stops = !q.stop.is_empty();
         let calls = tok.token_id(CALLS);
         if !q.tool_calls || q.tools.is_empty() { s.ban = calls; }
         if !q.tool_calls || !q.tool_required || q.tools.is_empty() { return Ok(s); }
@@ -318,8 +324,19 @@ impl Steer {
             for (t, l) in logits.iter_mut().enumerate() { if t as u32 != first && Some(t as u32) != self.ids[0] { *l = f32::NEG_INFINITY; } }
         }
         if self.call.is_some() { for &e in &self.eos { logits[e as usize] = f32::NEG_INFINITY; } }
+        self.forced(part)
+    }
+
+    fn forced(&mut self, part: Part) -> Option<u32> {
         if self.budget > 0 && part == Part::Think && self.think_n >= self.budget && self.queue.is_empty() { self.queue.extend(self.ids[1]); }
         self.queue.pop_front()
+    }
+
+    /// `next` where only the best logits are at hand; None (nothing changed) where it bans by the whole row.
+    fn next_best(&mut self, part: Part, best: &mut Vec<(u32, f32)>) -> Option<Option<u32>> {
+        if self.call.is_some() { return None; }
+        if let Some(b) = self.ban { best.retain(|x| x.0 != b); }
+        Some(self.forced(part))
     }
 
     /// Token `t` moved the reply from part `was` to `now`.
@@ -347,71 +364,107 @@ fn think_or_grammar(smp: &mut Sampler, tok: &Tokenizer, think_open: bool) {
 /// each new piece of text with its part (see `Parts`) and returns false to stop. Returns the tokens and whether the
 /// model ended the reply itself (EOS). Where the card has no room for the next token the reply ends as at the context's
 /// end; the error says what is missing.
-fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, logits: Vec<f32>, n: usize, piece: impl FnMut(Part, &str) -> bool) -> (Vec<u32>, bool, Option<anyhow::Error>) {
-    let mut carry = None;
+fn decode(m: &mut impl Feed, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, logits: Vec<f32>, n: usize, piece: impl FnMut(Part, &str) -> bool) -> (Vec<u32>, bool, Option<anyhow::Error>) {
+    let mut carry = Carry::new();
     let (out, eos, full) = decode_steps(m, tok, smp, steer, logits, n, piece, &mut carry);
+    m.ahead_end();
     // A draft still being checked when the reply ends is not part of it: the model goes back to the token before.
-    let back = if carry.is_some() { m.rollback(None).err() } else { None };
+    let back = if carry.is_empty() { None } else { m.back().err() };
     (out, eos, full.or(back))
 }
 
 /// `decode`'s loop; `carry` is the draft being checked when it ends (`feed`).
 #[allow(clippy::too_many_arguments)]
-fn decode_steps(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, mut logits: Vec<f32>, n: usize, mut piece: impl FnMut(Part, &str) -> bool,
-                carry: &mut Option<(u32, Vec<f32>)>) -> (Vec<u32>, bool, Option<anyhow::Error>) {
+fn decode_steps(m: &mut impl Feed, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, logits: Vec<f32>, n: usize, mut piece: impl FnMut(Part, &str) -> bool,
+                carry: &mut Carry) -> (Vec<u32>, bool, Option<anyhow::Error>) {
     let eos = tok.eos_ids();
     let base = smp.temp;
     let (mut parts, mut out) = (Parts::new(tok), vec![]);
     if steer.think_open { (parts.part, parts.first) = (Part::Think, false); }
     think_or_grammar(smp, tok, steer.think_open);
+    let mut logits = Logits::Row(logits);
     for i in 0..n {
         if smp.think_temp.is_some() || smp.answer_temp.is_some() { smp.temp = smp.phase_temp(parts.part == Part::Think, base); }
-        let next = match steer.next(i, parts.part, &mut logits) {
-            Some(t) => { smp.note(t as usize); t }
-            None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
+        let settled = match &mut logits {
+            Logits::Best(best, floor) => match steer.next_best(parts.part, best) {
+                Some(Some(t)) => { smp.note(t as usize); Some(t) }
+                Some(None) => smp.pick_best(best, *floor).ok().flatten().map(|t| t as u32),
+                None => None,
+            },
+            Logits::Row(_) => None,
         };
+        let next = settled.unwrap_or_else(|| {
+            let mut row = match std::mem::replace(&mut logits, Logits::Row(vec![])) { Logits::Row(l) => l, Logits::Best(..) => m.last_row() };
+            match steer.next(i, parts.part, &mut row) {
+                Some(t) => { smp.note(t as usize); t }
+                None => smp.pick(&row).unwrap_or_else(|_| crate::ops::argmax(&row)) as u32,
+            }
+        });
         if eos.contains(&next) { return (out, true, None); }
         out.push(next);
         crate::term::decoded(1);
-        let was = parts.part;
-        if !parts.push(tok, next, &mut piece) { return (out, false, None); }
-        steer.took(next, was, parts.part, smp);
-        if i + 1 < n { match feed(m, next, i + 2 < n && m.mtp_ready(), carry) { Ok(l) => logits = l, Err(e) => return (out, false, Some(e)) } }
+        // The text goes out while the card runs the next step, which needs only the token. It goes first where no step follows and where it may
+        // end the reply. Where it ends it all the same (the client is gone), the caller takes back the drafts that went in with the token.
+        let mut emit = |parts: &mut Parts, steer: &mut Steer, smp: &mut Sampler| {
+            let was = parts.part;
+            let goes_on = parts.push(tok, next, &mut piece);
+            if goes_on { steer.took(next, was, parts.part, smp); }
+            goes_on
+        };
+        let (mut due, mut goes_on) = (true, true);
+        if i + 1 == n || steer.stops { (due, goes_on) = (false, emit(&mut parts, steer, smp)); }
+        if !goes_on { return (out, false, None); }
+        if i + 1 < n {
+            let range = smp.best_range();
+            let mut work = || if std::mem::take(&mut due) { goes_on = emit(&mut parts, steer, smp) };
+            let l = m.feed(next, n - i - 1, carry, range, &mut work);
+            // Beside no step: the token was a draft that held, or the step failed first.
+            work();
+            if !goes_on { return (out, false, None); }
+            match l { Ok(l) => logits = l, Err(e) => return (out, false, Some(e)) }
+        }
     }
     (out, false, None)
 }
 
-/// Feeds the model `next` and returns the logits after it. With `draft` and an MTP head it also drafts the token after
-/// `next` and feeds the model both; `carry` is that draft and the logits after it. The next token fed either is the draft,
-/// which then costs no step, or the model goes back and takes the token that was sampled instead. An error when the card has
-/// no room for `next`; without room for the draft beside it, `next` goes in alone.
-fn feed(m: &mut NemoModel, next: u32, draft: bool, carry: &mut Option<(u32, Vec<f32>)>) -> Result<Vec<f32>> {
-    match carry.take() {
+/// The drafts still being checked, each with the logits after it.
+type Carry = std::collections::VecDeque<(u32, Logits)>;
+
+/// Feeds the model `next` and returns the logits after it, of which `left` tokens are still to be taken. With an MTP head drafts of the tokens after
+/// `next` go in beside it (`NemoModel::step_drafts`); `carry` has those and the logits after each. The next token fed either is the first of
+/// them, which then costs no step, or the model goes back and takes the token that was sampled instead. An error when the card has
+/// no room for `next`. The best logits within `range` do (`NemoModel::step_best`). `work` is
+/// done while the card runs the step, where there is one (`NemoModel::step_best_while`).
+fn feed(m: &mut NemoModel, next: u32, left: usize, carry: &mut Carry, range: Option<f32>, work: &mut dyn FnMut()) -> Result<Logits> {
+    match carry.pop_front() {
         Some((d, after)) if d == next => { m.accept(); return Ok(after); }
-        // Where a pair is one submission, `next` goes in with a draft of its own like any other token.
-        Some(_) if m.pairs_on_card() => { m.rollback(None)?; }
-        Some(_) => return m.rollback(Some(next)),
+        Some(_) => {
+            carry.clear();
+            m.draft_failed();
+            // Where a step with drafts is one submission, `next` goes in with drafts of its own like any other token.
+            if !m.pairs_on_card() { work(); return m.rollback(Some(next)).map(Logits::Row); }
+            m.rollback(None)?;
+        }
         None => {}
     }
-    if draft && let Some(d) = m.draft(next) && let Ok((now, after)) = m.verify(next, d) {
-        *carry = Some((d, after));
-        return Ok(now);
-    }
-    m.step(next)
+    let (now, drafts) = m.step_drafts(next, left, range, work)?;
+    carry.extend(drafts);
+    Ok(now)
 }
 
 /// Greedy decode of up to `n` tokens after `logits` for `bench`, drafting with the head when one is attached (the same
 /// steps as `decode_steps`). Returns the tokens taken; the model ends with no draft pending.
 pub fn decode_greedy(m: &mut NemoModel, logits: Vec<f32>, eos: &[u32], n: usize) -> Result<usize> {
-    let (mut logits, mut carry, mut k) = (logits, None, 0);
+    let (mut logits, mut carry, mut k) = (Logits::Row(logits), Carry::new(), 0);
     for i in 0..n {
-        let next = crate::ops::argmax(&logits) as u32;
+        let next = match &logits { Logits::Row(l) => crate::ops::argmax(l) as u32, Logits::Best(b, _) => b[0].0 };
         if eos.contains(&next) { break; }
         k += 1;
         if i + 1 == n { break; }
-        logits = feed(m, next, i + 2 < n && m.mtp_ready(), &mut carry)?;
+        logits = feed(m, next, n - i - 1, &mut carry, Some(0.0), &mut || ())?;
     }
-    if carry.is_some() { m.rollback(None)?; }
+    m.ahead_end();
+    if !carry.is_empty() { m.rollback(None)?; }
     Ok(k)
 }
 
@@ -436,7 +489,7 @@ fn open_model<'a>(g: &'a Gguf, mtp: Option<&'a Gguf>) -> Result<NemoModel<'a>> {
     let mut m = NemoModel::new(g)?;
     if let Some(h) = mtp {
         m.attach_mtp(h)?;
-        crate::say!("nemochonk: MTP head loaded, drafting one token a step");
+        crate::say!("nemochonk: MTP head loaded, drafting up to {} tokens a step", super::MTP.load(std::sync::atomic::Ordering::Relaxed));
     }
     Ok(m)
 }
@@ -552,28 +605,137 @@ const CKPT_MIN_STEP: usize = 8192;
 /// (tools/server/server-context.cpp, `create_checkpoint` and `server_prompt::get_reuse`): each is the model's state
 /// after a prefix of the tokens it holds, oldest first, with the logits there when it ends a prompt (as Inkling 2's
 /// checkpoint of the last prompt keeps them), and the request that made it.
-#[derive(Default)]
-struct Ckpts(Vec<(super::forward::Checkpoint, Option<Vec<f32>>, u64)>);
+#[derive(Default, Clone)]
+struct Ckpts(Vec<std::sync::Arc<(super::forward::Checkpoint, Option<Vec<f32>>, u64)>>);
 
 impl Ckpts {
-    /// The newest checkpoint `ids` starts with that leaves a token to read or kept its logits. The ones `ids` does not
-    /// start with go: they are no longer a prefix of what the model will hold.
-    fn best(&mut self, ids: &[u32]) -> Option<&(super::forward::Checkpoint, Option<Vec<f32>>, u64)> {
-        self.0.retain(|c| ids.starts_with(&c.0.toks));
-        self.0.iter().rev().find(|c| c.0.toks.len() < ids.len() || c.1.is_some())
+    /// The newest checkpoint `ids` starts with that leaves a token to read or kept its logits.
+    fn best(&self, ids: &[u32]) -> Option<usize> {
+        self.0.iter().rposition(|c| ids.starts_with(&c.0.toks) && (c.0.toks.len() < ids.len() || c.1.is_some()))
     }
+
+    /// The first `n`, shared with these.
+    fn first(&self, n: usize) -> Ckpts { Ckpts(self.0[..n].to_vec()) }
+
+    /// The host memory they take; one that two conversations share counts for both.
+    fn bytes(&self) -> usize { self.0.iter().map(|c| c.0.bytes() + c.1.as_ref().map_or(0, |l| 4 * l.len())).sum() }
 
     /// Add `c`, made by request `req`. As llama.cpp: of the older checkpoints that are not this request's, more than
     /// `CKPT_MIN_STEP` before `c` and not the oldest, only the newest of each `CKPT_MIN_STEP` span stays; then the
-    /// oldest go beyond `CKPT_CAP`, and one at the same token count is replaced.
+    /// oldest but the first go beyond `CKPT_CAP`, and one at the same token count is replaced.
     fn add(&mut self, c: super::forward::Checkpoint, logits: Option<Vec<f32>>, req: u64) {
         let n = c.toks.len();
         let keep = thin(&self.0.iter().map(|c| (c.0.toks.len(), c.2)).collect::<Vec<_>>(), n, req);
         let mut k = keep.into_iter();
         self.0.retain(|_| k.next().unwrap());
-        while self.0.len() >= CKPT_CAP { self.0.remove(0); }
+        // The first stays: it ends the beginning that another conversation may share.
+        while self.0.len() >= CKPT_CAP { self.0.remove(1); }
         self.0.retain(|x| x.0.toks.len() != n);
-        self.0.push((c, logits, req));
+        self.0.push(std::sync::Arc::new((c, logits, req)));
+    }
+}
+
+/// How a conversation of tokens `have` with checkpoints `ckpts` can go on as the prompt `ids`: how many of its tokens stay,
+/// and the checkpoint it goes back to for that (none: it goes on from its end).
+fn goes_on(have: &[u32], ckpts: &Ckpts, ids: &[u32]) -> (usize, Option<usize>) {
+    if have.len() < ids.len() && ids.starts_with(have) { return (have.len(), None); }
+    ckpts.best(ids).map_or((0, None), |i| (ckpts.0[i].0.toks.len(), Some(i)))
+}
+
+/// A conversation that waits in host memory while the model serves another.
+struct Parked { s: super::forward::Session, ckpts: Ckpts, owner: u64, waits: Option<std::time::Instant>, bytes: usize }
+
+/// The parked conversations, the last used at the end, in at most `room` bytes (`--cache-ram`).
+struct Lot { parked: Vec<Parked>, room: usize }
+
+/// The RAM that parked conversations leave to the rest of the machine.
+const LOT_SPARE: u64 = 2 << 30;
+/// Shorter conversations are not parked: the recurrent states take 32 MB however few the tokens, which are soon read again.
+const LOT_MIN: usize = 256;
+/// A tool call nobody answered for this long counts no more.
+const LOT_WAIT: std::time::Duration = std::time::Duration::from_secs(3600);
+
+impl Lot {
+    /// Keep a conversation, unless it is larger than the room by itself; others go (`victim`) when the room, or the machine's
+    /// memory, runs out. `waits`: `Talk::waits`.
+    fn push(&mut self, s: super::forward::Session, ckpts: Ckpts, owner: u64, waits: Option<std::time::Instant>) {
+        let bytes = s.bytes() + ckpts.bytes();
+        if bytes > self.room {
+            crate::detail!("nemochonk: a conversation of {} tokens, {} MB, is not parked: --cache-ram is smaller", s.toks.len(), bytes >> 20);
+            return;
+        }
+        // One that this one continues adds nothing.
+        self.parked.retain(|p| p.owner != owner || !s.toks.starts_with(&p.s.toks));
+        crate::detail!("nemochonk: parked a conversation of {} tokens, {} MB, beside {}", s.toks.len(), bytes >> 20, self.parked.len());
+        self.parked.push(Parked { s, ckpts, owner, waits, bytes });
+        while !self.parked.is_empty() && (self.parked.iter().map(|p| p.bytes).sum::<usize>() > self.room || crate::memory::available_ram().is_some_and(|a| a < LOT_SPARE)) {
+            self.parked.remove(self.victim());
+        }
+    }
+
+    /// The one to drop next: unused the longest, and one that waits for a tool's result only when all do. Its client comes back,
+    /// while the subagents it may have started for that are done when their reply ends.
+    fn victim(&self) -> usize {
+        (0..self.parked.len()).min_by_key(|&i| self.parked[i].waits.is_some_and(|t| t.elapsed() < LOT_WAIT)).unwrap_or(0)
+    }
+
+    /// The conversation of `owner` that keeps the most of `ids`: its place, and what `goes_on` says.
+    fn best(&self, ids: &[u32], owner: u64) -> Option<(usize, usize, Option<usize>)> {
+        self.parked.iter().enumerate().filter(|(_, p)| p.owner == owner)
+            .map(|(i, p)| { let (n, c) = goes_on(&p.s.toks, &p.ckpts, ids); (i, n, c) }).filter(|x| x.1 > 0).max_by_key(|x| x.1)
+    }
+}
+
+/// The conversation in the model, or in one of its two seats: its checkpoints and the API key it belongs to.
+#[derive(Default)]
+struct Talk {
+    ckpts: Ckpts,
+    owner: u64,
+    /// When its last reply ended with a tool call, whose result the next request brings.
+    waits: Option<std::time::Instant>,
+}
+
+impl Talk {
+    /// Make the model hold the longest start of `ids` that a conversation of `owner` has: the one in the model, or a
+    /// parked one that takes its place. The one that leaves is parked. So is one that `ids` leaves before the end of its
+    /// last prompt: that is another conversation with the same beginning (a system prompt), which gets a copy. After
+    /// that end only the reply is dropped, which the next request of the same conversation may send back changed.
+    /// Returns the tokens kept and, when they are all of `ids`, the logits after them.
+    fn turn_to(&mut self, m: &mut NemoModel, lot: &mut Lot, ids: &[u32], owner: u64) -> (usize, Option<Vec<f32>>) {
+        let waits = self.waits.take();
+        let (live, back) = if self.owner == owner { goes_on(&m.toks, &self.ckpts, ids) } else { (0, None) };
+        let other = lot.best(ids, owner).filter(|x| x.1 > live);
+        let whole = |c: &Ckpts, i: usize| (c.0[i].0.toks.len(), c.0[i].1.clone().filter(|_| c.0[i].0.toks.len() == ids.len()));
+        if live > 0 && other.is_none() {
+            let Some(i) = back else { return (live, None) };
+            if i + 1 == self.ckpts.0.len() || lot.room == 0 {
+                m.restore(&self.ckpts.0[i].0);
+            } else {
+                let s = m.park();
+                m.resume(s.at(&self.ckpts.0[i].0));
+                lot.push(s, self.ckpts.clone(), owner, waits);
+            }
+            self.ckpts = self.ckpts.first(i + 1);
+            return whole(&self.ckpts, i);
+        }
+        let next = other.map(|(at, n, back)| {
+            let p = lot.parked.remove(at);
+            match back {
+                None => (p.s, p.ckpts, (n, None)),
+                Some(i) => {
+                    let (s, c, kept) = (p.s.at(&p.ckpts.0[i].0), p.ckpts.first(i + 1), whole(&p.ckpts, i));
+                    if i + 1 < p.ckpts.0.len() { lot.parked.push(p); }
+                    (s, c, kept)
+                }
+            }
+        });
+        let ckpts = std::mem::take(&mut self.ckpts);
+        if lot.room > 0 && m.toks.len() >= LOT_MIN { let s = m.park(); lot.push(s, ckpts, self.owner, waits); } else { m.reset(); }
+        self.owner = owner;
+        let Some((s, c, kept)) = next else { return (0, None) };
+        m.resume(s);
+        self.ckpts = c;
+        kept
     }
 }
 
@@ -599,7 +761,9 @@ fn ckpt_points(tok: &Tokenizer, ids: &[u32], keep: usize) -> Vec<usize> {
     let starts = ["[INST]", "[TOOL_RESULTS]"].map(|t| tok.token_id(t));
     let mut at = keep;
     let mut p = vec![];
-    if let Some(u) = ids.iter().rposition(|t| starts.contains(&Some(*t))) && u >= at + CKPT_MIN_PIECE && u + CKPT_MIN_PIECE <= ids.len() { p.push(u); at = u; }
+    // A short message after a long beginning that is new: other conversations may share that beginning (a system prompt, tools).
+    let long = |u: usize| u >= at + CKPT_SHARED;
+    if let Some(u) = ids.iter().rposition(|t| starts.contains(&Some(*t))) && u >= at + CKPT_MIN_PIECE && (u + CKPT_MIN_PIECE <= ids.len() || long(u)) { p.push(u); at = u; }
     if let Some(e) = ids.len().checked_sub(4) && e >= at + CKPT_MIN_STEP { p.push(e); }
     if ids.len() > keep { p.push(ids.len()); }
     p
@@ -607,75 +771,93 @@ fn ckpt_points(tok: &Tokenizer, ids: &[u32], keep: usize) -> Vec<usize> {
 
 /// The shortest piece of a prompt that `serve` splits off for a checkpoint (`ckpt_points`).
 const CKPT_MIN_PIECE: usize = 64;
+/// From this many new tokens before the last message on, the message may be shorter than that.
+const CKPT_SHARED: usize = 2048;
 
-/// The chat of `rustingstrata serve` for NemoChonk Nano (see `serve::Own`): one request at a time, JSON or SSE, the
-/// request's sampling over the server's `smp`, `thinking_budget` over `budget`. The text between `[THINK]` and
+/// The chat of `rustingstrata serve` for NemoChonk Nano (see `serve::Shared`) and how many
+/// requests it answers at once: two with `parallel` above 1 where the card takes two conversations (`NemoModel::open_second`), each in its
+/// own seat (`room.rs`), else one. JSON or SSE, the request's sampling over the server's `smp`, `thinking_budget` over `budget`. The text between `[THINK]` and
 /// `[/THINK]` arrives as `reasoning_content`, `[TOOL_CALLS]` as `tool_calls`; images need a projector (`mmproj`). The recurrent state
 /// cannot be cut back, so the prompt is read on from the model's state when it starts with every token fed so far,
 /// else in fast mode from the newest checkpoint it starts with (`Ckpts`; a client need not send `reasoning_content`
-/// back), else from the start.
+/// back), else from the start. In fast mode the conversations of earlier requests wait in up to `cache_ram` bytes of host memory and
+/// go on the same way (`Talk`).
 #[allow(clippy::too_many_arguments)]
-pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, mtp: Option<&'a Gguf>, mmproj: Option<&std::path::Path>) -> Result<crate::serve::Own<'a>> {
+pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, mtp: Option<&'a Gguf>, mmproj: Option<&std::path::Path>, cache_ram: usize, parallel: usize) -> Result<(crate::serve::Shared<'a>, usize)> {
     use serde_json::json;
     gpu_defaults();
     let mut m = open_model(g, mtp)?;
+    // Before the warm-up: with `--fixed-experts` that settles what the experts have room for.
+    let seats = if parallel > 1 && m.open_second() { 2 } else { 1 };
+    if parallel > seats {
+        if seats == 2 { crate::say!("nemochonk answers at most two requests at once: --parallel counts as 2"); }
+        else { crate::say!("warning: nemochonk answers two requests at once only in fast mode where the card chooses the experts (STRATA_NEMO_FAST=1, Vulkan or HIP): --parallel is ignored"); }
+    }
     crate::serve::warm_up(tok, |ids| { if let Err(e) = m.prefill(ids) { crate::say!("warm-up: {e:#}"); } m.reset(); })?;
     m.hold_experts();
     super::forward::LOADED.store(true, std::sync::atomic::Ordering::Relaxed);
     let max_ctx = m.cfg.n_ctx;
-    let mut images = Images::open(mmproj, &m)?;
+    let images = Images::open(mmproj, &m)?;
     if let Some(p) = &images.projector { p.prepare(); }
     // The number of the request, which its checkpoints keep (`Ckpts::add`).
-    let mut req = 0u64;
+    let count = std::sync::atomic::AtomicU64::new(0);
     // Checkpoints split a prompt into pieces, which round differently: fast mode only.
-    let (mut ckpts, keeps) = (Ckpts::default(), super::forward::fast());
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
-        req += 1;
+    let keeps = super::forward::fast();
+    let room = room::Room::new(m, images, seats, if keeps { cache_ram } else { 0 });
+    Ok((std::sync::Arc::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+        let req = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut smp = request_sampler(&smp, q, tok, name, seed)?;
         let mut steer = Steer::for_request(tok, q, budget)?;
         let text = render(&q.messages, &q.tools, effort(q.think.or(Some(think_default)), q.reasoning_effort.as_deref()))?;
         steer.think_open = continues_thinking(&q.messages);
-        let found = images.encode(&mut m, q.messages.iter().flat_map(|msg| &msg.images))?;
+        // Its images stay with the request: the next one's replace them in `Images`.
+        let (found, rows) = if q.messages.iter().all(|msg| msg.images.is_empty()) { Default::default() } else {
+            let f = &mut *room.lock();
+            // The card may have begun the next step of a reply.
+            f.m.ahead_end();
+            (f.images.encode(&mut f.m, q.messages.iter().flat_map(|msg| &msg.images))?, f.images.rows.clone())
+        };
         let ids = image_prompt(tok, tok.encode(&text)?, &found)?;
         ensure!(!ids.is_empty(), "cannot encode prompt");
         ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
-        let t = std::time::Instant::now();
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         q.head_out.set(q.stream);
-        let (keep, logits) = crate::serve::read_prompt(c, q, name, ids.len(), || -> Result<_> {
-            let (keep, mut logits) = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
-                (m.toks.len(), None)
-            } else if let Some((ck, ck_logits, _)) = ckpts.best(&ids) {
-                m.restore(ck);
-                (ck.toks.len(), ck_logits.clone().filter(|_| ck.toks.len() == ids.len()))
-            } else {
-                m.reset();
-                ckpts = Ckpts::default();
-                (0, None)
-            };
+        let (mut chair, keep, logits, t, prefill_s, d0) = crate::serve::read_prompt(c, q, name, ids.len(), || -> Result<_> {
+            let (chair, mut f) = room.take_seat(&ids, q.owner)?;
+            let t = std::time::Instant::now();
+            q.taken.set(Some(t));
+            let (keep, mut logits) = f.begin(chair.i, &ids, q.owner);
             crate::term::reused(keep);
             // Whatever the model still reads is part of this prompt now.
-            m.set_images(images.rows.iter().map(|(&h, r)| (h, r.clone())));
+            f.m.set_images(rows.iter().map(|(&h, r)| (h, r.clone())));
             // The prompt goes in pieces that end where a checkpoint is taken.
             let mut at = keep;
-            m.expect_prompt(ids.len());
+            f.m.expect_prompt(ids.len());
             for p in if keeps { ckpt_points(tok, &ids, keep) } else { vec![ids.len()] } {
-                let l = read(&mut m, &ids[at..p], ids.len())?;
-                at = p;
+                let l = loop {
+                    let n = f.piece(chair.i, p - at);
+                    let l = read(&mut f.m, &ids[at..at + n], ids.len())?;
+                    at += n;
+                    if at == p { break l; }
+                    f = room.pause(f, chair.i);
+                };
                 let end = p == ids.len();
-                if keeps { ckpts.add(m.checkpoint(), end.then(|| l.clone()), req); }
+                if keeps { let c = f.m.checkpoint(); f.ckpts(chair.i).add(c, end.then(|| l.clone()), req); }
                 if end { logits = Some(l); }
             }
-            Ok((keep, logits.expect("nemochonk: the prompt's logits")))
+            // With a seed, and without sampling, the same request gives the same reply: no drafts by the clock then.
+            f.m.begin_drafts(q.seed.or(seed).is_none() && smp.temp > 0.0);
+            f.reply(chair.i);
+            let d0 = f.m.drafts();
+            drop(f);
+            Ok((chair, keep, logits.expect("nemochonk: the prompt's logits"), t, t.elapsed().as_secs_f64(), d0))
         })?;
-        let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
         let mut hold = crate::chat::Hold::new(false, q.stop.clone());
         let mut alive = std::time::Instant::now();
         let (mut reasoning, mut bodies) = (String::new(), Vec::<String>::new());
-        let d0 = m.drafts();
-        let (out, stopped, full) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, |p, s| match p {
+        let (out, stopped, full) = decode(&mut chair, tok, &mut smp, &mut steer, logits, n, |p, s| match p {
             Part::Think => {
                 reasoning += s;
                 !q.stream || write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": s}), None)).is_ok()
@@ -690,8 +872,12 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
                 (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
             }
         });
-        if let Some(e) = full { crate::say!("request: the reply ends at {} tokens of context: {e:#}", m.toks.len()); }
+        let (d1, held) = chair.counts();
         let (calls, mut done) = reply_calls(&bodies, q, stopped || hold.stopped);
+        if calls.is_some() { chair.waits(); }
+        // The next request can have the seat while this one writes the rest.
+        drop(chair);
+        if let Some(e) = full { crate::say!("request: the reply ends at {held} tokens of context: {e:#}"); }
         // calls that do not parse (or were not asked for) stay in the answer as the model wrote them
         let mut tail = String::new();
         if calls.is_none() && !bodies.is_empty() {
@@ -707,7 +893,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
             }).collect()
         };
         let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done,
-                                       drafts: crate::serve::draft_delta(crate::serve::draft_kind(crate::serve::DraftModel::Mtp, false), d0, m.drafts()) };
+                                       drafts: crate::serve::draft_delta(crate::serve::draft_kind(crate::serve::DraftModel::Mtp, false), d0, d1) };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
         if q.stream {
@@ -729,7 +915,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
             crate::serve::send(c, "200 OK", "application/json", &b.to_string());
         }
         Ok(d)
-    }))
+    }), seats))
 }
 
 #[cfg(test)]
@@ -745,6 +931,68 @@ mod tests {
         assert_eq!(thin(&[(100, 1), (s + 50, 1), (s + 60, 1)], 3 * s, 3), [true, false, true]);
         assert_eq!(thin(&[(5, 1), (6, 1)], 7, 2), [true, true]);
         assert!(thin(&[], 7, 2).is_empty());
+    }
+
+    #[test]
+    fn a_prompt_takes_the_conversation_that_keeps_the_most_of_it() {
+        use crate::nemochonk::forward::{Checkpoint, Session};
+        let ck = |toks: &[u32], logits: bool| { let mut c = Ckpts::default(); c.add(Checkpoint::bare(toks), logits.then(Vec::new), 1); c };
+        let ids: Vec<u32> = (0..100).collect();
+        // From the end; from a checkpoint; a whole prompt only where its logits were kept; not at all.
+        assert_eq!(goes_on(&ids[..60], &ck(&ids[..50], false), &ids), (60, None));
+        assert_eq!(goes_on(&[&ids[..60], &[7]].concat(), &ck(&ids[..50], false), &ids), (50, Some(0)));
+        assert_eq!(goes_on(&ids, &ck(&ids, false), &ids), (0, None));
+        assert_eq!(goes_on(&ids, &ck(&ids, true), &ids), (100, Some(0)));
+        assert_eq!(goes_on(&[9, 9], &ck(&[9], true), &ids), (0, None));
+        // After many turns a conversation can still share its beginning.
+        let mut many = Ckpts::default();
+        for (req, n) in (10..).step_by(4).take(2 * CKPT_CAP).enumerate() { many.add(Checkpoint::bare(&ids[..n]), None, req as u64); }
+        assert_eq!((many.0.len(), many.0[0].0.toks.len(), many.0.last().unwrap().0.toks.len()), (CKPT_CAP, 10, 10 + 4 * (2 * CKPT_CAP - 1)));
+        assert_eq!(goes_on(&ids[..90], &many, &[&ids[..12], &[7, 7]].concat()), (10, Some(0)));
+        let mut lot = Lot { parked: vec![], room: 1 << 20 };
+        lot.push(Session::bare(&ids[..20]), Ckpts::default(), 1, None);
+        lot.push(Session::bare(&ids[..40]), Ckpts::default(), 2, None);
+        lot.push(Session::bare(&[5, 6]), Ckpts::default(), 1, None);
+        assert_eq!(lot.best(&ids, 1), Some((0, 20, None)));
+        assert_eq!(lot.best(&ids, 2), Some((1, 40, None)), "a key goes on with its own conversations");
+        assert_eq!(lot.best(&ids, 3), None);
+        // The same conversation again, longer: the shorter one goes, the other key's stays.
+        lot.push(Session::bare(&ids[..50]), Ckpts::default(), 1, None);
+        assert_eq!(lot.parked.iter().map(|p| (p.s.toks.len(), p.owner)).collect::<Vec<_>>(), [(40, 2), (2, 1), (50, 1)]);
+        // Room for the newest alone.
+        lot.room = 4 * 60;
+        lot.push(Session::bare(&[8; 30]), Ckpts::default(), 1, None);
+        assert_eq!(lot.parked.iter().map(|p| p.s.toks.len()).collect::<Vec<_>>(), [30]);
+    }
+
+    #[test]
+    fn parked_conversations_make_room() {
+        use crate::nemochonk::forward::Session;
+        let now = std::time::Instant::now();
+        let held = |lot: &Lot| lot.parked.iter().map(|p| p.s.toks[0]).collect::<Vec<_>>();
+        let push = |lot: &mut Lot, tok: u32, n: usize, waits| lot.push(Session::bare(&vec![tok; n]), Ckpts::default(), 1, waits);
+        // Room for 60 tokens. One that is too long alone is not kept, and neither the others nor its own beginning go for it.
+        let mut lot = Lot { parked: vec![], room: 4 * 60 };
+        for t in [1, 2, 3] { push(&mut lot, t, 20, None); }
+        push(&mut lot, 3, 61, None);
+        assert_eq!(held(&lot), [1, 2, 3]);
+        // An agent that waits for its subagents' results stays; they go one after the other, the last one too.
+        let mut lot = Lot { parked: vec![], room: 4 * 60 };
+        push(&mut lot, 1, 30, Some(now));
+        for t in [2, 3] { push(&mut lot, t, 30, None); }
+        assert_eq!(held(&lot), [1, 3]);
+        push(&mut lot, 4, 40, None);
+        assert_eq!(held(&lot), [1]);
+        // Where all wait, the oldest goes.
+        for t in [5, 6] { push(&mut lot, t, 30, Some(now)); }
+        assert_eq!(held(&lot), [5, 6]);
+        // One that has waited for too long counts as the others do.
+        if let Some(old) = now.checked_sub(LOT_WAIT) {
+            let mut lot = Lot { parked: vec![], room: 4 * 60 };
+            push(&mut lot, 1, 30, Some(old));
+            for t in [2, 3] { push(&mut lot, t, 30, None); }
+            assert_eq!(held(&lot), [2, 3]);
+        }
     }
 
     // The strings below come from rendering the GGUF's `tokenizer.chat_template` with jinja2

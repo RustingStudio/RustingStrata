@@ -7,9 +7,13 @@
 //! one decode token on the GPU with the streams, the recurrent and attention layers resident (`dev.rs`).
 pub mod chat;
 mod dev;
+mod drafting;
 pub mod forward;
 mod route;
 mod ways;
+
+/// The most drafts a step takes from the MTP head (`--mtp`), up to 3.
+pub static MTP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(3);
 
 use crate::gguf::Gguf;
 use anyhow::{Context, ensure};

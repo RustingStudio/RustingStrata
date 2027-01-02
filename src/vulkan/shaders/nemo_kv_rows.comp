@@ -3,10 +3,10 @@ layout(local_size_x = 256) in;
 #include "common.glsl"
 // NemoChonk attention layer, a prompt chunk: workgroup t puts token t's K, V and indexer-key rows into the caches the
 // prompt attention reads, rounded as `nemo_kv` rounds them: K and V as f16 bits (`kc`, `vc`, row t), the indexer key
-// layer-normed with weight and bias and kept as f32 (`ic`). With `hk` set the same values go there as f32 as well
+// layer-normed with weight and bias and kept as f16 bits too (`ic`). With `hk` set the same values go there as f32 as well
 // (rows of hd, hd and id floats at `hk`, `hv`, `hi`), for the host's copy of the cache. The token's `ih` indexer weights `wi`
 // are multiplied by `ws` into `wo`.
-layout(push_constant) uniform P { F32 k; F32 v; F32 ik; F32 nw; F32 nb; U32 kc; U32 vc; F32 ic; F32 wi; F32 wo; F32 hk; F32 hv; F32 hi; uint hd; uint id; uint ih; float eps; float ws; } p;
+layout(push_constant) uniform P { F32 k; F32 v; F32 ik; F32 nw; F32 nb; U32 kc; U32 vc; U32 ic; F32 wi; F32 wo; F32 hk; F32 hv; F32 hi; uint hd; uint id; uint ih; float eps; float ws; } p;
 // x rounded to the nearest f16 value, ties to even (packHalf2x16 may truncate, so the bits are rounded here).
 float r16(float x) {
     uint u = floatBitsToUint(x), sign = u & 0x80000000u, a = u & 0x7fffffffu;
@@ -23,8 +23,8 @@ uint h16(float x) {
     if (a < 0x38800000u) return s | uint(uintBitsToFloat(a) * 16777216.0);
     return s | ((a - 0x38000000u) >> 13);
 }
-shared float row[256];
-shared float stat[2];
+// The widest indexer key (`Vk::nemo_kv_rows`); 128 for NemoChonk.
+layout(constant_id = 1) const uint ID = 256;
 void main() {
     uint t = gl_WorkGroupID.x, l = gl_LocalInvocationID.x, hd = p.hd, id = p.id;
     bool host = uint64_t(p.hk) != 0;
@@ -36,28 +36,29 @@ void main() {
         if (host) { p.hk.v[a] = k0; p.hk.v[a + 1] = k1; p.hv.v[a] = v0; p.hv.v[a + 1] = v1; }
     }
     // The layer norm close to the host path's (`kv_extend`): sums in order and no fused multiply-add, so the keys round
-    // to the same f16 values but for a few in 100000 at a tie.
-    if (l < id) row[l] = p.ik.v[t * id + l];
-    barrier();
-    if (l == 0) {
+    // to the same f16 values but for a few in 100000 at a tie. Every invocation of the waves that write a key (two values each) adds the row up itself,
+    // from registers: the loads go out together, and the chain waits for additions only. One lane adding from shared memory
+    // waited for that memory 256 times.
+    if (2 * l < id) {
+        float row[ID];
+        [[unroll]] for (uint i = 0; i < ID; i++) row[i] = p.ik.v[t * id + min(i, id - 1)];
         precise float s = 0.0;
-        for (uint i = 0; i < id; i++) s += row[i];
+        [[unroll]] for (uint i = 0; i < ID; i++) if (i < id) s += row[i];
         float mean = float(double(s) / double(id));
         precise float v = 0.0;
-        for (uint i = 0; i < id; i++) { precise float d = row[i] - mean, d2 = d * d; v += d2; }
-        stat[0] = mean;
+        [[unroll]] for (uint i = 0; i < ID; i++) if (i < id) { precise float d = row[i] - mean, d2 = d * d; v += d2; }
         precise float ve = float(double(v) / double(id)) + p.eps;
         // Division by the width and the square root in double, rounded to float (closer to the host here than fdiv and
         // sqrt_); 1 / sqrt as `fdiv`.
-        float sq = float(sqrt(double(ve)));
-        stat[1] = fdiv(1.0, sq);
-    }
-    barrier();
-    if (l < id) {
-        precise float y0 = (row[l] - stat[0]) * stat[1], y1 = y0 * p.nw.v[l], y = y1 + p.nb.v[l];
-        y = r16(y);
-        p.ic.v[t * id + l] = y;
-        if (host) p.hi.v[t * id + l] = y;
+        float inv = fdiv(1.0, float(sqrt(double(ve))));
+        float y[2];
+        [[unroll]] for (uint e = 0; e < 2; e++) {
+            uint i = 2 * l + e;
+            precise float y0 = (p.ik.v[t * id + i] - mean) * inv, y1 = y0 * p.nw.v[i], y2 = y1 + p.nb.v[i];
+            y[e] = r16(y2);
+            if (host) p.hi.v[t * id + i] = y[e];
+        }
+        p.ic.v[t * id / 2 + l] = h16(y[0]) | (h16(y[1]) << 16);
     }
     if (l < p.ih) p.wo.v[t * p.ih + l] = p.wi.v[t * p.ih + l] * p.ws;
 }

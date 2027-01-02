@@ -1867,6 +1867,7 @@ pub(crate) mod tests {
             Ok((Buf::new(0x2000, words.max(1) * 4, ()), Box::into_raw(v).cast::<u32>()))
         }
         fn kv_words(&self, n: usize, hd: usize) -> usize { if self.vulkan { n } else { n * hd } }
+        fn idx_key_bytes(&self) -> usize { if self.vulkan { 2 } else { 4 } }
         fn kv_rows(&self) -> bool { true }
         fn int8_gemm(&self, ty: GgmlType) -> bool { self.mem.is_some() && matches!(ty, GgmlType::Q8_0 | GgmlType::Q5K) }
         unsafe fn pin_host_at(&self, addr: usize, len: usize) -> anyhow::Result<bool> {
