@@ -174,6 +174,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_gdp_ring", spv!("nemo_gdp_ring.spv")),
     ("nemo_gdp_token", spv!("nemo_gdp_token.spv")),
     ("nemo_gdp_norm", spv!("nemo_gdp_norm.spv")),
+    ("nemo_gdp_wy_prep", spv!("nemo_gdp_wy_prep.spv")),
+    ("nemo_gdp_wy_scan", spv!("nemo_gdp_wy_scan.spv")),
     ("nemo_read", spv!("nemo_read.spv")),
     ("nemo_write", spv!("nemo_write.spv")),
     ("nemo_streams", spv!("nemo_streams.spv")),
@@ -3490,7 +3492,7 @@ impl Backend for Vk {
     }
     fn nemo_conv_chunk(&self, qkv: u64, st: u64, w: u64, y: u64, ch: usize, nt: usize, nn: usize) -> anyhow::Result<()> {
         ensure!(nt <= 65535, "nemo_conv_chunk: {nt} tokens in one launch");
-        self.run("nemo_conv_chunk", &[], [ch.div_ceil(128), nt, 1], &[&qkv, &st, &w, &y, &(ch as u32), &(nt as u32), &(nn as u32), &0u32])
+        self.run("nemo_conv_chunk", &[], [ch.div_ceil(128), nt.div_ceil(16), 1], &[&qkv, &st, &w, &y, &(ch as u32), &(nt as u32), &(nn as u32), &0u32])
     }
     fn nemo_conv_state(&self, qkv: u64, st: u64, ch: usize, nt: usize) -> anyhow::Result<()> {
         self.run("nemo_conv_chunk", &[], [ch.div_ceil(128), 1, 1], &[&qkv, &st, &0u64, &0u64, &(ch as u32), &(nt as u32), &0u32, &1u32])
@@ -3501,6 +3503,16 @@ impl Backend for Vk {
         self.run("nemo_gdp_scan", &[], [h * dv / 4, 1, 1], &[&mixed, &al, &be, &gt, &dtb, &a, &s, &o,
                  &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])?;
         self.run("nemo_gdp_norm", &[], [h, nt, 1], &[&o, &norm, &(h as u32), &(dv as u32), &eps])
+    }
+    fn nemo_gdp_wy_rows(&self) -> usize { if crate::nemochonk::forward::fast() && self.nemo_wy_ok() { 512 } else { 0 } }
+    fn nemo_gdp_wy(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
+                   scratch: u64, h: usize, nt: usize, eps: f32, dmin: Option<f32>) -> anyhow::Result<bool> {
+        if !(128..=65535).contains(&nt) || !self.nemo_wy_ok() { return Ok(false); }
+        self.run("nemo_gdp_wy_prep", &[], [nt.div_ceil(16), h, 1], &[&mixed, &al, &be, &dtb, &a, &scratch, &(h as u32), &((h * 704) as u32), &(nt as u32),
+                 &dmin.unwrap_or(0.0), &(dmin.is_some() as u32), &(1.0 / 128f32.sqrt())])?;
+        self.run("nemo_gdp_wy_scan", &[], [h, 4, 1], &[&scratch, &gt, &s, &o, &(h as u32), &(nt as u32)])?;
+        self.run("nemo_gdp_norm", &[], [h, nt, 1], &[&o, &norm, &(h as u32), &64u32, &eps])?;
+        Ok(true)
     }
     fn nemo_gdp_ring(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, rec: u64, mid: u64,
                      h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
@@ -4447,6 +4459,12 @@ impl Backend for Vk {
 }
 
 impl Vk {
+    /// Whether the device and its driver take the kernels of `nemo_gdp_wy` and `STRATA_NEMO_WY=0` does not turn them off; the caller else
+    /// runs `nemo_gdp_ring`.
+    fn nemo_wy_ok(&self) -> bool {
+        std::env::var("STRATA_NEMO_WY").as_deref() != Ok("0") && self.0.coop && self.0.llama == 0 && ["nemo_gdp_wy_prep", "nemo_gdp_wy_scan"].iter().all(|k| self.0.pipeline(&mut self.0.st(), k, &[]).is_ok())
+    }
+
     /// Sparse-attention scores of a chunk on cooperative matrices, 64 query rows a dispatch: QSA's (`nemo` None, as
     /// `qsa_score`, query r at position step[0] + r0 + r) or NemoChonk's (`nemo` = head weights and scale, as `nemo_scores`,
     /// query r at position r0 + r, keys on the f16 grid), `sst` scores a row. False, with nothing recorded, when the device

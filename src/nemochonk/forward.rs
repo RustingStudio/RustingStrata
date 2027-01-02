@@ -769,7 +769,10 @@ fn att_widths(cfg: &NemoConfig) -> [usize; 7] {
 
 // Keep the full batch for the sparse experts, but reuse the recurrent
 // workspace across successive tiles. Each tile consumes the previous
-// tile's convolution history and recurrent state on the same CUDA stream.
+// tile's convolution history and recurrent state on the same stream.
+fn gdp_tiled(be: &dyn crate::backend::Backend) -> bool { cuda_wy(be.name()) || be.nemo_gdp_wy_rows() > 0 }
+
+/// The blocked scan on CUDA (`Backend::nemo_gdp_wy`).
 fn cuda_wy(backend: &str) -> bool {
     backend == "cuda" && std::env::var("STRATA_NEMO_WY").as_deref() == Ok("1")
         && std::env::var_os("STRATA_LLAMA_NUMERICS").is_none()
@@ -782,9 +785,9 @@ fn gdp_tile(nt: usize, enabled: bool) -> usize {
     } else { nt }
 }
 
-fn gdp_workspace(cfg: &NemoConfig, nt: usize, backend: &str) -> usize {
+fn gdp_workspace(cfg: &NemoConfig, nt: usize, tiled: bool) -> usize {
     let width = crate::deepseek::mat::nemo_gdp_floats(cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
-    (gdp_tile(nt, cuda_wy(backend)) * width).div_ceil(nt.max(1))
+    (gdp_tile(nt, tiled) * width).div_ceil(nt.max(1))
 }
 
 fn round_f16(x: &[f32]) -> impl Iterator<Item = f32> + '_ { x.iter().map(|&v| f16::from_f32(v).to_f32()) }
@@ -1229,7 +1232,7 @@ impl<'a> NemoModel<'a> {
     fn chunk_sizes(&self, dv: &crate::deepseek::mat::dev::Dev, nt: usize, p0: usize, slots: bool) -> (usize, usize, usize) {
         let cfg = &self.cfg;
         let rows = if self.cdev.as_ref().is_some_and(|c| c.cap >= nt) { 0 } else { super::dev::ChunkDev::bytes(cfg.n_embd, cfg.n_expert, cfg.latent, cfg.n_used, nt) };
-        let floats = nt * gdp_workspace(cfg, nt, dv.parts[0].be.name()).max(att_widths(cfg).iter().sum());
+        let floats = nt * gdp_workspace(cfg, nt, gdp_tiled(&*dv.parts[0].be)).max(att_widths(cfg).iter().sum());
         // The scratch as the prompt's last chunk needs it, as in `lend_begin`: it grows with the keys.
         (rows + if slots { dv.stream_slots_missing() } else { 0 }, floats, self.chunk_scratch(dv, nt, self.prompt_end.max(p0 + nt)))
     }
@@ -2015,7 +2018,7 @@ impl<'a> NemoModel<'a> {
         if nt > MAX_ROWS { return None; }
         let lock = || dev::get().unwrap().lock().unwrap();
         let cfg = &self.cfg;
-        let gdp = gdp_workspace(cfg, nt, lock().parts[0].be.name());
+        let gdp = gdp_workspace(cfg, nt, gdp_tiled(&*lock().parts[0].be));
         let scr = self.chunk_scratch(&lock(), nt, p0 + nt);
         let att = lock().prepare_nemo_chunk(nt, gdp, att_widths(cfg).iter().sum(), scr)?;
         if let Some(c) = self.cdev.as_mut().filter(|c| c.cap >= nt) { c.att = att; } else {
@@ -2060,12 +2063,14 @@ impl<'a> NemoModel<'a> {
         let (mut t_mix, mut t_ffn) = (0f64, 0f64);
         // The attention layers whose cache rows wait in `kvh` (layer, slot).
         let mut pend: Vec<(usize, usize)> = vec![];
-        let tile = gdp_tile(nt, cuda_wy(lock().parts[0].be.name()));
+        let tile = gdp_tile(nt, gdp_tiled(&*lock().parts[0].be));
         // A long prompt uses nearly every expert. Queue the next layer's file reads
         // while this layer runs, skipping weights already on the card.
         let reads = (nt >= 2048 && !self.homed && !crate::weights::preloaded()
             && std::env::var_os("STRATA_DS_NOPREFETCH").is_none() && lock().parts[0].be.name() == "cuda")
             .then(crate::weights::Prefetch::start);
+        // The next block's inputs are there already (`chunk_out_next`).
+        let mut fed = false;
         for il in 0..cfg.n_layer {
             if let Some(reader) = &reads {
                 if let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = self.layers.get(il + 1).and_then(|l| l.ffn.as_ref()) {
@@ -2085,9 +2090,9 @@ impl<'a> NemoModel<'a> {
             // mixer runs (`route_chunk_dev`).
             let mark = {
                 let d = lock();
-                nd.chunk_route_in(&d, &c, il, nt, cfg.eps).expect("nemochonk: chunk router input");
+                if !fed { nd.chunk_route_in(&d, &c, il, nt, cfg.eps).expect("nemochonk: chunk router input"); }
                 let mark = self.route_chunk_dev(il, &d, &nd, &c, nt);
-                nd.chunk_mixer_in(&d, &c, il, nt, cfg.eps).expect("nemochonk: chunk block input");
+                if !fed { nd.chunk_mixer_in(&d, &c, il, nt, cfg.eps).expect("nemochonk: chunk block input"); }
                 mark
             };
             let on_card = match &self.layers[il].mixer {
@@ -2123,11 +2128,12 @@ impl<'a> NemoModel<'a> {
                 };
                 ChunkDev::up(&lock(), &c.upd, &upd).expect("nemochonk: chunk mixer output");
             }
-            nd.chunk_mixer_out(&lock(), &c, il, nt).expect("nemochonk: chunk stream write");
+            fed = nd.chunk_out_next(&lock(), &c, il, false, nt, cfg.eps).expect("nemochonk: chunk streams");
+            if !fed { nd.chunk_mixer_out(&lock(), &c, il, nt).expect("nemochonk: chunk stream write"); }
             t_mix += t1.elapsed().as_secs_f64();
             let t1 = std::time::Instant::now();
             if let Some((_, _, ffn)) = &self.layers[il].ffn {
-                nd.chunk_ffn_in(&lock(), &c, il, nt, cfg.eps).expect("nemochonk: chunk FFN input");
+                if !fed { nd.chunk_ffn_in(&lock(), &c, il, nt, cfg.eps).expect("nemochonk: chunk FFN input"); }
                 let on_card = match ffn {
                     Ffn::Moe { .. } => self.moe_chunk_dev(il, &nd, &c, nt, mark, routed),
                     // Dense activations share the recurrent workspace too.
@@ -2138,7 +2144,8 @@ impl<'a> NemoModel<'a> {
                     }),
                 };
                 if on_card {
-                    nd.chunk_ffn_out(&lock(), &c, il, nt).expect("nemochonk: chunk FFN stream write");
+                    fed = nd.chunk_out_next(&lock(), &c, il, true, nt, cfg.eps).expect("nemochonk: chunk streams");
+                    if !fed { nd.chunk_ffn_out(&lock(), &c, il, nt).expect("nemochonk: chunk FFN stream write"); }
                     t_ffn += t1.elapsed().as_secs_f64();
                     continue;
                 }
@@ -2156,6 +2163,7 @@ impl<'a> NemoModel<'a> {
                 let d = lock();
                 ChunkDev::up(&d, &c.upd, &upd).expect("nemochonk: chunk FFN output");
                 nd.chunk_ffn_out(&d, &c, il, nt).expect("nemochonk: chunk FFN stream write");
+                fed = false;
             }
             t_ffn += t1.elapsed().as_secs_f64();
         }
@@ -3508,7 +3516,7 @@ impl<'a> NemoModel<'a> {
         const MARGIN: usize = 256 << 20;
         let room = d.room_left();
         let (tier_free, edge) = (d.tier_free(), d.tier_portion());
-        let gdp = 4 * nt * gdp_workspace(cfg, nt, d.parts[0].be.name()).max(att_widths(cfg).iter().sum());
+        let gdp = 4 * nt * gdp_workspace(cfg, nt, gdp_tiled(&*d.parts[0].be)).max(att_widths(cfg).iter().sum());
         let rows = if self.cdev.as_ref().is_some_and(|c| c.cap >= nt) { 0 } else {
             super::dev::ChunkDev::bytes(cfg.n_embd, cfg.n_expert, cfg.latent, cfg.n_used, nt)
         };

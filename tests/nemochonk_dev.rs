@@ -1311,9 +1311,8 @@ fn cuda_pinned_experts_upload_in_order() {
 /// through a full tile, a one-token tail and a partial final tile.
 #[test]
 fn nemo_wy_prompt_and_state() {
-    if std::env::var("STRATA_NEMO_WY").as_deref() != Ok("1") { return; }
     for (name, gpu) in common::backends() {
-        if name != "cuda" { continue; }
+        if name != "vulkan" && (name != "cuda" || std::env::var("STRATA_NEMO_WY").as_deref() != Ok("1")) { continue; }
         let g = &*gpu;
         let (h, dk, dv) = (24, 128, 64);
         let ch = h * 704;
@@ -1323,7 +1322,7 @@ fn nemo_wy_prompt_and_state() {
         let dtb = common::up(g, &rand(h, &mut seed, 1.0));
         let a = common::up(g, &vec![-0.25f32; h]);
         let norm = common::up(g, &rand(h * dv, &mut seed, 1.0));
-        for (nt, floor) in [(128, None), (129, Some(-0.1)), (255, Some(-0.02))] {
+        for (nt, floor) in [(128, None), (129, Some(-0.1)), (255, Some(-0.02)), (4096, None)] {
             let mut mixed = rand(nt * ch, &mut seed, 1.0);
             for row in mixed.chunks_mut(ch) {
                 for v in row[..4 * dk * h].chunks_mut(dk) {
@@ -1341,7 +1340,7 @@ fn nemo_wy_prompt_and_state() {
             if !g.nemo_gdp_wy(m.addr(), al.addr(), be.addr(), gt.addr(), dtb.addr(), a.addr(), norm.addr(), s.addr(), out.addr(),
                               tmp.addr(), h, nt, 1e-5, floor).unwrap() {
                 eprintln!("skipping WY scan on unsupported device");
-                return;
+                continue;
             }
             g.nemo_gdp_scan(m.addr(), al.addr(), be.addr(), gt.addr(), dtb.addr(), a.addr(), norm.addr(), reference.addr(), want.addr(),
                             h, dk, dv, 3, nt, ch, 1.0 / 128f32.sqrt(), 1e-5, floor).unwrap();
@@ -1350,6 +1349,14 @@ fn nemo_wy_prompt_and_state() {
                 let err = (x.iter().zip(&y).map(|(x, y)| (x - y).powi(2)).sum::<f32>() / y.iter().map(|v| v * v).sum::<f32>()).sqrt();
                 eprintln!("{nt} WY {what} relative error {err}");
                 assert!(err < 0.015);
+                // The total hides a single wrong token or row. A token's output is h * dv values, a row of the state dk. Both states go on
+                // from chunk to chunk, so this covers a scan that starts from the state of the one before. On Vulkan the rounding to f16
+                // leaves up to 7.3e-4 of a token and 9.8e-4 of a row (RX 9070 XT).
+                let (len, most) = if what == "output" { (h * dv, 0.002) } else { (dk, 0.0025) };
+                let worst = x.chunks(len).zip(y.chunks(len)).map(|(x, y)|
+                    (x.iter().zip(y).map(|(x, y)| (x - y).powi(2)).sum::<f32>() / y.iter().map(|v| v * v).sum::<f32>()).sqrt()).fold(0f32, f32::max);
+                eprintln!("{nt} WY {what} worst relative error of a {} {worst}", if what == "output" { "token" } else { "row" });
+                assert!(name != "vulkan" || worst < most, "{nt}: {what} {worst}");
             }
         }
     }

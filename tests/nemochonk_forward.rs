@@ -973,6 +973,9 @@ fn rows_grow_in_place_and_read_as_on_the_host() {
         std::env::set_var("STRATA_DS_BACKEND", bk);
         std::env::set_var("STRATA_NEMO_NOADMIT", "1");
         std::env::set_var("STRATA_NEMO_CHUNK", "2100");
+        // This test is about rows that grow. The blocked recurrent scan on Vulkan rounds differently from the host's, which turns a
+        // close choice in this model of random weights and shows as a jump in a decode step (`nemo_wy_prompt_and_state` checks the scan).
+        std::env::set_var("STRATA_NEMO_WY", "0");
     }
     let g = Gguf::open(&path).unwrap();
     let run = |n: usize, card: bool| {
@@ -1005,7 +1008,7 @@ fn rows_grow_in_place_and_read_as_on_the_host() {
     rusting_strata::vulkan::NO_PORTIONS.store(false, std::sync::atomic::Ordering::Relaxed);
     assert!(before.iter().all(|r| r.1 == 4096) && after.iter().all(|r| r.1 > 4102 && r.2 == 4102), "{after:?} after {before:?}");
     // SAFETY: ENV_LOCK held.
-    unsafe { for v in ["STRATA_NEMO_NOADMIT", "STRATA_NEMO_CHUNK", "STRATA_NEMO_FAST"] { std::env::remove_var(v); } }
+    unsafe { for v in ["STRATA_NEMO_NOADMIT", "STRATA_NEMO_CHUNK", "STRATA_NEMO_FAST", "STRATA_NEMO_WY"] { std::env::remove_var(v); } }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

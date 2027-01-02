@@ -3406,14 +3406,27 @@ pub(crate) mod dev {
                 let flags = if i == 0 { 0 } else { crate::backend::SAME_X };
                 if nt <= 4 { p.be.gemvn(w, x, n_in, *yo, *st, nt) } else { p.be.gemm_dense(w, nt, x, n_in, *yo, *st, flags) }
             })).ok()?;
-            p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
-            p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
-            // conv_state was the last reader of qkv. Reuse it for the blocked scan.
-            let blocked = (dk, dv, r) == (128, 64, 3) && p.be.nemo_gdp_wy(
-                mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd,
-                qkv, h, nt, eps, dmin).expect("nemochonk: blocked prompt scan");
-            if !blocked {
-                p.be.nemo_gdp_ring(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, rec, 0, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            // The blocked scan takes a long chunk a few hundred tokens at a time (`nemo_gdp_wy_rows`): what the convolution writes for them and
+            // the scan's workspace then stay in the card's cache. Both lie in `mixed`; the last run takes what would be a short one after it.
+            let run = p.be.nemo_gdp_wy_rows();
+            let wy = (dk, dv, r) == (128, 64, 3) && (run > 0 || p.be.name() == "cuda");
+            let runs = wy && run > 0 && nt >= 4 * run;
+            let mut t = 0;
+            while t < nt {
+                let n = if runs && nt - t >= 2 * run { run } else { nt - t };
+                let at = |b: u64, w: usize| b + (4 * t * w) as u64;
+                p.be.nemo_conv_chunk(at(qkv, ch), g.conv.addr(), g.conv_w.addr(), mixed, ch, n, h * (1 + r)).ok()?;
+                p.be.nemo_conv_state(at(qkv, ch), g.conv.addr(), ch, n).ok()?;
+                // conv_state was the last reader of these rows of qkv: a chunk in one run lends them.
+                let scratch = if runs { mixed + (4 * 2 * run * ch) as u64 } else { qkv };
+                let blocked = wy && p.be.nemo_gdp_wy(
+                    mixed, at(al, h), at(be, r * h), at(gt, h * dv), g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), at(rd, h * dv),
+                    scratch, h, n, eps, dmin).expect("nemochonk: blocked prompt scan");
+                if !blocked {
+                    p.be.nemo_gdp_ring(mixed, at(al, h), at(be, r * h), at(gt, h * dv), g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), at(rd, h * dv), rec, 0, h, dk, dv, r, n, ch,
+                        1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+                }
+                t += n;
             }
             if nt <= 4 { p.be.gemvn(&ts[6], rd, o.cols, y, o.rows, nt).ok()?; } else { p.be.gemm_dense(&ts[6], nt, rd, o.cols, y, o.rows, 0).ok()?; }
             // All seven matrices are resident: `owned` holds no staged copy the launches would read.

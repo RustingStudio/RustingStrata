@@ -5,9 +5,11 @@ layout(local_size_x = 128) in;
 // NemoChonk recurrent layer, a chunk of nt tokens, step 1: the causal conv (4 taps) and SiLU over [3 state rows, the
 // chunk's rows], then the l2 norm of the first `nn` groups of 128 channels (q, then the r updates of k), as nemo_gdp
 // does for one token: x / sqrt(sum x^2 + 1e-6). qkv and y are [nt][ch]; the state is [3][ch], oldest row first.
-// mode 0: y = conv(qkv). Workgroup (x, t) = channels 128 * x.., token t. Reads the state only.
+// mode 0: y = conv(qkv). Workgroup (x, y) = channels 128 * x.., tokens T * y .. in turn, so that each input is read once, not for 4
+// tokens. Reads the state only.
 // mode 1: the state becomes the last three input rows. Run after mode 0; workgroup x = channels.
 layout(push_constant) uniform P { F32 qkv; F32 state; F32 w; F32 y; uint ch; uint nt; uint nn; uint mode; } p;
+const uint T = 16;
 float inp(uint i, uint c) { return i < 3 ? p.state.v[i * p.ch + c] : p.qkv.v[(i - 3) * p.ch + c]; }
 void main() {
     uint c = gl_GlobalInvocationID.x, ch = p.ch;
@@ -17,13 +19,19 @@ void main() {
         p.state.v[c] = a; p.state.v[ch + c] = b; p.state.v[2 * ch + c] = d;
         return;
     }
-    uint t = gl_WorkGroupID.y;
-    float v = 0.0;
-    if (c < ch) {
-        float acc = 0.0;
-        for (uint k = 0; k < 4; k++) acc += p.w.v[c * 4 + k] * inp(t + k, c);
-        v = silu(acc);
+    uint t0 = gl_WorkGroupID.y * T;
+    float w[4], x[3];
+    [[unroll]] for (uint k = 0; k < 4; k++) w[k] = c < ch ? p.w.v[c * 4 + k] : 0.0;
+    [[unroll]] for (uint k = 0; k < 3; k++) x[k] = c < ch ? inp(t0 + k, c) : 0.0;
+    for (uint t = t0; t < min(t0 + T, p.nt); t++) {
+        float v = 0.0;
+        if (c < ch) {
+            float n = inp(t + 3, c), acc = 0.0;
+            acc += w[0] * x[0]; acc += w[1] * x[1]; acc += w[2] * x[2]; acc += w[3] * n;
+            x[0] = x[1]; x[1] = x[2]; x[2] = n;
+            v = silu(acc);
+        }
+        if (gl_WorkGroupID.x < p.nn) v *= fdiv(1.0, sqrt_(block_sum(v * v) + 1e-6));
+        if (c < ch) p.y.v[t * ch + c] = v;
     }
-    if (gl_WorkGroupID.x < p.nn) v *= fdiv(1.0, sqrt_(block_sum(v * v) + 1e-6));
-    if (c < ch) p.y.v[t * ch + c] = v;
 }

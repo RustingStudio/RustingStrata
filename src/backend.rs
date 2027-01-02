@@ -892,6 +892,8 @@ pub trait Backend: Send {
     #[allow(clippy::too_many_arguments)]
     fn nemo_gdp_wy(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64,
                    _scratch: u64, _h: usize, _nt: usize, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<bool> { Ok(false) }
+    /// Tokens `nemo_gdp_wy` wants at a time in a long chunk, with the convolution before it. 0: the whole chunk, or no blocked scan.
+    fn nemo_gdp_wy_rows(&self) -> usize { 0 }
 
     /// `nemo_gdp_scan` with each token's decay, betas and inner products of the keys and the query computed ahead of the
     /// serial steps, into `rec` [nt][h][16] (scratch). Rounds differently from `nemo_gdp_scan`. `mid` (0: none): the state

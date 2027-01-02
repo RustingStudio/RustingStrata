@@ -751,6 +751,26 @@ impl NemoDev {
         ChunkDev::down(d, &c.cur, self.n, nt)
     }
 
+    /// The output `c.upd` of layer `il`'s mixer (`ffn` false) or FFN into the streams, and from the new values, not read back, what reads
+    /// them next: the FFN's block input, or the next layer's router and mixer inputs. True when it did both: the backend has the kernel
+    /// (`Backend::nemo_streams`) and a block follows.
+    pub fn chunk_out_next(&self, d: &Dev, c: &ChunkDev, il: usize, ffn: bool, nt: usize, eps: f32) -> Option<bool> {
+        let (l, n) = (&self.layers[il], self.n);
+        if !be(d).nemo_streams_ok() { return Some(false); }
+        let hc = if ffn { &l.ffn.as_ref()?.hc } else { &l.attn_hc };
+        let mut reads = vec![];
+        match (&l.ffn, self.layers.get(il + 1)) {
+            (Some(f), _) if !ffn => reads.push((f.hc.read(), Self::a(&f.norm), c.cur.addr(), n)),
+            (_, Some(next)) => {
+                if let Some(DevFfn { route: Some((w, norm)), .. }) = &next.ffn { reads.push((Self::a(w), Self::a(norm), c.routed.addr(), n)); }
+                reads.push((next.attn_hc.read(), Self::a(&next.attn_norm), c.cur.addr(), n));
+            }
+            _ => return Some(false),
+        }
+        be(d).nemo_streams(c.xs.addr(), hc.mix(), hc.write(), c.upd.addr(), 0, &reads, n, eps, nt).ok()?;
+        Some(true)
+    }
+
     /// The FFN's output `c.upd` into the streams.
     pub fn chunk_ffn_out(&self, d: &Dev, c: &ChunkDev, il: usize, nt: usize) -> Option<()> {
         let f = self.layers[il].ffn.as_ref()?;
