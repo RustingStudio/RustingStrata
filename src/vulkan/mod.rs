@@ -592,6 +592,8 @@ struct State {
     /// copies inside `beside` use `staging` as a ring, waiting only for these; `cstaged`: a compute-queue copy reads
     /// it too (until the next wait).
     tring: std::collections::VecDeque<(usize, usize, u64)>,
+    /// The `staging` ranges the compute queue's copies read since the last wait, with the value of `csem` that ends each.
+    cring: std::collections::VecDeque<(usize, usize, u64)>,
     cstaged: bool,
     /// Last values signalled on `csem` and `tsem`; `bwait` as above; the next compute submit waits for `tsem` to
     /// reach `twait` (0: no wait).
@@ -1168,7 +1170,7 @@ impl Vk {
         let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None) }?;
         let st = State { token: None, turn: None, pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, gemmi_r: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, batch_xq_used: false, #[cfg(test)] batch_xq_prebarriers: 0, beside: false, tpool, tcur: None,
-            tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0, copy_bwait: 0,
+            tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0, copy_bwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), hosts: BTreeMap::new(), err: Default::default(), moe_ind: Default::default(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
@@ -1610,6 +1612,7 @@ impl Inner {
                     (t.cval, t.tval) = (0, 0);
                 }
                 st.tring.clear();
+                st.cring.clear();
                 st.cstaged = false;
                 st.cwait = 0;
                 st.copy_bwait = 0;
@@ -1705,6 +1708,19 @@ impl Inner {
         }
         Ok(())
     }
+
+    /// Wait for the compute submits whose copies read `staging` bytes `at .. at + n`.
+    fn cring_wait(&self, st: &mut State, at: usize, n: usize) -> anyhow::Result<()> {
+        if let Some(v) = st.cring.iter().filter(|r| r.0 < at + n && at < r.1).map(|r| r.2).max() {
+            if v > st.cval { self.submit(st, None, false)?; }
+            unsafe { self.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.csem]).values(&[v]), u64::MAX) }?;
+            st.cring.retain(|r| r.2 > v);
+        }
+        Ok(())
+    }
+
+    /// Whether the transfer queue still has copies to make.
+    fn copying(&self, st: &State) -> anyhow::Result<bool> { Ok(self.tq.is_some() && unsafe { self.dev.get_semaphore_counter_value(self.tsem) }? < st.tval) }
 
     /// The open transfer command buffer, begun if needed.
     fn topen(&self, st: &mut State) -> anyhow::Result<vk::CommandBuffer> {
@@ -2562,6 +2578,7 @@ impl Backend for Vk {
                 }
                 let at = st.staged;
                 self.0.ring_wait(&mut st, at, c.len())?;
+                self.0.cring_wait(&mut st, at, c.len())?;
                 let (b, o) = st.find(dst.addr() + (off + i * STAGING) as u64, c.len())?;
                 unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), (st.map + at) as *mut u8, c.len()) };
                 let cb = self.0.topen(&mut st)?;
@@ -2575,14 +2592,21 @@ impl Backend for Vk {
             return Ok(());
         }
         for (i, c) in src.chunks(STAGING).enumerate() {
-            if st.staged + c.len() > STAGING { self.0.flush(&mut st)?; }
+            if st.staged + c.len() > STAGING {
+                // Beside long copies on the transfer queue (a prompt's experts) back to the start without a wait for them: the
+                // copies that read it there are long through.
+                if st.cstaged && self.0.copying(&st)? { st.staged = 0; } else { self.0.flush(&mut st)?; }
+            }
             // Submit the work recorded so far first, so the GPU runs it while the host fills staging.
             if st.cur.is_some() && st.ops != st.copied.0 { self.0.submit(&mut st, None, false)?; }
             let (b, o) = st.find(dst.addr() + (off + i * STAGING) as u64, c.len())?;
             let at = st.staged;
             self.0.ring_wait(&mut st, at, c.len())?;
+            self.0.cring_wait(&mut st, at, c.len())?;
             unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), (st.map + at) as *mut u8, c.len()) };
             let cb = self.0.open_cb(&mut st)?;
+            let end = st.cval + 1;
+            st.cring.push_back((at, at + c.len(), end));
             let r = vk::BufferCopy::default().src_offset(at as u64).dst_offset(o).size(c.len() as u64);
             unsafe { self.0.dev.cmd_copy_buffer(cb, st.staging.0, b, &[r]) };
             // Inside `batch` the copy may overlap the dispatches after it; the batch ends with a barrier.
@@ -2799,17 +2823,28 @@ impl Backend for Vk {
         }
         let mut st = self.0.st();
         ensure!(!st.beside, "htod_side_many inside beside");
-        let mut runs: Vec<((vk::Buffer, vk::Buffer), Vec<vk::BufferCopy>)> = vec![];
-        let mut bytes = 0;
-        for &(s, d) in copies {
-            let Some((sb, so)) = st.home_of(s) else { anyhow::bail!("htod_side_many: a source outside alloc_host_mapped memory") };
-            let (db, d_o) = st.find(d, s.len())?;
-            let r = vk::BufferCopy::default().src_offset(so).dst_offset(d_o).size(s.len() as u64);
-            match runs.last_mut() { Some(x) if x.0 == (sb, db) => x.1.push(r), _ => runs.push(((sb, db), vec![r])) }
-            bytes += s.len();
+        let bytes: usize = copies.iter().map(|c| c.0.len()).sum();
+        // Several submits: compute work that waits for an earlier mark was seen to start only when the transfer submit running at that
+        // time is through, 18 ms late with a layer's 1.7 GB in one. At most 14, since two layers' copies are queued at a time and
+        // amdgpu takes 32 submits of a queue before the next one blocks.
+        let piece = (128 << 20).max(bytes.div_ceil(14));
+        let mut left = copies;
+        while !left.is_empty() {
+            let mut runs: Vec<((vk::Buffer, vk::Buffer), Vec<vk::BufferCopy>)> = vec![];
+            let (mut n, mut at) = (0, 0);
+            while at < piece && n < left.len() {
+                let (s, d) = left[n];
+                let Some((sb, so)) = st.home_of(s) else { anyhow::bail!("htod_side_many: a source outside alloc_host_mapped memory") };
+                let (db, d_o) = st.find(d, s.len())?;
+                let r = vk::BufferCopy::default().src_offset(so).dst_offset(d_o).size(s.len() as u64);
+                match runs.last_mut() { Some(x) if x.0 == (sb, db) => x.1.push(r), _ => runs.push(((sb, db), vec![r])) }
+                (n, at) = (n + 1, at + s.len());
+            }
+            left = &left[n..];
+            let cb = self.0.topen(&mut st)?;
+            for ((sb, db), rs) in &runs { unsafe { self.0.dev.cmd_copy_buffer(cb, *sb, *db, rs) }; }
+            if !left.is_empty() { self.0.tsubmit(&mut st)?; }
         }
-        let cb = self.0.topen(&mut st)?;
-        for ((sb, db), rs) in &runs { unsafe { self.0.dev.cmd_copy_buffer(cb, *sb, *db, rs) }; }
         crate::backend::SIDE_BYTES.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
@@ -6970,6 +7005,39 @@ fn vulkan_htod_copies_from_mapped_host_memory_in_place() {
     assert!(read(0, 1 << 20) == other);
     drop(home);
     assert!(vk.0.st().hosts.is_empty());
+}
+
+/// Uploads of more than the staging holds go on while the transfer queue is busy: they wait for their own copies, not for those.
+#[test]
+fn uploads_wrap_the_staging_beside_a_long_copy() {
+    let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    if vk.0.tq.is_none() { eprintln!("SKIP: no transfer queue"); return; }
+    const PIECE: usize = 5 << 20;
+    let pieces = STAGING / PIECE + 4;
+    let (home, p) = vk.alloc_host_mapped(1 << 20).unwrap().unwrap();
+    // SAFETY: the mapping is `home`'s, which outlives the copy.
+    let side = unsafe { std::slice::from_raw_parts_mut(p, 1 << 20) };
+    side.fill(7);
+    let (to, dst) = (vk.alloc(1 << 20).unwrap(), vk.alloc(pieces * PIECE).unwrap());
+    // The copy starts after the compute submit of the last piece (each is one), long after the staging is full.
+    let held = vk.0.st().cval + pieces as u64;
+    vk.side_waits(held as usize).unwrap();
+    vk.htod_side_many(&[(&*side, to.addr())]).unwrap();
+    let copied = vk.side_mark().unwrap() as u64;
+    let src: Vec<Vec<u8>> = (0..pieces).map(|i| (0..PIECE).map(|b| (b / 4096 + 31 * i) as u8).collect()).collect();
+    for (i, s) in src.iter().enumerate() {
+        vk.htod(s, &dst, i * PIECE).unwrap();
+        let (done, staged) = (unsafe { vk.0.dev.get_semaphore_counter_value(vk.0.tsem) }.unwrap(), vk.0.st().staged);
+        if i + 1 == pieces - 1 { assert!(done < copied && staged < STAGING / 2, "the uploads waited for the other queue"); }
+    }
+    vk.0.submit(&mut vk.0.st(), None, false).unwrap();
+    let mut got = vec![0u8; pieces * PIECE];
+    vk.dtoh(&dst, 0, &mut got).unwrap();
+    assert!(got.chunks_exact(PIECE).zip(&src).all(|(a, b)| a == b));
+    let mut got = vec![0u8; 1 << 20];
+    vk.dtoh(&to, 0, &mut got).unwrap();
+    assert!(got.iter().all(|&b| b == 7));
+    drop(home);
 }
 
 #[test]
