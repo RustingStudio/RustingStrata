@@ -1364,6 +1364,9 @@ impl Vk {
     }
 }
 
+/// The bytes `q8_x` takes for `rows` rows of x with what it keeps beside the integers.
+fn q8_bytes(rows: usize, cols: usize) -> usize { rows * (cols + cols / 8 + cols / 4) }
+
 // Adapted from Andrey Svininykh's #472 (6354065e).
 // Only submitted signals are safe to wait on during recovery.
 fn submit_signal(value: &mut u64, submit: impl FnOnce(u64) -> Result<(), vk::Result>) -> Result<(), vk::Result> {
@@ -2188,7 +2191,7 @@ impl Vk {
 
 impl Vk {
     fn q8_mutex(&self, n_x: usize, cols: usize) -> &Mutex<(Buf, Option<[u64; 4]>)> {
-        let need = n_x * (cols + cols / 8 + cols / 4);
+        let need = q8_bytes(n_x, cols);
         if n_x <= crate::cpu_worker::TMAX && need <= (1 << 20) { &self.4 } else { &self.3 }
     }
 
@@ -2205,7 +2208,7 @@ impl Vk {
         if !self.mmq_ty(ty) || !cols.is_multiple_of(128) { return Ok(None); }
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         if q8.1 == key { return Ok(Some(q8.0.addr())); }
-        let need = n_x * (cols + cols / 8 + cols / 4);
+        let need = q8_bytes(n_x, cols);
         if q8.0.len() < need {
             if self.0.margin.load(std::sync::atomic::Ordering::Relaxed) > 0 && q8.0.len() >= 1 << 20 {
                 q8.0 = Buf::new(0, 0, ());
@@ -2659,6 +2662,13 @@ impl Backend for Vk {
 
     fn set_vram_margin(&self, bytes: usize) { self.0.margin.store(bytes, std::sync::atomic::Ordering::Relaxed) }
     fn set_chunk_kernels(&self, on: bool) { self.0.chunk_kernels.store(on, std::sync::atomic::Ordering::Relaxed) }
+
+    /// The quantized x of `gemmi` (`q8_x`) and the buffer of `gemm_tiles` (`tile_room`).
+    fn chunk_scratch_left(&self, rows: usize, cols: usize) -> usize {
+        if self.0.coop_i8 == 0 { return 0; }
+        let (x, w) = self.tile_bytes();
+        q8_bytes(rows, cols).saturating_sub(self.3.lock().unwrap().0.len()) + if self.8.get().is_none() { x + 4 * I8D_ROWS + w } else { 0 }
+    }
 
     fn reserve_q8(&self, bytes: usize) -> anyhow::Result<bool> {
         if bytes <= (1 << 20) || (self.0.coop_i8 == 0 && !self.0.dp4) { return Ok(false); }

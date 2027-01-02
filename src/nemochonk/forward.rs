@@ -188,6 +188,8 @@ pub struct NemoModel<'a> {
     /// Host-mapped memory where an on-card chunk's attention layers leave their rounded K, V and indexer-key rows
     /// (f32, `cdev`'s capacity of each a layer) for `kv`, read once the chunk is through: (buffer, pointer, tokens).
     kvh: Option<(crate::backend::Buf, usize, usize)>,
+    /// The embeddings of a prompt chunk, in memory the card copies from: its buffer, host address and rows (`ChunkDev::start`, `head_embs_ahead`).
+    embh: Option<(crate::backend::Buf, usize, usize)>,
     /// The chunk buffers on the card are those of a chunk that ran beside the expert cache, without a loan of it: they stay
     /// for the next such chunk until a loan or the rows of the context need their room (`drop_chunk`).
     chunk_stays: bool,
@@ -888,12 +890,32 @@ pub(super) struct Lend {
     at: Vec<Vec<(u64, u64)>>,
     /// Per MoE layer, its copies (address and bytes in the experts' host memory, staging, expert).
     copies: Vec<Vec<(usize, usize, u64, usize)>>,
+    /// Like `copies`, the experts that stay on the card from their first copy to the end of the prompt, as long as that is to come; and how many
+    /// experts the layer's last copy brought of them.
+    first: Vec<Vec<(usize, usize, u64, usize)>>,
+    brought: Vec<usize>,
     /// Per MoE layer, the transfer-queue mark of its copy; per staging half, the compute mark after its last reader.
     copied: Vec<usize>,
     done: [usize; 2],
     /// Per MoE layer and expert, the tokens routed to it in this prompt, and whether it was in VRAM before the loan.
     uses: Vec<Vec<u32>>,
     had: Vec<Vec<bool>>,
+}
+
+/// An attention layer's share of `NemoModel::kvh`: its address and rows; K, V (`hd` floats a row) and the indexer keys (`id`) one after the other.
+struct KvhRows { at: usize, cap: usize, hd: usize, id: usize }
+
+impl KvhRows {
+    /// The first `nt` rows behind those in `kv`, once the card has written them.
+    fn append(&self, kv: &mut Kv, nt: usize) {
+        let (cap, hd, id) = (self.cap, self.hd, self.id);
+        // SAFETY: the share holds `cap (2 hd + id)` floats, which the card wrote before the caller's wait; nothing writes until the next
+        // chunk, which begins after this one has collected every reader.
+        let at = |o: usize, n: usize| unsafe { std::slice::from_raw_parts((self.at as *const f32).add(o), n) };
+        kv.k.extend_from_slice(at(0, nt * hd));
+        kv.v.extend_from_slice(at(cap * hd, nt * hd));
+        kv.idx.extend_from_slice(at(2 * cap * hd, nt * id));
+    }
 }
 
 impl<'a> NemoModel<'a> {
@@ -1033,6 +1055,7 @@ impl<'a> NemoModel<'a> {
             pin: g.moe.pin,
             cdev: None,
             kvh: None,
+            embh: None,
             chunk_stays: false,
             prompt_end: 0,
             prompt_total: 0,
@@ -1235,7 +1258,7 @@ impl<'a> NemoModel<'a> {
         if !self.homed || !card_prompt() || self.dumping() { return false; }
         let mut w = self.ways.lock().unwrap();
         if let Some((p, n, _, plan)) = w.plan && (p, n) == (p0, nt) { return plan.routed; }
-        let lent = self.lend.lock().unwrap().as_ref().map(|l| l.copies.iter().flatten().map(|c| c.1).sum::<usize>());
+        let lent = self.lend.lock().unwrap().as_ref().map(|l| l.copies.iter().chain(&l.first).flatten().map(|c| c.1).sum::<usize>());
         let mut plan = w.ways.plan(nt, lent.unwrap_or_else(|| self.off_card().1), lent.is_some());
         plan.routed = w.forced.unwrap_or(plan.routed);
         w.plan = Some((p0, nt, lent.is_some(), plan));
@@ -2081,10 +2104,12 @@ impl<'a> NemoModel<'a> {
             let halves = self.halves_ok(&lock());
             self.cdev = Some(ChunkDev::new(&lock(), halves, cfg.n_embd, cfg.n_expert, cfg.latent, cfg.n_used, nt, att)?);
             self.kvh = None;
+            self.embh = None;
             // One more for an MTP head (`head_rows_chunk`), whose rows of the decode step before come on top of the chunk's.
             let na = self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count() + self.mtp.is_some() as usize;
             let cap = nt + if self.mtp.is_some() { super::dev::ROWS } else { 0 };
             self.kvh = lock().parts[0].be.alloc_host_mapped(4 * na * cap * (2 * cfg.head_dim + cfg.idx_dim)).ok().flatten().map(|(b, p)| (b, p as usize, cap));
+            self.embh = lock().parts[0].be.alloc_host_mapped(4 * nt * cfg.n_embd).ok().flatten().map(|(b, p)| (b, p as usize, nt));
         }
         Some(())
     }
@@ -2104,9 +2129,11 @@ impl<'a> NemoModel<'a> {
         let routed = self.ways.lock().unwrap().plan.is_some_and(|(p, n, _, w)| (p, n) == (p0, nt) && w.routed);
         let t_way = std::time::Instant::now();
         self.way_begin(nt, p0);
-        // Before the experts' copies: where the upload fills the staging memory it waits for every copy under way, and those of the first
-        // two MoE layers take longer than the layers before them.
-        self.cdev.as_ref().unwrap().start(&lock(), n, nt, |t, e| self.tok_embd.row_into(toks[t] as usize, e)).expect("nemochonk: chunk embedding");
+        // Before the experts' copies, which would take a share of the bus. They are not in a hurry: the third one waits for the first MoE layer's
+        // work in any case, which ends after the first two copies.
+        // SAFETY: `embh` holds `cap` rows of `n` floats; the chunk before, whose copies read it, ended with a wait for both queues.
+        let host = self.embh.as_ref().filter(|h| h.2 >= nt).map(|h| (&h.0, unsafe { std::slice::from_raw_parts_mut(h.1 as *mut f32, n * nt) }));
+        self.cdev.as_ref().unwrap().start(&lock(), n, nt, host, |t, e| self.tok_embd.row_into(toks[t] as usize, e)).expect("nemochonk: chunk embedding");
         self.lend_issue(routed);
         self.kv_to_host();
         // Trunk rows of the last steps still wait on the card for the MTP head: they come down while the model has its device buffers.
@@ -2119,12 +2146,17 @@ impl<'a> NemoModel<'a> {
         let (mut t_mix, mut t_ffn) = (0f64, 0f64);
         // The attention layers whose cache rows wait in `kvh` (layer, slot).
         let mut pend: Vec<(usize, usize)> = vec![];
+        // Those a thread takes over as soon as the card is through with them.
+        let mut taken: Vec<(usize, std::thread::JoinHandle<Kv>)> = vec![];
         let tile = gdp_tile(nt, gdp_tiled(&*lock().parts[0].be));
         // A long prompt uses nearly every expert. Queue the next layer's file reads
         // while this layer runs, skipping weights already on the card.
         let reads = (nt >= 2048 && !self.homed && !crate::weights::preloaded()
             && std::env::var_os("STRATA_DS_NOPREFETCH").is_none() && lock().parts[0].be.name() == "cuda")
             .then(crate::weights::Prefetch::start);
+        // The MTP head's embeddings on their way into `c.routed`, which no layer after the last with experts uses.
+        let last_moe = self.layers.iter().rposition(|l| matches!(l.ffn, Some((_, _, Ffn::Moe { .. }))));
+        let mut ahead = None;
         // The next block's inputs are there already (`chunk_out_next`).
         let mut fed = false;
         for il in 0..cfg.n_layer {
@@ -2166,7 +2198,14 @@ impl<'a> NemoModel<'a> {
                 Mixer::Attn { .. } => {
                     let mut kv = std::mem::take(&mut self.kv[il]);
                     let done = self.attention_chunk_dev(il, &nd, &c, p0, nt, &mut kv, &mut pend);
-                    self.kv[il] = kv;
+                    match pend.last().copied().filter(|p| p.0 == il).and_then(|p| Some((p, self.kv_signal()?))) {
+                        Some(((_, slot), wait)) => {
+                            pend.pop();
+                            let rows = self.kvh_rows(slot);
+                            taken.push((il, std::thread::spawn(move || { wait(); rows.append(&mut kv, nt); kv })));
+                        }
+                        None => self.kv[il] = kv,
+                    }
                     done
                 }
             };
@@ -2204,6 +2243,7 @@ impl<'a> NemoModel<'a> {
                     }),
                 };
                 if on_card {
+                    if Some(il) == last_moe { ahead = self.head_embs_ahead(&c, nt); }
                     fed = nd.chunk_out_next(&lock(), &c, il, true, nt, cfg.eps, None).expect("nemochonk: chunk streams");
                     if !fed { nd.chunk_ffn_out(&lock(), &c, il, nt).expect("nemochonk: chunk FFN stream write"); }
                     t_ffn += t1.elapsed().as_secs_f64();
@@ -2231,7 +2271,7 @@ impl<'a> NemoModel<'a> {
         }
         self.on_device = true;
         // An MTP head reads the normed trunk row of every token: on the card, or read back for `head_catch_up`.
-        self.rows = if self.mtp.is_some() && self.head_rows_chunk(&nd, &c, p0, nt).is_none() { nd.chunk_rows(&lock(), &c, nt, cfg.eps).expect("nemochonk: chunk rows readback").into_iter().map(super::dev::Row::Host).collect() } else { vec![] };
+        self.rows = if self.mtp.is_some() && self.head_rows_chunk(&nd, &c, p0, nt, ahead).is_none() { nd.chunk_rows(&lock(), &c, nt, cfg.eps).expect("nemochonk: chunk rows readback").into_iter().map(super::dev::Row::Host).collect() } else { vec![] };
         let logits = if want { nd.head_at(&lock(), &self.out_w, c.row(n, nt - 1), c.half(), cfg.eps).expect("nemochonk: head") } else {
             // The chunk's work must finish before the next one reuses the rows: a wait without a readback is a 1-float read.
             let d = lock();
@@ -2243,6 +2283,7 @@ impl<'a> NemoModel<'a> {
         self.cdev = Some(c);
         self.chunk_stays = routed && self.lend.lock().unwrap().is_none();
         if !pend.is_empty() { self.kv_from_host_mapped(&pend, nt); }
+        for (il, t) in taken { self.kv[il] = t.join().expect("nemochonk: cache rows of a prompt chunk"); }
         self.way_end(routed, t_way.elapsed().as_secs_f64());
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
@@ -2279,7 +2320,7 @@ impl<'a> NemoModel<'a> {
         if !self.homed { return; }
         let mut g = self.ways.lock().unwrap();
         let lent = g.plan.is_some_and(|(p, n, lent, _)| (p, n) == (p0, nt) && lent);
-        let off = self.lend.lock().unwrap().as_ref().map(|l| if lent { l.copies.iter().map(|c| c.len() / 2).sum() } else { l.had.iter().flatten().filter(|h| !**h).count() });
+        let off = self.lend.lock().unwrap().as_ref().map(|l| if lent { l.copies.iter().chain(&l.first).map(|c| c.len() / 2).sum() } else { l.had.iter().flatten().filter(|h| !**h).count() });
         g.ran = super::ways::Ran { nt, lent, off: off.unwrap_or_else(|| self.off_card().0), ..Default::default() };
     }
 
@@ -2299,18 +2340,25 @@ impl<'a> NemoModel<'a> {
     /// The rounded cache rows of the chunk's attention layers `pend` (layer, slot in `kvh`) into `kv`. The
     /// caller's last readback waited for the whole chunk and made its writes visible to the host.
     fn kv_from_host_mapped(&mut self, pend: &[(usize, usize)], nt: usize) {
+        let at: Vec<(usize, KvhRows)> = pend.iter().map(|&(il, slot)| (il, self.kvh_rows(slot))).collect();
+        let mut work: Vec<(&mut Kv, &KvhRows)> = self.kv.iter_mut().enumerate().filter_map(|(il, kv)| at.iter().find(|p| p.0 == il).map(|p| (kv, &p.1))).collect();
+        work.par_iter_mut().for_each(|(kv, rows)| rows.append(kv, nt));
+    }
+
+    /// The share `slot` of `kvh`.
+    fn kvh_rows(&self, slot: usize) -> KvhRows {
         let (hd, id) = (self.cfg.head_dim, self.cfg.idx_dim);
         let (_, hp, cap) = *self.kvh.as_ref().unwrap();
-        let per = cap * (2 * hd + id);
-        let mut work: Vec<(&mut Kv, usize)> = self.kv.iter_mut().enumerate().filter_map(|(il, kv)| pend.iter().find(|p| p.0 == il).map(|p| (kv, p.1))).collect();
-        work.par_iter_mut().for_each(|(kv, slot)| {
-            // SAFETY: `kvh` holds `per` floats a slot, which the card wrote before the wait above, and nothing
-            // writes until the next chunk.
-            let at = |o: usize, n: usize| unsafe { std::slice::from_raw_parts((hp as *const f32).add(*slot * per + o), n) };
-            kv.k.extend_from_slice(at(0, nt * hd));
-            kv.v.extend_from_slice(at(cap * hd, nt * hd));
-            kv.idx.extend_from_slice(at(2 * cap * hd, nt * id));
-        });
+        KvhRows { at: hp + 4 * slot * cap * (2 * hd + id), cap, hd, id }
+    }
+
+    /// Submits the work queued so far; what it returns waits for it, on any thread. None where the backend has no such signal.
+    fn kv_signal(&self) -> Option<impl FnOnce() + Send + 'static + use<>> {
+        let d = crate::deepseek::mat::dev::get()?.lock().unwrap();
+        let be = &d.parts[0].be;
+        let wait = be.signal_waiter()?;
+        let at = be.kick_signal().expect("nemochonk: chunk submit")?;
+        Some(move || wait(at).expect("nemochonk: chunk cache rows"))
     }
 
     // CUDA can use the same device attention for short prompts. Every
@@ -2496,8 +2544,8 @@ impl<'a> NemoModel<'a> {
                         // pushed out would still be on the card.
                         let w = &mut *self.ways.lock().unwrap();
                         let bytes = (up_exps.data.len() + down_exps.data.len()) / ne;
-                        let used = l.copies[m].iter().filter(|x| by_e.contains_key(&x.3)).count() / 2;
-                        w.ran.copied += if routed { used } else { l.copies[m].len() / 2 } * bytes;
+                        let used = l.copies[m].iter().chain(&l.first[m]).filter(|x| by_e.contains_key(&x.3)).count() / 2;
+                        w.ran.copied += if routed { used } else { l.copies[m].len() / 2 + l.brought[m] } * bytes;
                         let (missed, cpu) = if w.ran.lent { (used, 0) } else {
                             let mut n: Vec<usize> = by_e.iter().filter(|(e, _)| !l.had[m][**e]).map(|(_, u)| u.len()).collect();
                             n.sort_unstable();
@@ -3538,8 +3586,9 @@ impl<'a> NemoModel<'a> {
     }
 
     /// The prompt's hold on the expert cache (`Lend`), taken by its first on-card chunk. Each MoE layer keeps the
-    /// same number of its most recently used experts whose two matrices have VRAM slots, as many as leave room for
-    /// two layers' staging of the experts off the card; the other slots are lent (`Dev::lend`). None (the experts
+    /// same number of experts on the card, as many as leave room for two layers' staging of the others: its most recently
+    /// used ones whose two matrices have VRAM slots, and where those are too few, others from their first copy on
+    /// (`Lend::first`); the other slots are lent (`Dev::lend`). None (the experts
     /// stream through the three slots) with more than one GPU, when that room cannot be found,
     /// or when an off-card expert has no home in the arena (`--arena`) to copy from.
     fn lend_begin(&self, nt: usize) -> Option<Lend> {
@@ -3579,7 +3628,7 @@ impl<'a> NemoModel<'a> {
         // first, and the lent slots it does not take are freed. The new staging and the prompt's buffers must fit in
         // the room this process has left with that: the chunk's rows (`ChunkDev`, unless they are there), the
         // scratch of the recurrent layers and the one the indexer and the routed experts share
-        // (`Dev::prepare_nemo_chunk`), what the K/V and indexer
+        // (`Dev::prepare_nemo_chunk`), the backend's own (`chunk_scratch_left`), what the K/V and indexer
         // rows on the card grow by to the prompt's end (the rows they hold, such as a follow-up turn's, count in the
         // heap's usage already), and a margin.
         const MARGIN: usize = 256 << 20;
@@ -3591,16 +3640,19 @@ impl<'a> NemoModel<'a> {
         };
         let scr = self.chunk_scratch(&d, nt, self.prompt_end);
         let kv = d.rows_growth(&self.trunk_rows(self.prompt_end));
-        let need = rows + gdp + scr + kv + MARGIN;
-        let maxr = res.iter().map(|v| v.len()).max().unwrap_or(0);
+        // An MTP head joins two rows for its first matrix.
+        let own = d.parts[0].be.chunk_scratch_left(nt, cfg.n_embd * if self.mtp.is_some() { 2 } else { 1 });
+        let need = rows + gdp + scr + kv + own + MARGIN;
         let mut nearest = (usize::MAX, 0usize);  // the smallest shortfall, at which number of kept experts
-        let plan = (0..=maxr).rev().find_map(|keep| {
-            let most = ne - res.iter().map(|v| v.len().min(keep)).min().unwrap_or(0);
+        // A layer with fewer experts in VRAM than it may keep gets more: the prompt's first chunk copies them, and they stay for the chunks after it.
+        let plan = (0..ne).rev().find_map(|keep| {
+            let most = ne - keep;
+            let fill = res.iter().map(|v| keep.saturating_sub(v.len())).sum::<usize>() * slot;
             let lent: usize = res.iter().zip(&mats).map(|(v, l)| v.len().saturating_sub(keep) * (l[0].0.data.len() + l[0].1.data.len())).sum();
             // The staging takes arena slots; the prompt's buffers take the card's own room and that of the arena's end,
             // which goes back to the driver in whole portions (`edge`).
             // What the arena cannot hold of the staging (a cache smaller than two layers' experts) comes from the card.
-            let (free, stage) = (tier_free + lent, 2 * most * slot);
+            let (free, stage) = (tier_free + lent, 2 * most * slot + fill);
             let short = (stage.saturating_sub(free) + need).saturating_sub(room + free.saturating_sub(stage + edge));
             if short < nearest.0 { nearest = (short, keep); }
             (short == 0).then_some((keep, most))
@@ -3610,11 +3662,6 @@ impl<'a> NemoModel<'a> {
                 nearest.0 >> 20, room >> 20, nearest.1);
             return None;
         };
-        // The matrices the staging takes, per layer the experts not kept in ascending order.
-        let ms: Vec<&[u8]> = res.iter().zip(&mats).flat_map(|(v, l)| {
-            let kept: std::collections::HashSet<usize> = v.iter().take(keep).map(|x| x.1).collect();
-            (0..ne).filter(move |e| !kept.contains(e)).flat_map(move |e| [l[e].0.data, l[e].1.data])
-        }).collect();
         let lend: Vec<&[u8]> = res.iter().zip(&mats).flat_map(|(v, l)| v.iter().skip(keep).flat_map(move |x| [l[x.1].0.data, l[x.1].1.data])).collect();
         let lent = d.lend(&lend);
         let lent_bytes: usize = lent.iter().map(|x| x.0).sum();
@@ -3636,31 +3683,29 @@ impl<'a> NemoModel<'a> {
         } else { (0..2 * most).map(|_| Some((place(ub, &d)?, place(db, &d)?))).collect() };
         let back = |d: &mut dev::Dev| { unsafe { d.restore(&[], false, false) }; };
         let Some(places) = places else { drop(spare); back(&mut d); return None };
+        let stay: Option<Vec<Vec<(u64, u64)>>> = res.iter().map(|v| (v.len()..keep).map(|_| Some((place(ub, &d)?, place(db, &d)?))).collect()).collect();
+        let Some(stay) = stay else { drop(spare); back(&mut d); return None };
         let end = d.tier_give_back(usize::MAX);
         // Per layer: the kept experts' slots, the others' places in the staging half of the layer, filled from the arena.
         let mut at = vec![vec![(0u64, 0u64); ne]; mats.len()];
-        let mut want: Vec<(usize, usize, u64, usize)> = vec![];  // (layer, expert, staging address, side)
+        let (mut copies, mut first) = (vec![vec![]; mats.len()], vec![vec![]; mats.len()]);
         for m in 0..mats.len() {
             let kept: std::collections::HashMap<usize, (u64, u64)> = res[m].iter().take(keep)
                 .map(|x| (x.1, (d.slot_of(mats[m][x.1].0.data).map_or(x.2, |s| s.1), d.slot_of(mats[m][x.1].1.data).map_or(x.3, |s| s.1)))).collect();
-            let mut k = 0;
+            let (mut k, mut stay) = (0, stay[m].iter());
             for e in 0..ne {
                 if let Some(&a) = kept.get(&e) { at[m][e] = a; continue; }
-                let a = places[(m & 1) * most + k];
+                let (a, to) = match stay.next() { Some(&a) => (a, &mut first[m]), None => { k += 1; (places[(m & 1) * most + k - 1], &mut copies[m]) } };
                 at[m][e] = a;
-                want.push((m, e, a.0, 0));
-                want.push((m, e, a.1, 1));
-                k += 1;
+                for (x, dst) in [(mats[m][e].0.data, a.0), (mats[m][e].1.data, a.1)] { to.push((x.as_ptr() as usize, x.len(), dst, e)); }
             }
         }
-        let mut copies = vec![vec![]; mats.len()];
-        for (&(m, e, dst, _), mm) in want.iter().zip(&ms) { copies[m].push((mm.as_ptr() as usize, mm.len(), dst, e)); }
-        crate::detail!("nemochonk: the prompt borrows {:.2} GiB of the expert cache ({:.2} GiB of kept experts moved to the arena's start): {keep} experts a layer stay in VRAM, the staging holds 2 x {most} ({:.2} GiB), the arena's end leaves {:.2} GiB for the prompt's buffers",
-            lent_bytes as f64 / (1u64 << 30) as f64, moved as f64 / (1u64 << 30) as f64, (2 * most * slot) as f64 / (1u64 << 30) as f64, end as f64 / (1u64 << 30) as f64);
+        crate::detail!("nemochonk: the prompt borrows {:.2} GiB of the expert cache ({:.2} GiB of kept experts moved to the arena's start): {keep} experts a layer stay in VRAM ({} of all from their first copy on), the staging holds 2 x {most} ({:.2} GiB), the arena's end leaves {:.2} GiB for the prompt's buffers",
+            lent_bytes as f64 / (1u64 << 30) as f64, moved as f64 / (1u64 << 30) as f64, stay.iter().map(|v| v.len()).sum::<usize>(), (2 * most * slot) as f64 / (1u64 << 30) as f64, end as f64 / (1u64 << 30) as f64);
         let n = mats.len();
         let mut had = vec![vec![false; ne]; n];
         for (h, v) in had.iter_mut().zip(&res) { for x in v { h[x.1] = true; } }
-        Some(Lend { spare, moe, at, copies, copied: vec![0; n], done: [0; 2], uses: vec![vec![0; ne]; n], had })
+        Some(Lend { spare, moe, at, copies, first, brought: vec![0; n], copied: vec![0; n], done: [0; 2], uses: vec![vec![0; ne]; n], had })
     }
 
     /// The prompt's hold on the expert cache (`lend_begin`), unless it has one.
@@ -3690,7 +3735,9 @@ impl<'a> NemoModel<'a> {
     /// reader of that half (Basalt's `issue`).
     fn issue(be: &dyn crate::backend::Backend, l: &mut Lend, m: usize, take: impl Fn(usize) -> bool) -> anyhow::Result<()> {
         // SAFETY: slices of the model's experts in `_homes` or its mapped file, which outlive its loan.
-        let copies: Vec<(&[u8], u64)> = l.copies[m].iter().filter(|x| take(x.3)).map(|&(p, n, to, _)| (unsafe { std::slice::from_raw_parts(p as *const u8, n) }, to)).collect();
+        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut l.first[m]).into_iter().partition(|x| take(x.3));
+        (l.first[m], l.brought[m]) = (later, now.len() / 2);
+        let copies: Vec<(&[u8], u64)> = now.iter().chain(l.copies[m].iter().filter(|x| take(x.3))).map(|&(p, n, to, _)| (unsafe { std::slice::from_raw_parts(p as *const u8, n) }, to)).collect();
         l.copied[m] = be.stage_many(&copies, l.done[m & 1])?;
         Ok(())
     }
@@ -3703,6 +3750,7 @@ impl<'a> NemoModel<'a> {
         let _ = d.parts[0].be.sync();
         self.cdev = None;
         self.kvh = None;
+        self.embh = None;
         d.finish_nemo_chunk();
         if self.homed { d.free_stream_slots(); }
     }

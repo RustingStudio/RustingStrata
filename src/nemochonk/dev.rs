@@ -722,23 +722,37 @@ impl ChunkDev {
     }
 
     /// The streams of a chunk's `nt` tokens, all three the token's embedding, which `row` writes: it goes up once, through `shared`, in
-    /// pieces the host's threads fill.
-    pub fn start(&self, d: &Dev, n: usize, nt: usize, row: impl Fn(usize, &mut [f32]) + Sync) -> Option<()> {
+    /// pieces the host's threads fill: into `host`, memory the card copies from, while it takes the pieces before, or without that through the backend's staging.
+    pub fn start(&self, d: &Dev, n: usize, nt: usize, host: Option<(&Buf, &mut [f32])>, row: impl Fn(usize, &mut [f32]) + Sync) -> Option<()> {
         use rayon::prelude::*;
         const ROWS: usize = 1024;
+        // Cleared first: a mix of zeros would keep a NaN of the chunk before.
+        be(d).memset(&self.xs).ok()?;
+        be(d).kick().ok()?;
+        let one = self.first.addr();
+        self.split.store(false, Relaxed);
+        self.half.store(nt >= Self::HALF_FROM && self.halves, Relaxed);
+        let streams = |at: usize, rows: usize| {
+            let (x, e) = (self.row(n, at), self.shared.addr() + 4 * (at * n) as u64);
+            if self.half() { be(d).nemo_streams_f16(x, one + 12, one, e, true, 0, &[], n, 0.0, rows).ok() } else { be(d).nemo_write_rows(x, one + 12, one, e, n, rows).ok() }
+        };
+        if let Some((buf, all)) = host {
+            for (i, part) in all[..n * nt].chunks_mut(n * ROWS).enumerate() {
+                let at = i * ROWS;
+                part.par_chunks_exact_mut(n).enumerate().for_each(|(i, e)| row(at + i, e));
+                be(d).dtod(buf, 4 * at * n, &self.shared, 4 * at * n, 4 * part.len()).ok()?;
+                streams(at, part.len() / n)?;
+                be(d).kick().ok()?;
+            }
+            return Some(());
+        }
         let mut part = vec![0f32; n * nt.min(ROWS)];
         for at in (0..nt).step_by(ROWS) {
             let part = &mut part[..n * ROWS.min(nt - at)];
             part.par_chunks_exact_mut(n).enumerate().for_each(|(i, e)| row(at + i, e));
             be(d).put(part, &self.shared, at * n).ok()?;
         }
-        // Cleared first: a mix of zeros would keep a NaN of the chunk before.
-        be(d).memset(&self.xs).ok()?;
-        let one = self.first.addr();
-        self.split.store(false, Relaxed);
-        self.half.store(nt >= Self::HALF_FROM && self.halves, Relaxed);
-        if self.half() { return be(d).nemo_streams_f16(self.xs.addr(), one + 12, one, self.shared.addr(), true, 0, &[], n, 0.0, nt).ok(); }
-        be(d).nemo_write_rows(self.xs.addr(), one + 12, one, self.shared.addr(), n, nt).ok()
+        streams(0, nt)
     }
 
     /// Host rows into `buf`.

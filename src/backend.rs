@@ -468,6 +468,9 @@ pub trait Backend: Send {
     /// Pre-allocate the growable int8 activation scratch for `bytes` at load time so the first full-chunk prompt
     /// does not hit `--vram-margin` after other processes lower free VRAM while idle. Returns `true` if reserved.
     fn reserve_q8(&self, _bytes: usize) -> anyhow::Result<bool> { Ok(false) }
+    /// The VRAM this backend has yet to take for its own scratch, made at first use, when a prompt chunk of `rows` tokens multiplies
+    /// matrices of up to `cols` columns: a plan that fills the card leaves that much.
+    fn chunk_scratch_left(&self, _rows: usize, _cols: usize) -> usize { 0 }
     /// Zeroed buffer of `bytes` in host RAM the device reads over PCIe (CUDA: mapped pinned memory). Backends
     /// without it fall back to device memory.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc(bytes) }

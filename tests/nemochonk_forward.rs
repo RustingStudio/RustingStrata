@@ -1330,6 +1330,9 @@ fn the_chunk_follows_the_option_and_the_room_on_the_card() {
     let (size, l) = read(&mut m);
     assert!(size == 16384 && dev_chunk_lent() > before, "with --arena: {size}, {} layers borrowed", dev_chunk_lent() - before);
     same(&l, "dynamic with --arena");
+    // The prompt's first chunk found the cache empty. Experts it copied stay for the second, where the card has room.
+    eprintln!("with --arena: {} experts copied for the second chunk", m.chunk_ran().off);
+    assert!(m.chunk_ran().lent && m.chunk_ran().off < m.cfg.n_expert * m.cfg.n_layer / 2, "{:?}", m.chunk_ran());
     leave(tightest(100));
     let (size, l) = read(&mut m);
     margin(0);
