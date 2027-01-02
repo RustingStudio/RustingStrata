@@ -880,3 +880,300 @@ fn gpu_forward_parity_when_supported() {
         "muse-tiny GPU summary: executed={executed:?}, skipped={skipped:?}"
     );
 }
+
+#[test]
+fn muse_tiny_mixed_boundaries_migration_rewind_and_rollback() {
+    let g = open_tiny_gguf("mixed");
+    let cfg = MuseConfig::from_gguf(&g).unwrap();
+
+    let sel = selected_backends();
+    let wanted = |name: &str| sel.as_ref().is_none_or(|s| s.iter().any(|n| n == name));
+    if !wanted("vulkan") {
+        eprintln!("SKIP: vulkan (filtered by STRATA_TEST_BACKENDS)");
+        return;
+    }
+
+    // Require a physical Vulkan device (never count llvmpipe as physical GPU validation).
+    let dev_name = {
+        let _lock = env_lock();
+        match crate::backend::open(Some("vulkan"), 0) {
+            Ok(be) if be.has_rope_pairs() && cfg.head_dim == 128 => {
+                let name = be.device();
+                if name.to_ascii_lowercase().contains("llvmpipe")
+                    || name.to_ascii_lowercase().contains("swiftshader")
+                {
+                    eprintln!("SKIP: vulkan software adapter '{name}'");
+                    return;
+                }
+                name
+            }
+            Ok(be) => {
+                eprintln!("SKIP: vulkan unsupported (has_rope_pairs={})", be.has_rope_pairs());
+                return;
+            }
+            Err(e) => {
+                eprintln!("SKIP: vulkan unavailable ({e:#})");
+                return;
+            }
+        }
+    };
+    eprintln!("EXECUTING muse_tiny_mixed_boundaries_migration_rewind_and_rollback on Vulkan: {dev_name}");
+
+    // CPU reference sequences (short + SWA shift).
+    let ids_short = token_seq(24, 7);
+    const GPU_CHUNK: usize = 16;
+    const SHIFT_TOKS: usize = 96;
+    let ids_shift = token_seq(SHIFT_TOKS, 23);
+
+    let mut cpu_ref = load_cpu_model(&g);
+    let mut cpu_short = Vec::with_capacity(ids_short.len());
+    for &id in &ids_short {
+        cpu_short.push(cpu_ref.step(id));
+    }
+    let mut cpu_shift_m = load_cpu_model(&g);
+    let cpu_shift_last = cpu_shift_m.prefill(&ids_shift);
+
+    let _lock = env_lock();
+    let chunk_str = GPU_CHUNK.to_string();
+    let _env = EnvGuard::new(&[
+        ("STRATA_DS_GPU", Some("1")),
+        ("STRATA_DS_BACKEND", Some("vulkan")),
+        ("STRATA_MUSE_DEV", Some("1")),
+        ("STRATA_MUSE_CHUNK", Some(&chunk_str)),
+    ]);
+
+    // 1. Validate all 5 complete-layer boundaries: (0,4), (1,3), (2,2), (3,1), (4,0).
+    for k in 0..=cfg.n_layer {
+        crate::deepseek::mat::dev::free();
+        let controls = crate::gpu_arena::PlacementControls {
+            strategy: Some(if k == 0 {
+                crate::gpu_arena::PlacementStrategy::Cpu
+            } else if k == cfg.n_layer {
+                crate::gpu_arena::PlacementStrategy::Gpu
+            } else {
+                crate::gpu_arena::PlacementStrategy::Mixed
+            }),
+            gpu_layers: Some(k),
+            gpu_budget_bytes: None,
+            output_head: None,
+            diagnostics: true,
+        };
+        let mut m = MuseModel::new_with_controls(&g, &controls)
+            .unwrap_or_else(|e| panic!("load MuseModel boundary gpu={k}: {e:#}"));
+        assert_eq!(m.gpu_layers(), k);
+        assert_eq!(m.cpu_layers(), cfg.n_layer - k);
+        let (layer_gpu, head_gpu) = m.debug_layer_residency();
+        assert_eq!(layer_gpu.iter().filter(|&&g| g).count(), k);
+        assert_eq!(head_gpu, k == cfg.n_layer);
+
+        // Prefill + decode + activation handoff parity.
+        let pre = m.prefill(&ids_short[..12]);
+        assert_logits_close(&format!("boundary-k{k}-prefill"), &cpu_short[11], &pre, GPU_LOGIT_TOL, true);
+        for (idx, &tok) in ids_short[12..].iter().enumerate() {
+            let l = m.step(tok);
+            if idx == ids_short[12..].len() - 1 {
+                assert_logits_close(&format!("boundary-k{k}-decode"), cpu_short.last().unwrap(), &l, GPU_LOGIT_TOL, true);
+            }
+        }
+        if k > 0 && k < cfg.n_layer {
+            let diag = m.placement_diagnostics().unwrap();
+            assert!(diag.activation_transfers > 0 && diag.activation_transfer_bytes > 0);
+        }
+
+        // Rewind & reset consistency across GPU prefix + CPU tail.
+        assert!(m.can_rewind(12));
+        assert!(m.rewind(12));
+        let l12 = m.step(ids_short[12]);
+        assert_logits_close(&format!("boundary-k{k}-rewind"), &cpu_short[12], &l12, GPU_LOGIT_TOL, true);
+
+        // SWA window-shift boundary parity.
+        m.reset();
+        let shift_out = m.prefill(&ids_shift);
+        assert_logits_close(&format!("boundary-k{k}-swa-shift"), &cpu_shift_last, &shift_out, GPU_LOGIT_TOL, true);
+    }
+
+    // 2. Dynamic mid-generation migration: 0 -> 2 -> 4 -> 2 -> 0 and 1 -> 3 -> 1, plus Dev release balance.
+    crate::deepseek::mat::dev::free();
+    let mut m = MuseModel::new_with_controls(
+        &g,
+        &crate::gpu_arena::PlacementControls {
+            strategy: Some(crate::gpu_arena::PlacementStrategy::Cpu),
+            gpu_layers: Some(0),
+            gpu_budget_bytes: None,
+            output_head: None,
+            diagnostics: true,
+        },
+    )
+    .unwrap();
+    let schedule = [(0..4, 2usize), (4..8, 4), (8..12, 2), (12..16, 0), (16..20, 3), (20..24, 1)];
+    for (range, next_k) in schedule {
+        for pos in range {
+            let l = m.step(ids_short[pos]);
+            assert_logits_close(&format!("mig-pos{pos}-k{}", m.gpu_layers()), &cpu_short[pos], &l, GPU_LOGIT_TOL, true);
+        }
+        let rec = m.migrate_to_gpu_layers(next_k).unwrap();
+        assert_eq!(rec.to_gpu_layers, next_k);
+        assert_eq!(m.gpu_layers(), next_k);
+        if next_k == 0 {
+            if let Some(dm) = crate::deepseek::mat::dev::opened() {
+                let d = dm.lock().unwrap();
+                assert_eq!(d.bytes(), 0, "demotion to 0 GPU layers must release all Dev dense bytes");
+            }
+        }
+    }
+
+    // 3. Fault-injection rollback tests: WeightUpload, KvAlloc (clean rollback -> usable), SyncFail (RetainedPoisoned -> fail closed).
+    m.reset();
+    let _ = m.migrate_to_gpu_layers(1).unwrap();
+    let _ = m.prefill(&ids_short[..6]);
+
+    // 3a. WeightUpload failure -> clean rollback, still at k=1 and matches CPU on next step.
+    m.set_migration_fault(Some(super::forward::MuseMigrationFault::WeightUpload(1)));
+    let err_w = m.migrate_to_gpu_layers(3).unwrap_err();
+    assert!(matches!(err_w, crate::gpu_arena::MigrationError::RolledBackCleanly { .. }));
+    assert_eq!(m.gpu_layers(), 1);
+    assert!(!m.is_poisoned());
+    let l6 = m.try_step(ids_short[6]).unwrap();
+    assert_logits_close("after-weight-upload-rollback", &cpu_short[6], &l6, GPU_LOGIT_TOL, true);
+
+    // 3b. KvAlloc failure -> clean rollback, still at k=1 and matches CPU on next step.
+    m.set_migration_fault(Some(super::forward::MuseMigrationFault::KvAlloc(1)));
+    let err_kv = m.migrate_to_gpu_layers(3).unwrap_err();
+    assert!(matches!(err_kv, crate::gpu_arena::MigrationError::RolledBackCleanly { .. }));
+    assert_eq!(m.gpu_layers(), 1);
+    assert!(!m.is_poisoned());
+    let l7 = m.try_step(ids_short[7]).unwrap();
+    assert_logits_close("after-kv-alloc-rollback", &cpu_short[7], &l7, GPU_LOGIT_TOL, true);
+
+    // 3c. SyncFail -> RetainedPoisoned, model refuses further execution and migration.
+    m.set_migration_fault(Some(super::forward::MuseMigrationFault::SyncFail));
+    let err_sync = m.migrate_to_gpu_layers(0).unwrap_err();
+    assert!(matches!(err_sync, crate::gpu_arena::MigrationError::RetainedPoisoned { .. }));
+    assert!(m.is_poisoned());
+    assert!(m.try_step(ids_short[8]).is_err());
+    assert!(m.migrate_to_gpu_layers(0).is_err());
+}
+
+#[test]
+fn muse_tiny_independent_gpu_head_matrix_migration_and_argmax() {
+    let g = open_tiny_gguf("indep-head");
+    let cfg = MuseConfig::from_gguf(&g).unwrap();
+
+    let sel = selected_backends();
+    let wanted = |name: &str| sel.as_ref().is_none_or(|s| s.iter().any(|n| n == name));
+    if !wanted("vulkan") {
+        return;
+    }
+    {
+        let _lock = env_lock();
+        match crate::backend::open(Some("vulkan"), 0) {
+            Ok(be) if be.has_rope_pairs() && !crate::gpu_arena::is_software_device_name(&be.device()) => {}
+            _ => return,
+        }
+    }
+
+    let ids = token_seq(12, 13);
+    let mut cpu_ref = load_cpu_model(&g);
+    let mut cpu_logits = Vec::with_capacity(ids.len());
+    for &id in &ids {
+        cpu_logits.push(cpu_ref.step(id));
+    }
+
+    let _lock = env_lock();
+    let _env = EnvGuard::new(&[
+        ("STRATA_DS_GPU", Some("1")),
+        ("STRATA_DS_BACKEND", Some("vulkan")),
+        ("STRATA_MUSE_DEV", Some("1")),
+        ("STRATA_MUSE_CHUNK", Some("16")),
+    ]);
+
+    // 1. Validate all 10 (gpu_layers in 0..=4) x (CPU head, GPU head) combinations.
+    for k in 0..=cfg.n_layer {
+        for head_policy in [
+            crate::gpu_arena::OutputHeadPolicy::Cpu,
+            crate::gpu_arena::OutputHeadPolicy::Gpu,
+        ] {
+            crate::deepseek::mat::dev::free();
+            let controls = crate::gpu_arena::PlacementControls {
+                strategy: Some(if k == 0 && head_policy == crate::gpu_arena::OutputHeadPolicy::Cpu {
+                    crate::gpu_arena::PlacementStrategy::Cpu
+                } else {
+                    crate::gpu_arena::PlacementStrategy::Mixed
+                }),
+                gpu_layers: Some(k),
+                gpu_budget_bytes: None,
+                output_head: Some(head_policy),
+                diagnostics: true,
+            };
+            let mut m = MuseModel::new_with_controls(&g, &controls)
+                .unwrap_or_else(|e| panic!("MuseModel k={k} head={head_policy:?} failed: {e:#}"));
+            assert_eq!(m.gpu_layers(), k);
+            assert_eq!(m.head_on_gpu(), head_policy == crate::gpu_arena::OutputHeadPolicy::Gpu);
+            if k == 0 && head_policy == crate::gpu_arena::OutputHeadPolicy::Gpu {
+                let diag = m.placement_diagnostics().unwrap();
+                assert_eq!(diag.planned_kv_device_bytes, 0);
+            }
+            let pf = m.prefill(&ids[..6]);
+            assert_logits_close(&format!("muse-k{k}-{head_policy:?}-pf"), &cpu_logits[5], &pf, GPU_LOGIT_TOL, true);
+            let s6 = m.try_step(ids[6]).unwrap();
+            assert_logits_close(&format!("muse-k{k}-{head_policy:?}-step"), &cpu_logits[6], &s6, GPU_LOGIT_TOL, true);
+            let g7 = m.try_step_greedy(ids[7]).unwrap();
+            assert_eq!(g7 as usize, crate::ops::argmax(&cpu_logits[7]));
+            if head_policy == crate::gpu_arena::OutputHeadPolicy::Gpu {
+                assert!(m.placement_diagnostics().unwrap().argmax_readback_bytes >= 4);
+            }
+        }
+    }
+
+    // 2. Insufficient budget rejection for mandatory GPU head (no silent CPU fallback).
+    crate::deepseek::mat::dev::free();
+    let bad = MuseModel::new_with_controls(
+        &g,
+        &crate::gpu_arena::PlacementControls {
+            strategy: Some(crate::gpu_arena::PlacementStrategy::Mixed),
+            gpu_layers: Some(0),
+            gpu_budget_bytes: Some(1024), // too small for output.weight
+            output_head: Some(crate::gpu_arena::OutputHeadPolicy::Gpu),
+            diagnostics: false,
+        },
+    );
+    assert!(bad.is_err(), "mandatory GPU head must fail closed under insufficient budget");
+
+    // 3. Independent head migration + pinned GPU head across layer promotion/demotion + release balance.
+    crate::deepseek::mat::dev::free();
+    let mut m = MuseModel::new_with_controls(
+        &g,
+        &crate::gpu_arena::PlacementControls {
+            strategy: Some(crate::gpu_arena::PlacementStrategy::Mixed),
+            gpu_layers: Some(0),
+            gpu_budget_bytes: None,
+            output_head: Some(crate::gpu_arena::OutputHeadPolicy::Cpu),
+            diagnostics: true,
+        },
+    )
+    .unwrap();
+    let _ = m.prefill(&ids[..4]);
+
+    let r1 = m.migrate_output_head(true).unwrap();
+    assert!(r1.head_changed && m.gpu_layers() == 0 && m.head_on_gpu());
+    let l4 = m.try_step(ids[4]).unwrap();
+    assert_logits_close("muse-head-mig-0g", &cpu_logits[4], &l4, GPU_LOGIT_TOL, true);
+
+    let _ = m.migrate_placement(Some(2), Some(true)).unwrap();
+    assert!(m.gpu_layers() == 2 && m.head_on_gpu());
+    let l5 = m.try_step(ids[5]).unwrap();
+    assert_logits_close("muse-head-mig-2g", &cpu_logits[5], &l5, GPU_LOGIT_TOL, true);
+
+    let _ = m.migrate_placement(Some(0), Some(true)).unwrap();
+    assert!(m.gpu_layers() == 0 && m.head_on_gpu());
+    let l6 = m.try_step(ids[6]).unwrap();
+    assert_logits_close("muse-head-mig-0g-back", &cpu_logits[6], &l6, GPU_LOGIT_TOL, true);
+
+    let r4 = m.migrate_output_head(false).unwrap();
+    assert!(r4.head_changed && m.gpu_layers() == 0 && !m.head_on_gpu());
+    if let Some(dm) = crate::deepseek::mat::dev::opened() {
+        assert_eq!(dm.lock().unwrap().bytes(), 0, "demoting all layers and head must release all Dev bytes");
+    }
+    let l7 = m.try_step(ids[7]).unwrap();
+    assert_logits_close("muse-head-mig-0c", &cpu_logits[7], &l7, GPU_LOGIT_TOL, true);
+}

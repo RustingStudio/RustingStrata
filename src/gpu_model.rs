@@ -138,6 +138,7 @@ mod adapters;
 mod dense_stream;
 mod dense_stream_runtime;
 mod host_share;
+pub mod mixed;
 pub mod pipe;
 mod prefill;
 pub mod pf_prof;

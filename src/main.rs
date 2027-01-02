@@ -387,6 +387,22 @@ struct Engine {
     /// Explicit async defaults to two buffers. Explicit sync waits for each upload.
     #[arg(long, value_name = "sync|async", value_parser = stream_cli::parse_weight_stream_arg)]
     weight_stream: Option<WeightStreamMode>,
+    /// Opt-in complete-layer placement strategy (`cpu`, `gpu`, `mixed`, `adaptive`).
+    /// Independent of `--resident-layers`/`--weight-stream` (Dense Streaming).
+    #[arg(long, value_name = "cpu|gpu|mixed|adaptive", value_parser = parse_layer_placement_arg)]
+    layer_placement: Option<rusting_strata::gpu_arena::PlacementStrategy>,
+    /// Opt-in complete-layer GPU prefix limit for mixed/adaptive execution (0..=n_layer).
+    #[arg(long, value_name = "N")]
+    gpu_layers: Option<usize>,
+    /// Opt-in artificial GPU memory budget in MiB for deterministic placement testing.
+    #[arg(long, value_name = "MB")]
+    gpu_budget_mb: Option<usize>,
+    /// Opt-in independent output projection (`lm_head`) placement (`auto`, `cpu`, `gpu`).
+    #[arg(long, value_name = "auto|cpu|gpu", value_parser = parse_output_head_arg)]
+    output_head: Option<rusting_strata::gpu_arena::OutputHeadPolicy>,
+    /// Print complete-layer placement and migration diagnostics.
+    #[arg(long)]
+    placement_diag: bool,
     #[arg(skip)]
     loaded_stream_config: Option<WeightStreamConfig>,
     /// Run on the CPU when no GPU backend opens (the bare `strata` launch).
@@ -691,11 +707,25 @@ impl TextModel<'_> {
 
 /// `Own`: a model outside the main engine (`config::OWN_ARCHS`). Its chat answers a request whole, so the token
 /// methods below do not apply to it.
-enum Runner<'a> { Spark(Box<spark::Spark<'a>>), Cpu(&'a Model<'a>, State), Gpu(Box<GpuModel<'a>>), Slot(Client), Own(serve::Own<'a>) }
+enum Runner<'a> {
+    Spark(Box<spark::Spark<'a>>),
+    Cpu(&'a Model<'a>, State),
+    Gpu(Box<GpuModel<'a>>),
+    Mixed(Box<rusting_strata::gpu_model::mixed::MixedGpuModel<'a>>),
+    Slot(Client),
+    Own(serve::Own<'a>),
+}
 
 impl Runner<'_> {
     fn step(&mut self, t: u32) -> anyhow::Result<Vec<f32>> {
-        match self { Runner::Spark(m) => m.prefill(&[t]), Runner::Cpu(m, st) => Ok(m.step(st, t)), Runner::Gpu(g) => g.step(t), Runner::Slot(c) => Ok(c.step(t, true)?.1), Runner::Own(_) => anyhow::bail!("step on a model outside the main engine") }
+        match self {
+            Runner::Spark(m) => m.prefill(&[t]),
+            Runner::Cpu(m, st) => Ok(m.step(st, t)),
+            Runner::Gpu(g) => g.step(t),
+            Runner::Mixed(g) => g.step(t),
+            Runner::Slot(c) => Ok(c.step(t, true)?.1),
+            Runner::Own(_) => anyhow::bail!("step on a model outside the main engine"),
+        }
     }
     /// Feed a prompt; returns the logits after its last token.
     fn prefill(&mut self, ts: &[u32]) -> anyhow::Result<Vec<f32>> {
@@ -703,6 +733,7 @@ impl Runner<'_> {
             Runner::Spark(m) => m.prefill_with(ts, term::prefilled),
             Runner::Cpu(m, st) => Ok(m.prefill(st, ts, &mut term::prefilled)),
             Runner::Gpu(g) => g.prefill(ts),
+            Runner::Mixed(g) => g.prefill(ts),
             Runner::Slot(_) | Runner::Own(_) => anyhow::bail!("prefill on a slot or a model outside the main engine"),
         }
     }
@@ -745,6 +776,7 @@ impl Runner<'_> {
             Runner::Spark(_) => anyhow::bail!("Spark V1 is text only"),
             Runner::Cpu(m, st) => { st.reset(&m.cfg); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
             Runner::Gpu(g) => g.prefill_image_cached_with(p, embs, hashes, sys, keep, &mut |_| Ok(())),
+            Runner::Mixed(_) => anyhow::bail!("image input is not supported with --layer-placement mixed/adaptive"),
             Runner::Slot(c) => c.chat_image(p, embs, hashes, sys, keep),
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
         }?;
@@ -773,7 +805,13 @@ impl Runner<'_> {
     }
     /// Forget the sequence so far.
     fn reset(&mut self) -> anyhow::Result<()> {
-        match self { Runner::Spark(m) => { m.reset(); Ok(()) } Runner::Cpu(m, st) => { st.reset(&m.cfg); Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
+        match self {
+            Runner::Spark(m) => { m.reset(); Ok(()) }
+            Runner::Cpu(m, st) => { st.reset(&m.cfg); Ok(()) }
+            Runner::Gpu(g) => g.reset(),
+            Runner::Mixed(g) => g.reset(),
+            Runner::Slot(_) | Runner::Own(_) => Ok(()),
+        }
     }
     /// Seconds spent waiting on CPU experts so far (GPU only).
     fn cpu_secs(&self) -> f64 { if let Runner::Gpu(g) = self { g.parts().map(|p| p.cpu_time.as_secs_f64()).sum() } else { 0.0 } }
@@ -794,6 +832,7 @@ impl Runner<'_> {
             Runner::Spark(m) if m.is_cuda() => "cuda",
             Runner::Cpu(..) | Runner::Spark(_) => "cpu",
             Runner::Gpu(g) => g.parts().next().map_or("cpu", |p| p.gpu.name()),
+            Runner::Mixed(g) => g.backend_name(),
             Runner::Slot(_) => "slot",
             Runner::Own(_) => "own",
         }
@@ -850,6 +889,13 @@ impl Runner<'_> {
                 say!("warning: could not save prompt cache: {e:#}");
             }
             for p in g.parts() { if let Some(c) = &p.cache { c.save_profile()?; } }
+        } else if let Runner::Mixed(g) = self {
+            let line = g.placement_diagnostics().summary_line();
+            if g.diagnostics_enabled() {
+                say!("{line}");
+            } else {
+                detail!("{line}");
+            }
         }
         Ok(())
     }
@@ -897,6 +943,14 @@ fn parse_host_share(value: &str) -> Result<i32, String> {
         .ok_or_else(|| "host share must be 0 or at least 2".into())
 }
 
+fn parse_layer_placement_arg(value: &str) -> Result<rusting_strata::gpu_arena::PlacementStrategy, String> {
+    rusting_strata::gpu_arena::PlacementStrategy::parse(value).map_err(|e| e.to_string())
+}
+
+fn parse_output_head_arg(value: &str) -> Result<rusting_strata::gpu_arena::OutputHeadPolicy, String> {
+    rusting_strata::gpu_arena::OutputHeadPolicy::parse(value).map_err(|e| e.to_string())
+}
+
 impl Engine {
     fn status_options(&self) -> anyhow::Result<(Duration, bool, bool)> {
         let interval = configured_status_interval(self.status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref(), self.pretty)?;
@@ -936,8 +990,41 @@ impl Engine {
             .is_some_and(|b| if nemo { matches!(b.alloc_host_mapped(1 << 20), Ok(Some(_))) } else { b.copies_from_file() })
     }
 
+    fn install_placement_controls(&self) -> anyhow::Result<rusting_strata::gpu_arena::PlacementControls> {
+        let gpu_budget_bytes = match self.gpu_budget_mb {
+            Some(mb) => Some(mb.checked_shl(20).ok_or_else(|| anyhow::anyhow!("--gpu-budget-mb overflow"))?),
+            None => None,
+        };
+        let cli_controls = rusting_strata::gpu_arena::PlacementControls {
+            strategy: self.layer_placement,
+            gpu_layers: self.gpu_layers,
+            gpu_budget_bytes,
+            output_head: self.output_head,
+            diagnostics: self.placement_diag,
+        };
+        if cli_controls.is_active() || cli_controls.diagnostics {
+            rusting_strata::gpu_arena::set_process_placement_controls(Some(cli_controls));
+        } else {
+            rusting_strata::gpu_arena::set_process_placement_controls(None);
+        }
+        let eff = rusting_strata::gpu_arena::effective_placement_controls()?;
+        if eff.is_active() {
+            anyhow::ensure!(
+                self.resident_layers.is_none() && self.weight_stream.is_none(),
+                "--layer-placement / --gpu-layers / --gpu-budget-mb / --output-head cannot be combined with --resident-layers or --weight-stream (Dense Streaming)"
+            );
+            anyhow::ensure!(
+                !(eff.strategy == Some(rusting_strata::gpu_arena::PlacementStrategy::Cpu)
+                    && eff.resolved_output_head() == rusting_strata::gpu_arena::OutputHeadPolicy::Gpu),
+                "conflicting placement flags: --layer-placement cpu cannot be combined with --output-head gpu (use --layer-placement mixed --gpu-layers 0 --output-head gpu)"
+            );
+        }
+        Ok(eff)
+    }
+
     fn open_model_with_defer(&mut self, path: &Path, defer_preload: bool) -> anyhow::Result<Gguf> {
         self.validate_streaming_cli()?;
+        let _ = self.install_placement_controls()?;
         // Before the load: with `--arena` it runs on rayon's pool, which is sized once.
         if Gguf::arch(path).as_deref() == Some(rusting_strata::nemochonk::ARCH) { self.ds_threads(); }
         let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
@@ -1074,9 +1161,13 @@ impl Engine {
 
     /// As `ds_env`, with whether `--device` was explicitly set for this engine (e.g. from `--preset` or `--router`).
     fn ds_env_with(&self, device_given: bool) -> anyhow::Result<()> {
+        let _ = self.install_placement_controls()?;
         self.vision_gpu()?;
         // SAFETY: called at the start of a command or between loads, before any thread reads these variables.
         if let Some(b) = &self.backend { unsafe { std::env::set_var("STRATA_DS_BACKEND", b) } }
+        if let Some(ChunkArg::Fixed(c)) = self.chunk && c > 0 && std::env::var_os("STRATA_MUSE_CHUNK").is_none() {
+            unsafe { std::env::set_var("STRATA_MUSE_CHUNK", c.to_string()) }
+        }
         // An explicit `--device 0` is kept too: DeepSeek runs on every CUDA device when the flag is absent.
         if self.device != [0] || device_given { unsafe { std::env::set_var("STRATA_DS_DEVICES", self.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")) } }
         if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // Hy4: every expert on the GPU
@@ -1417,6 +1508,86 @@ impl Engine {
             }
         };
         if !fast_cpu && let Some(n) = threads { global_pool(n); }
+        let placement_controls = self.install_placement_controls()?;
+        if placement_controls.is_active() {
+            anyhow::ensure!(
+                self.parallel <= 1,
+                "--layer-placement / --gpu-layers does not support --parallel > 1"
+            );
+            anyhow::ensure!(
+                self.rpc.is_empty(),
+                "--layer-placement / --gpu-layers does not support --rpc"
+            );
+            anyhow::ensure!(
+                self.device.len() <= 1,
+                "--layer-placement / --gpu-layers currently supports a single GPU device"
+            );
+            anyhow::ensure!(
+                self.kv_host.is_none() && !self.kv_stream,
+                "--layer-placement / --gpu-layers does not support --kv-host or --kv-stream"
+            );
+            let strat = placement_controls.resolved_strategy();
+            let head_policy = placement_controls.resolved_output_head();
+            let bk_one: Option<Box<dyn backend::Backend>> = match strat {
+                rusting_strata::gpu_arena::PlacementStrategy::Cpu => {
+                    anyhow::ensure!(
+                        head_policy != rusting_strata::gpu_arena::OutputHeadPolicy::Gpu,
+                        "conflicting placement flags: --layer-placement cpu cannot be combined with --output-head gpu"
+                    );
+                    None
+                }
+                rusting_strata::gpu_arena::PlacementStrategy::Gpu
+                | rusting_strata::gpu_arena::PlacementStrategy::Mixed => {
+                    let mut bks = bk.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "--layer-placement {} (output_head={}) requires an available GPU backend (pass --gpu)",
+                            strat.as_str(),
+                            head_policy.as_str()
+                        )
+                    })?;
+                    let b = bks.remove(0);
+                    let types = rusting_strata::gpu_model::gpu_weight_types(&m.w.g);
+                    b.preflight(&types, false)?;
+                    Some(b)
+                }
+                rusting_strata::gpu_arena::PlacementStrategy::Adaptive => {
+                    if let Some(mut bks) = bk {
+                        let b = bks.remove(0);
+                        let types = rusting_strata::gpu_model::gpu_weight_types(&m.w.g);
+                        b.preflight(&types, false)?;
+                        Some(b)
+                    } else {
+                        anyhow::ensure!(
+                            head_policy != rusting_strata::gpu_arena::OutputHeadPolicy::Gpu,
+                            "--output-head gpu requires an available GPU backend (pass --gpu)"
+                        );
+                        None
+                    }
+                }
+            };
+            rusting_strata::backend::set_margin_floor(self.margin_given());
+            let margins = vram_margins(&self.margin_spec(), &self.device)?
+                .into_iter()
+                .map(|mb| mb << 20)
+                .collect::<Vec<_>>();
+            let margin_bytes = margins.first().copied().unwrap_or(512 << 20);
+            let cpu_kv = resolve_cpu_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+            let reopen_spec = Some((self.backend.clone(), self.device.first().copied().unwrap_or(0)));
+            self.mtp = Some(0);
+            settings(self, self.chunk(), 0);
+            let mixed = rusting_strata::gpu_model::mixed::MixedGpuModel::new(
+                m,
+                bk_one,
+                reopen_spec,
+                self.ctx,
+                self.chunk(),
+                short,
+                margin_bytes,
+                cpu_kv,
+                placement_controls,
+            )?;
+            return Ok(Runner::Mixed(Box::new(mixed)));
+        }
         let aux_heads = m.cfg.n_nextn.max(usize::from(m.cfg.dflash.is_some() || m.draft_model.is_some()));
         let Some(bk) = bk else {
             #[cfg(feature = "cvec")]
@@ -4022,6 +4193,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 record["runs"] = json!(runs);
                 record["drafts"] = json!({"made": drafts.0, "accepted": drafts.1});
                 stream_cli::add_bench_json(&mut record, &engine, &r, &m);
+                if let Runner::Mixed(g) = &r {
+                    record["layer_placement"] = g.placement_diagnostics().to_json();
+                }
                 let mut line = serde_json::to_string(&record)?;
                 line.push('\n');
                 std::fs::write(&path, line).with_context(|| format!("writing the JSON record to {}", path.display()))?;
@@ -5175,7 +5349,95 @@ bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4M
     k
 }, rusting_strata::gigachat4::MTP.load(std::sync::atomic::Ordering::Relaxed) as usize);
 bench_tokenwise!(bench_raon, rusting_strata::raon::forward::RaonModel);
-bench_tokenwise!(bench_muse, rusting_strata::muse_glimmer::forward::MuseModel);
+
+/// `strata bench` for Muse Glimmer, reporting placement diagnostics and output fingerprints.
+fn bench_muse(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
+    if let Some(n) = engine.threads.or_else(physical_cores) { global_pool(n); }
+    rusting_strata::deepseek::chat::gpu_defaults();
+    let tok = Tokenizer::from_gguf(g)?;
+    let mut m = rusting_strata::muse_glimmer::forward::MuseModel::new(g)?;
+    let eos = tok.eos_ids();
+    let mut results = Vec::with_capacity(pp.len());
+    let mut runs = Vec::new();
+    if let Some(&n) = pp.first() { m.reset(); m.prefill(&prose(&tok, n)?); }
+    for &n in pp {
+        let ids = prose(&tok, n)?;
+        let (mut p, mut d) = (Vec::new(), Vec::new());
+        for _ in 0..reps {
+            m.reset();
+            let t = Instant::now();
+            let logits = m.prefill(&ids);
+            p.push(n as f64 / t.elapsed().as_secs_f64());
+            let t = Instant::now();
+            let mut out_ids = Vec::with_capacity(tg);
+            if tg > 0 {
+                let first_id = ops::argmax(&logits) as u32;
+                anyhow::ensure!(logits[first_id as usize].is_finite(), "non-finite Muse Glimmer logit during bench");
+                out_ids.push(first_id);
+                if !eos.contains(&first_id) {
+                    let mut cur_id = first_id;
+                    for _ in 1..tg {
+                        let next_id = if m.head_on_gpu() {
+                            m.try_step_greedy(cur_id)?
+                        } else {
+                            let cur = m.try_step(cur_id)?;
+                            let id = ops::argmax(&cur) as u32;
+                            anyhow::ensure!(cur[id as usize].is_finite(), "non-finite Muse Glimmer logit during bench");
+                            id
+                        };
+                        out_ids.push(next_id);
+                        if eos.contains(&next_id) { break; }
+                        cur_id = next_id;
+                    }
+                }
+            }
+            d.push(out_ids.len() as f64 / t.elapsed().as_secs_f64());
+            if json_out.is_some() {
+                let hash = |ts: &[u32]| {
+                    let bytes: Vec<_> = ts.iter().flat_map(|t| t.to_le_bytes()).collect();
+                    format!("{:016x}", rusting_strata::gguf::fnv1a64(&bytes))
+                };
+                runs.push(json!({"pp": n, "prompt_fnv1a64": hash(&ids), "generated": out_ids.len(),
+                    "output_fnv1a64": hash(&out_ids), "prefill_tok_s": p.last(), "decode_tok_s": d.last()}));
+            }
+        }
+        let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
+        println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s", prefill.text(), decode_stat.text());
+        results.push(BenchResult { pp: n, prefill, decode: decode_stat, bytes_per_token: 0, decode_median: 0.0 });
+    }
+    if let Some(diag) = m.placement_diagnostics() {
+        if engine.placement_diag || std::env::var("STRATA_PLACEMENT_DIAG").as_deref() == Ok("1") {
+            say!("{}", diag.summary_line());
+        } else {
+            detail!("{}", diag.summary_line());
+        }
+    }
+    let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
+    if let Some(path) = json_out {
+        let meta = BenchMeta {
+            backend,
+            backend_arg: engine.backend.as_deref(),
+            device: if backend == "cpu" { &[] } else { &engine.device },
+            model,
+            ctx: engine.ctx,
+            chunk: engine.chunk(),
+            kv: if engine.kv == "auto" { "f16" } else { &engine.kv },
+            mtp: 0,
+            tg,
+            reps,
+        };
+        let unix_time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let mut record = bench_record(&meta, &results, None, unix_time);
+        record["runs"] = json!(runs);
+        if let Some(diag) = m.placement_diagnostics() {
+            record["layer_placement"] = diag.to_json();
+        }
+        let mut line = serde_json::to_string(&record)?;
+        line.push('\n');
+        std::fs::write(&path, line).with_context(|| format!("writing the JSON record to {}", path.display()))?;
+    }
+    Ok(())
+}
 
 fn gemma_bench_backend(resident: Option<&'static str>, shared: impl FnOnce() -> Option<&'static str>) -> &'static str {
     resident.or_else(shared).unwrap_or("cpu")
@@ -6485,6 +6747,7 @@ fn decode_from(r: &mut Decode, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mu
             }
             // Pure greedy without MTP or active penalties: GPU argmax avoids copying full logits.
             Decode::Regular(Runner::Gpu(g)) if free && smp.is_raw_greedy() => { ahead = Some(g.step_greedy(next)?); vec![next] }
+            Decode::Regular(Runner::Mixed(g)) if free && smp.is_raw_greedy() && g.head_on_gpu() => { ahead = Some(g.step_greedy(next)?); vec![next] }
             // `--parallel`: a slot's step waits for the scheduler, which may prefill other prompts first, so the token
             // is emitted before it is fed (else every request's first token waits for all queued prefills).
             Decode::Regular(Runner::Slot(_)) => { feed = true; vec![next] }
@@ -8070,7 +8333,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                         Runner::Gpu(g) => g.cvec_info(),
                         Runner::Cpu(m, _) => m.cvec_info(),
                         Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
-                        Runner::Spark(_) => None,
+                        Runner::Spark(_) | Runner::Mixed(_) => None,
                     }).map(|mut v| {
                         v["enabled"] = json!(s.cvec_on.load(Relaxed));
                         v
@@ -8101,7 +8364,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Runner::Gpu(g) => g.cvec_info(),
                 Runner::Cpu(m, _) => m.cvec_info(),
                 Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
-                Runner::Spark(_) => None,
+                Runner::Spark(_) | Runner::Mixed(_) => None,
             })
             .map(|mut v| {
                 v["enabled"] = json!(s.cvec_on.load(Relaxed));
@@ -8117,7 +8380,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Runner::Gpu(g) => g.cvec_info(),
                 Runner::Cpu(m, _) => m.cvec_info(),
                 Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
-                Runner::Spark(_) => None,
+                Runner::Spark(_) | Runner::Mixed(_) => None,
             }) else {
                 return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}}));
             };
@@ -8154,7 +8417,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     Some(b) => { s.cvec_on.store(b, Relaxed); b }
                     None => !s.cvec_on.fetch_xor(true, std::sync::atomic::Ordering::AcqRel),
                 },
-                Runner::Spark(_) => return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}})),
+                Runner::Spark(_) | Runner::Mixed(_) => return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}})),
             };
             meta["enabled"] = json!(on);
             if matches!(l.r, Runner::Slot(_)) {

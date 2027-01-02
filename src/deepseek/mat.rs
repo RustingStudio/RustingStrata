@@ -1027,6 +1027,60 @@ pub(crate) mod dev {
         }
         /// Number of GPU parts available in this `Dev`.
         pub fn part_count(&self) -> usize { self.parts.len() }
+        /// Snapshot capability and memory envelope of GPU part `d` for shared layer-placement planning.
+        pub fn part_capability(&self, d: usize, supports_layer_kernels: bool) -> Option<crate::gpu_arena::DeviceCapabilityDesc> {
+            let p = self.parts.get(d)?;
+            let (free_bytes, total_bytes) = p.be.mem_info().unwrap_or((p.budget.saturating_sub(p.bytes), p.budget));
+            Some(crate::gpu_arena::DeviceCapabilityDesc {
+                device_index: d,
+                backend_name: p.be.name().to_string(),
+                device_name: p.be.device(),
+                total_bytes,
+                free_bytes,
+                existing_reserved_bytes: 0,
+                vram_margin_bytes: margin_of(d),
+                uma: p.be.is_uma(),
+                arena_packing: self.arena_on_part(d),
+                supports_layer_kernels,
+                supports_head_kernels: true,
+                supports_gpu_argmax: true,
+            })
+        }
+        /// Synchronize and release a single resident dense matrix `id` previously uploaded from `data`,
+        /// balancing `Part.bytes`, `slot_charges`, `uploaded`, and `Part.dense` when emptied.
+        ///
+        /// Confirms GPU synchronization BEFORE mutating upload-cache entries, `slot_charges`, or
+        /// `Part.ts` ownership; if synchronization fails, preserves all ownership and returns `Err`.
+        pub fn unload_dense_mat(&mut self, data: &[u8], id: u32) -> anyhow::Result<usize> {
+            if id == STAGED { return Ok(0); }
+            let d = gpu_of(id);
+            let idx = (id & ((1 << SHIFT) - 1)) as usize;
+            let Some(p) = self.parts.get(d) else { return Ok(0); };
+            if idx >= p.ts.len() || p.ts[idx].ptr == 0 {
+                return Ok(0);
+            }
+            p.be.sync()?;
+            let key = (data.as_ptr() as usize, data.len());
+            if self.uploaded.get(&key) == Some(&id) {
+                self.uploaded.remove(&key);
+            }
+            let p = &mut self.parts[d];
+            let charge = self.slot_charges.remove(&id).unwrap_or(0);
+            p.bytes = p.bytes.saturating_sub(charge);
+            give_ts(&mut p.ts, &mut p.free_ts, idx);
+            let mut freed = charge;
+            if let Some((ref chunk, _)) = p.dense {
+                let range = chunk.addr()..chunk.addr() + chunk.len() as u64;
+                let any_live = p.ts.iter().chain(self.lent.iter().map(|l| &l.2)).any(|t| range.contains(&t.ptr));
+                if !any_live {
+                    let n = chunk.len();
+                    p.bytes = p.bytes.saturating_sub(n);
+                    p.dense = None;
+                    freed = freed.saturating_add(n);
+                }
+            }
+            Ok(freed)
+        }
         /// Uploads mapped file bytes to GPU `d`, then drops their host pages (`weights::cold`): a later read faults
         /// them back in from the file.
         pub fn upload_on(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {

@@ -489,7 +489,7 @@ impl GpuModel<'_> {
     }
 
     /// The worker's forward of `nt` rows at `pos`, as `pass` runs a part before the last.
-    fn rpc_step(&mut self, pos: usize, nt: usize, rows: &[f32]) -> anyhow::Result<Vec<f32>> {
+    pub(super) fn rpc_step(&mut self, pos: usize, nt: usize, rows: &[f32]) -> anyhow::Result<Vec<f32>> {
         self.rpc_check(pos, nt, rows.len())?;
         ensure!(nt <= self.tmax(), "a step of {nt} rows, the worker takes {}", self.tmax());
         self.kv_room(nt)?;
@@ -508,7 +508,7 @@ impl GpuModel<'_> {
     }
 
     /// The worker's prefill chunk of `toks` at `pos`, as a part before the last runs it.
-    fn rpc_prefill(&mut self, pos: usize, toks: &[u32], rows: &[f32]) -> anyhow::Result<Vec<f32>> {
+    pub(super) fn rpc_prefill(&mut self, pos: usize, toks: &[u32], rows: &[f32]) -> anyhow::Result<Vec<f32>> {
         self.rpc_check(pos, toks.len(), rows.len())?;
         self.kv_room(toks.len())?;
         let mut o = HandOut::default();
