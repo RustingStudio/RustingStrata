@@ -294,6 +294,11 @@ fn idx_score_matches_f64() {
     }
 }
 
+/// Indexer keys as `nemo_select` reads them (`Backend::idx_key_bytes`).
+fn up_keys(g: &dyn Backend, k: &[f32]) -> rusting_strata::backend::Buf {
+    if g.idx_key_bytes() == 2 { common::up(g, &k.iter().map(|&x| f16::from_f32(x).to_bits()).collect::<Vec<u16>>()) } else { common::up(g, k) }
+}
+
 /// `nemo_select` for one query with weights scaled already (a decode token: Vulkan scores it with `idx_score_dec`, HIP with `nemo_score_dec`) picks
 /// the keys the host picks, with scores of both signs and past one workgroup's keys.
 #[test]
@@ -305,7 +310,7 @@ fn one_query_picks_match_host() {
             let (q, w) = (rand(4 * 128, &mut s, 1.0), rand(4, &mut s, 0.1));
             assert!(w.iter().any(|&x| x < 0.0) && w.iter().any(|&x| x > 0.0), "weights of one sign");
             let k: Vec<f32> = rand(nk * 128, &mut s, 1.0).into_iter().map(r16).collect();
-            let (qb, wb, kb) = (common::up(g, &q), common::up(g, &w), common::up(g, &k));
+            let (qb, wb, kb) = (common::up(g, &q), common::up(g, &w), up_keys(g, &k));
             let (sb, ib) = (g.zeros::<u32>(nk).unwrap(), g.zeros::<u32>(2048).unwrap());
             g.nemo_select(qb.addr(), wb.addr(), kb.addr(), sb.addr(), ib.addr(), 1, nk, 1.0).unwrap();
             let got: Vec<u32> = common::down(g, &ib);
@@ -319,6 +324,63 @@ fn one_query_picks_match_host() {
             for &j in got.iter().filter(|j| !set.contains(j)) { assert!((score(j as usize) - edge).abs() < 1e-5, "{bk}, {nk} keys: key {j} is not among the best"); }
         }
     }
+}
+
+/// The pick of one query is the 2048 greatest of its score keys in order, ties to the earlier position, to the bit: on the host from the
+/// keys `nemo_select` leaves in its scratch. Random scores, few distinct ones, all equal, and lengths around those where the kernel changes.
+#[test]
+fn one_query_picks_are_exact() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    let mut s = 67;
+    for nk in [2048usize, 2049, 8192, 8293, 16384, 16385, 18432, 18433, 32768, 40000, 65536, 65537, 131072, 131073] {
+        for kind in ["random", "few rows", "equal", "ascending", "one far ahead"] {
+            let (q, mut w) = (rand(4 * 128, &mut s, 1.0), rand(4, &mut s, 0.1).iter().map(|x| x.abs()).collect::<Vec<f32>>());
+            let mut k: Vec<f32> = rand(nk * 128, &mut s, 1.0).into_iter().map(r16).collect();
+            match kind {
+                "few rows" => for j in 7..nk { let (a, b) = k.split_at_mut(j * 128); b[..128].copy_from_slice(&a[j % 7 * 128..][..128]); },
+                "equal" => w.fill(0.0),
+                "ascending" => for j in 0..nk { for i in 0..128 { k[j * 128 + i] = q[i] * (j as f32 / nk as f32); } },
+                "one far ahead" => for i in 0..128 { k[(nk / 3) * 128 + i] = q[i] * 1e4; },
+                _ => {}
+            }
+            let (qb, wb, kb) = (common::up(g, &q), common::up(g, &w), up_keys(g, &k));
+            let (sb, ib) = (g.zeros::<u32>(nk).unwrap(), g.zeros::<u32>(2048).unwrap());
+            g.nemo_select(qb.addr(), wb.addr(), kb.addr(), sb.addr(), ib.addr(), 1, nk, 1.0).unwrap();
+            let (got, keys): (Vec<u32>, Vec<u32>) = (common::down(g, &ib), common::down(g, &sb));
+            let mut want: Vec<u32> = (0..nk as u32).collect();
+            if nk > 2048 { want.sort_by_key(|&j| (std::cmp::Reverse(keys[j as usize]), j)); want.truncate(2048); want.sort_unstable(); }
+            assert!(got == want, "{nk} keys, {kind}: first difference at {:?}", got.iter().zip(&want).position(|(a, b)| a != b));
+        }
+    }
+}
+
+/// `nemo_kv_rows`: K and V rows as the host's f16 values, the indexer keys as the host's layer norm rounded to f16 but for a few at a tie.
+#[test]
+fn nemo_kv_rows_match_host_over_many_rows() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    let (hd, id, ih, nt, eps) = (256usize, 128usize, 4usize, 300usize, 1e-6f32);
+    let mut s = 71;
+    let (k, v, ik, nw, nb, wi) = (rand(nt * hd, &mut s, 3.0), rand(nt * hd, &mut s, 3.0), rand(nt * id, &mut s, 3.0), rand(id, &mut s, 1.0), rand(id, &mut s, 0.3), rand(nt * ih, &mut s, 1.0));
+    let b: Vec<_> = [&k, &v, &ik, &nw, &nb, &wi].iter().map(|x| common::up(g, x)).collect();
+    let (kc, vc) = (g.zeros::<u16>(nt * hd).unwrap(), g.zeros::<u16>(nt * hd).unwrap());
+    let ic = g.zeros::<u16>(nt * id).unwrap();
+    let f: Vec<_> = [nt * id, nt * ih, nt * hd, nt * hd].iter().map(|&n| g.zeros::<f32>(n).unwrap()).collect();
+    g.nemo_kv_rows(b[0].addr(), b[1].addr(), b[2].addr(), b[3].addr(), b[4].addr(), kc.addr(), vc.addr(), ic.addr(), b[5].addr(), f[1].addr(), [f[2].addr(), f[3].addr(), f[0].addr()], nt, hd, id, ih, eps, 0.5).unwrap();
+    let bits = |x: &[f32]| x.iter().map(|&x| f16::from_f32(x).to_bits()).collect::<Vec<u16>>();
+    assert!(common::down::<u16>(g, &kc) == bits(&k) && common::down::<u16>(g, &vc) == bits(&v), "K or V rows are not the host's f16 values");
+    let want: Vec<f32> = ik.chunks(id).flat_map(|x| {
+        let mean = x.iter().sum::<f32>() / id as f32;
+        let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / id as f32;
+        let inv = 1.0 / (var + eps).sqrt();
+        x.iter().zip(&nw).zip(&nb).map(|((x, w), b)| r16((x - mean) * inv * w + b)).collect::<Vec<_>>()
+    }).collect();
+    let got: Vec<f32> = common::down(g, &f[0]);
+    let off = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    assert!(off <= want.len() / 1000 && rel(&got, &want) < 1e-4, "{off} of {} indexer key values differ from the host's", want.len());
+    assert!(common::down::<f32>(g, &f[1]) == wi.iter().map(|x| x * 0.5).collect::<Vec<_>>(), "indexer weights");
+    assert!(common::down::<f32>(g, &f[2]) == k.iter().map(|&x| r16(x)).collect::<Vec<_>>() && common::down::<u16>(g, &ic) == bits(&got), "the host's copy");
 }
 
 /// `attn_sel` with one K/V head for 16 query heads of 256 (NemoChonk's shape) over f16 rows and per-query key lists
@@ -415,7 +477,7 @@ fn nemo_kv_rows_match_host() {
             let (k, v, ik) = (rand(nt * hd, &mut s, range), rand(nt * hd, &mut s, 3.0), rand(nt * id, &mut s, 3.0));
             let (nw, nb, wi) = (rand(id, &mut s, 1.0), rand(id, &mut s, 0.3), rand(nt * ih, &mut s, 2.0));
             let (kb, vb, ib, nwb, nbb, wb) = (common::up(g, &k), common::up(g, &v), common::up(g, &ik), common::up(g, &nw), common::up(g, &nb), common::up(g, &wi));
-            let (kc, vc, ic, wo) = (common::up(g, &vec![7u16; (nt + 1) * hd]), common::up(g, &vec![7u16; (nt + 1) * hd]), common::up(g, &vec![7f32; (nt + 1) * id]), common::up(g, &vec![7f32; (nt + 1) * ih]));
+            let (kc, vc, ic, wo) = (common::up(g, &vec![7u16; (nt + 1) * hd]), common::up(g, &vec![7u16; (nt + 1) * hd]), up_keys(g, &vec![7f32; (nt + 1) * id]), common::up(g, &vec![7f32; (nt + 1) * ih]));
             let h: Vec<_> = [hd, hd, id].iter().map(|w| common::up(g, &vec![7f32; (nt + 1) * w])).collect();
             let hk = if copy { [h[0].addr(), h[1].addr(), h[2].addr()] } else { [0; 3] };
             g.nemo_kv_rows(kb.addr(), vb.addr(), ib.addr(), nwb.addr(), nbb.addr(), kc.addr(), vc.addr(), ic.addr(), wb.addr(), wo.addr(), hk, nt, hd, id, ih, eps, ws).unwrap();
@@ -433,7 +495,9 @@ fn nemo_kv_rows_match_host() {
                 let same = if copy { src.iter().zip(&back).all(|(&x, y)| r16(x).to_bits() == y.to_bits()) } else { back.iter().all(|&x| x == 7.0) };
                 assert!(same && back[nt * hd..].iter().all(|&x| x == 7.0), "{bk}: the host's copy, asked for: {copy}");
             }
-            let (got, back, w): (Vec<f32>, Vec<f32>, Vec<f32>) = (common::down(g, &ic), common::down(g, &h[2]), common::down(g, &wo));
+            // The cache's indexer keys are halves where the backend keeps them so; the host's copy is always f32.
+            let got: Vec<f32> = if g.idx_key_bytes() == 2 { common::down::<u16>(g, &ic).into_iter().map(|x| f16::from_bits(x).to_f32()).collect() } else { common::down(g, &ic) };
+            let (back, w): (Vec<f32>, Vec<f32>) = (common::down(g, &h[2]), common::down(g, &wo));
             idx_off += got.iter().zip(&want_idx).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
             idx_all += want_idx.len();
             assert!(rel(&got[..nt * id], &want_idx) < 1e-4 && got[nt * id..].iter().all(|&x| x == 7.0), "{bk}: indexer keys");
@@ -493,6 +557,220 @@ fn moe_combine_seq_runs_match_host() {
     }
 }
 
+/// The expert choice of one row (`nemo_moe_route_wide`, 8 waves) against `nemo_moe_route`, which two equal rows take: ids, weights, slots, the
+/// card's weights, miss counts and mailbox bit for bit, over random scores, forced ties, sorted and saturated ones, NaN (in the score, the bias or
+/// both), infinities, no bias, few experts and other k.
+#[test]
+fn the_wide_expert_choice_matches_the_narrow_one() {
+    {
+        let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+        let (bk, g): (&str, &dyn Backend) = ("vulkan", &vk);
+        let (nl, h_off, words) = (768usize, 160usize, 2048usize);
+        let (mbox, mp) = g.host_mailbox(words).unwrap();
+        let lat = common::up(g, &rand(2 * nl, &mut 5, 0.5));
+        // The second row's logits: those of the case before.
+        let mut before = vec![0.5f32; 512];
+        let mut s = 99u64;
+        let mut u = move || rand(1, &mut s, 0.5)[0] + 0.5;
+        const NAN: [u32; 5] = [0x7fc00000, 0xffc00000, 0x7f800001, 0x7fffffff, 0xff812345];
+        let kinds = ["random", "few ties", "many ties", "all equal", "ascending", "descending", "nan", "both nan", "infinite", "saturated", "no bias", "few experts", "other k"];
+        let mut requests = 0;
+        for i in 0..50 * kinds.len() {
+            let (kind, c) = (kinds[i % kinds.len()], i / kinds.len());
+            let mut lo: Vec<f32> = (0..512).map(|_| 12.0 * u() - 8.0).collect();
+            let mut bi: Vec<f32> = (0..512).map(|_| 0.2 * u() - 0.1).collect();
+            match kind {
+                "few ties" => for j in 0..512 { bi[j] = 0.0; if j % (4 + c) == 0 { lo[j] = 3.5; } },
+                "many ties" => for j in 0..512 { bi[j] = 0.0; lo[j] = (lo[j] / (1.0 + (c % 4) as f32)).round() * 2.0; },
+                "all equal" => { lo = vec![lo[0]; 512]; bi = vec![bi[0]; 512]; }
+                "ascending" => { lo.sort_by(f32::total_cmp); bi.fill(0.0); }
+                "descending" => { lo.sort_by(|a, b| b.total_cmp(a)); bi.fill(0.0); }
+                "nan" => for _ in 0..1 + c % 14 { let (j, w) = ((u() * 511.0) as usize, f32::from_bits(NAN[(u() * 4.99) as usize])); if u() < 0.5 { lo[j] = w } else { bi[j] = w } },
+                "both nan" => for _ in 0..1 + c % 20 { let j = (u() * 511.0) as usize; lo[j] = f32::from_bits(NAN[(u() * 4.99) as usize]); bi[j] = f32::from_bits(NAN[(u() * 4.99) as usize]); },
+                "infinite" => for _ in 0..1 + c % 20 { let (j, w) = ((u() * 511.0) as usize, if u() < 0.5 { f32::INFINITY } else { f32::NEG_INFINITY }); if u() < 0.7 { lo[j] = w } else { bi[j] = w } },
+                "saturated" => for j in 0..512 { lo[j] *= 40.0; if c % 2 == 0 { bi[j] = 0.0; } },
+                _ => {}
+            }
+            let n = if kind == "few experts" { 16 + 9 * c } else { 512 };
+            let k = if kind == "other k" { 1 + c % 16 } else { 10 };
+            let on_card = [0.76f32, 1.1, -0.1, 0.5][c % 4];
+            let res: Vec<i32> = (0..512).map(|_| if u() < on_card { 1 + (u() * 9.0) as i32 } else { -((u() * 1.99) as i32) }).collect();
+            let (lb, bb, rb) = (common::up(g, &[&lo[..n], &before[..n]].concat()), common::up(g, &bi), common::up(g, &res));
+            before = lo.clone();
+            let run = |rows: usize, wide: bool| {
+                vk.hold_wide_route(!wide);
+                let out: Vec<_> = (0..4).map(|_| common::up(g, &vec![0x5a5a5a5au32; 40])).collect();
+                let miss = common::up(g, &vec![0u32; 512]);
+                g.sync().unwrap();
+                for j in 0..words { unsafe { mp.add(j).write_volatile(0xc3c30000 + j as u32) }; }
+                g.nemo_moe_route(lb.addr(), if kind == "no bias" { 0 } else { bb.addr() }, rb.addr(), out[0].addr(), out[1].addr(), out[2].addr(), out[3].addr(), lat.addr(),
+                    mbox.addr(), miss.addr(), k, n, nl, h_off, 7 + i as u32, rows, 3.1639).unwrap();
+                g.sync().unwrap();
+                vk.hold_wide_route(false);
+                let mb: Vec<u32> = (0..words).map(|j| unsafe { mp.add(j).read_volatile() }).collect();
+                (out.iter().map(|o| common::down::<u32>(g, o)).collect::<Vec<_>>(), common::down::<u32>(g, &miss), mb)
+            };
+            // Bit for bit, what lies past the picks and in the rest of the mailbox included. A row without a miss of its own leaves its
+            // latent in the mailbox or not; nothing reads it.
+            let compare = |rows: usize| {
+                let (mut old, new) = (run(rows, false), run(rows, true));
+                for t in 0..rows { if (0..k).all(|j| old.0[2][t * k + j] as i32 > 0) { let r = h_off + t * nl..h_off + (t + 1) * nl; old.2[r.clone()].copy_from_slice(&new.2[r]); } }
+                assert!(old.0 == new.0, "{bk}, {kind}, case {c}, {n} experts, k {k}, {rows} rows:\n{:?}\n{:?}", old.0, new.0);
+                assert!(old.1 == new.1 && old.2 == new.2, "{bk}, {kind}, case {c}, {rows} rows: miss counters or mailbox");
+                new
+            };
+            let one = compare(1);
+            // Two rows of 16 picks at most.
+            if 2 * k <= 32 { let two = compare(2); assert!(one.0.iter().zip(&two.0).all(|(a, b)| a[..k] == b[..k]), "{kind} {c}: the first of two rows"); }
+            requests += (one.2[0] == 7 + i as u32) as usize;
+        }
+        // Three of four residency tables leave picks to the CPU.
+        assert!(requests > 25 * kinds.len(), "{bk}: {requests} requests");
+        eprintln!("{bk}: {} choices equal, {requests} with a request to the CPU", 50 * kinds.len());
+    }
+}
+
+/// Values of `a` and `b` whose bits differ.
+fn differ(a: &[f32], b: &[f32]) -> usize { a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count() }
+
+/// A recurrent layer's weights, three copies of its states and room for the kernels' values.
+struct Gdp { h: usize, w: rusting_strata::backend::Buf, a: rusting_strata::backend::Buf, dtb: rusting_strata::backend::Buf, norm: rusting_strata::backend::Buf, conv: [rusting_strata::backend::Buf; 3], state: [rusting_strata::backend::Buf; 3], out: rusting_strata::backend::Buf, mixed: rusting_strata::backend::Buf, rec: rusting_strata::backend::Buf }
+impl Gdp {
+    const CH: usize = 704;
+    fn new(g: &dyn Backend, h: usize, s: &mut u64) -> Gdp {
+        let ch = h * Self::CH;
+        let (conv, state) = (rand(3 * ch, s, 1.5), rand(h * 64 * 128, s, 0.6));
+        Gdp { h, w: common::up(g, &rand(4 * ch, s, 0.7)), a: common::up(g, &rand(h, s, 1.0).iter().map(|x| -x.abs() - 0.1).collect::<Vec<_>>()), dtb: common::up(g, &rand(h, s, 0.5)), norm: common::up(g, &rand(64 * h, s, 1.0)),
+            conv: [0; 3].map(|_| common::up(g, &conv)), state: [0; 3].map(|_| common::up(g, &state)), out: g.zeros::<f32>(h * 64).unwrap(), mixed: g.zeros::<f32>(ch).unwrap(), rec: g.zeros::<f32>(16 * h).unwrap() }
+    }
+    /// One token through the kernels `nemo_gdp_token` stands for: the projections `x` (q k v, alpha, beta, gate).
+    fn run(&self, g: &dyn Backend, x: &[rusting_strata::backend::Buf; 4], dmin: Option<f32>) {
+        let (h, ch, scale, eps) = (self.h, self.h * Self::CH, 1.0 / 128f32.sqrt(), 1e-5);
+        let [q, al, be, gt] = x.each_ref().map(|b| b.addr());
+        let (c, s, o) = (self.conv[0].addr(), self.state[0].addr(), self.out.addr());
+        g.nemo_conv_chunk(q, c, self.w.addr(), self.mixed.addr(), ch, 1, 4 * h).unwrap();
+        g.nemo_conv_state(q, c, ch, 1).unwrap();
+        g.nemo_gdp_ring(self.mixed.addr(), al, be, gt, self.dtb.addr(), self.a.addr(), self.norm.addr(), s, o, self.rec.addr(), 0, h, 128, 64, 3, 1, ch, scale, eps, dmin).unwrap();
+    }
+}
+fn inputs(g: &dyn Backend, h: usize, s: &mut u64, m: f32) -> [rusting_strata::backend::Buf; 4] { [(Gdp::CH, 2.0), (1, 1.0), (3, 2.0), (64, 2.0)].map(|(n, a)| common::up(g, &rand(n * h, s, a * m))) }
+
+/// The recurrent layer of a decode token and its drafts in one launch (`nemo_gdp_token`): one to four tokens at once against one after another,
+/// every bit of the reads, of both states and of those after each token but the last; and against the kernels it stands for, bit for bit where
+/// the backend says so, else closely.
+#[test]
+fn gdp_token_matches_its_steps() {
+    for (name, gpu) in common::backends() {
+        let g = &*gpu;
+        if !g.nemo_gdp_token_ok(128, 64, 3) { eprintln!("SKIP: {name}: no nemo_gdp_token"); continue; }
+        let (exact, mut s, mut off, mut other, mut all) = (g.nemo_gdp_token_exact(), 77u64, 0f64, 0, 0);
+        for (h, dmin) in [(1usize, None), (24, None), (24, Some(-0.3f32))] {
+            let l = Gdp::new(g, h, &mut s);
+            let (ch, down) = (h * Gdp::CH, |b: &rusting_strata::backend::Buf| common::down::<f32>(g, b));
+            let (rd, sc, ss) = (g.zeros::<f32>(4 * h * 64).unwrap(), g.zeros::<f32>(3 * 3 * ch).unwrap(), g.zeros::<f32>(3 * h * 64 * 128).unwrap());
+            let run = |x: [u64; 4], i: usize, nt: usize, from: (u64, u64)| g.nemo_gdp_token(x[0], l.conv[i].addr(), l.w.addr(), x[1], x[2], x[3], l.dtb.addr(), l.a.addr(), l.norm.addr(), l.state[i].addr(), rd.addr(), (sc.addr(), ss.addr()), from, h, nt, 1.0 / 128f32.sqrt(), 1e-5, dmin).unwrap();
+            let own = |i: usize| (l.conv[i].addr(), l.state[i].addr());
+            let mut tok = 0;
+            for step in 0..32 {
+                let nt = 1 + step % 4;
+                let (mut rows, mut want): ([Vec<f32>; 4], [Vec<f32>; 3]) = Default::default();
+                for t in 0..nt {
+                    // Now and then inputs near zero, exactly zero and large.
+                    let m = match tok % 12 { 5 => 1e-4, 8 => 0.0, 11 => 30.0, _ => 1.0 };
+                    let x = inputs(g, h, &mut s, m);
+                    for (r, x) in rows.iter_mut().zip(&x) { r.extend(down(x)); }
+                    l.run(g, &x, dmin);
+                    run(x.each_ref().map(|b| b.addr()), 1, 1, own(1));
+                    let (one, old) = (down(&rd)[..h * 64].to_vec(), down(&l.out));
+                    assert!(old.iter().all(|v| v.is_finite()));
+                    let n = differ(&one, &old) + differ(&down(&l.state[0]), &down(&l.state[1])) + differ(&down(&l.conv[0]), &down(&l.conv[1]));
+                    assert!(!exact || n == 0, "{name}: {h} heads, token {tok}: {n} values are not those of the single kernels");
+                    if m != 0.0 { off = off.max(rel(&one, &old)); }
+                    off = off.max(rel(&down(&l.state[1]), &down(&l.state[0])));
+                    (other, all) = (other + differ(&one, &old), all + one.len());
+                    want[0].extend(&one);
+                    if t + 1 < nt { want[1].extend(down(&l.conv[1])); want[2].extend(down(&l.state[1])); }
+                    tok += 1;
+                }
+                let x = rows.each_ref().map(|r| common::up(g, r));
+                // Every other time from a copy of the states among those it writes, as after a draft that failed.
+                let at = step / 4 % 3;
+                let from = if step / 2 % 2 == 0 { own(2) } else {
+                    g.dtod(&l.conv[2], 0, &sc, 4 * at * 3 * ch, 4 * 3 * ch).unwrap();
+                    g.dtod(&l.state[2], 0, &ss, 4 * at * h * 64 * 128, 4 * h * 64 * 128).unwrap();
+                    for (b, n) in [(&l.conv[2], 3 * ch), (&l.state[2], h * 64 * 128)] { g.put(&vec![f32::NAN; n], b, 0).unwrap(); }
+                    (sc.addr() + 4 * (at * 3 * ch) as u64, ss.addr() + 4 * (at * h * 64 * 128) as u64)
+                };
+                run(x.each_ref().map(|b| b.addr()), 2, nt, from);
+                let mut n: Vec<(&str, usize)> = [("reads", &rd), ("conv states between", &sc), ("states between", &ss)].iter().zip(&want).map(|((what, b), w)| (*what, differ(&down(b)[..w.len()], w))).collect();
+                n.extend([("state", &l.state), ("conv state", &l.conv)].map(|(what, b)| { let a = down(&b[1]); assert!(a.iter().any(|v| *v != 0.0)); (what, differ(&a, &down(&b[2]))) }));
+                assert!(n.iter().all(|n| n.1 == 0), "{name}: {h} heads, step {step}: values of {nt} tokens at once that differ from one after another: {n:?}");
+            }
+        }
+        eprintln!("{name}: {other} of {all} read values differ from the single kernels', at most {off:.1e} relative error of a read or a state");
+        assert!(off < 1e-5, "{name}: {off:e}");
+    }
+}
+
+/// A token and its drafts pick their keys as each would alone: the rows of one `nemo_select` against one call a row.
+#[test]
+fn few_queries_pick_as_one() {
+    for (name, gpu) in common::backends().into_iter().filter(|b| b.0 == "vulkan") {
+        let g = &*gpu;
+        let mut s = 5u64;
+        // One step, both kinds side by side (16385, 16386), two steps, and past what they reach.
+        for nk in [2047usize, 2050, 5000, 8300, 16385, 16386, 20000, 65538, 131073] {
+            let k = up_keys(g, &rand(nk * 128, &mut s, 1.0));
+            for nt in 2..=4 {
+                let (q, w) = (common::up(g, &rand(nt * 512, &mut s, 1.0)), common::up(g, &rand(nt * 4, &mut s, 0.1)));
+                let (sc, ids, one) = (g.zeros::<f32>(nt * nk).unwrap(), g.zeros::<u32>(nt * 2048).unwrap(), g.zeros::<u32>(2048).unwrap());
+                g.nemo_select(q.addr(), w.addr(), k.addr(), sc.addr(), ids.addr(), nt, nk, 1.0).unwrap();
+                let ids: Vec<u32> = common::down(g, &ids);
+                for t in 0..nt {
+                    let n = nk - nt + 1 + t;
+                    g.nemo_select(q.addr() + 2048 * t as u64, w.addr() + 16 * t as u64, k.addr(), sc.addr(), one.addr(), 1, n, 1.0).unwrap();
+                    let (one, m) = (common::down::<u32>(g, &one), n.min(2048));
+                    assert!(one[..m] == ids[t * 2048..][..m], "{name}: {nk} keys, row {t} of {nt}");
+                }
+            }
+        }
+    }
+}
+
+/// The stream write with one and two reads after it, with and without the sum before it, over blocks in a row.
+#[test]
+fn streams_match_their_steps() {
+    for (name, gpu) in common::backends() {
+        let g = &*gpu;
+        if !g.nemo_streams_ok() { eprintln!("SKIP: {name}: no nemo_streams"); continue; }
+        let mut s = 91u64;
+        for (n, nt) in [(3072usize, 1usize), (3072, 2), (3072, 4), (256, 1), (1000, 3)] {
+            let x0 = rand(3 * n * nt, &mut s, 2.0);
+            let x = [0, 1].map(|_| common::up(g, &x0));
+            for step in 0..60 {
+                let (reads, add) = (1 + step % 2, step % 3 != 0);
+                let m = |s: &mut u64, k: usize, a: f32| common::up(g, &rand(k, s, a));
+                let scale = [1.0f32, 1e-3, 30.0][step / 7 % 3];
+                let (mix, wr, u, sh) = (m(&mut s, 9, 0.8), m(&mut s, 3, 1.0), rand(n * nt, &mut s, scale), m(&mut s, n * nt, scale));
+                let r: Vec<[rusting_strata::backend::Buf; 2]> = (0..reads).map(|_| [m(&mut s, 3, 1.0), m(&mut s, n, 1.5)]).collect();
+                let o: Vec<[rusting_strata::backend::Buf; 2]> = (0..reads).map(|_| [0, 1].map(|_| g.zeros::<f32>(2 * n * nt).unwrap())).collect();
+                let us = [0, 1].map(|_| common::up(g, &u));
+                if add { g.add(us[0].addr(), sh.addr(), n * nt).unwrap(); }
+                // The first read's rows lie two apart, as the router's do.
+                let at = |b: &rusting_strata::backend::Buf, t: usize, n: usize| b.addr() + 4 * (t * n) as u64;
+                for t in 0..nt {
+                    g.nemo_write(at(&x[0], t, 3 * n), mix.addr(), wr.addr(), at(&us[0], t, n), n).unwrap();
+                    for (k, (r, o)) in r.iter().zip(&o).enumerate() { g.nemo_read(at(&x[0], t, 3 * n), r[0].addr(), r[1].addr(), at(&o[0], t, (2 - k) * n), n, 1e-5).unwrap(); }
+                }
+                let l: Vec<(u64, u64, u64, usize)> = r.iter().zip(&o).enumerate().map(|(k, (r, o))| (r[0].addr(), r[1].addr(), o[1].addr(), (2 - k) * n)).collect();
+                g.nemo_streams(x[1].addr(), mix.addr(), wr.addr(), us[1].addr(), if add { sh.addr() } else { 0 }, &l, n, 1e-5, nt).unwrap();
+                let d: Vec<usize> = [&x].into_iter().chain(&o).map(|b| { let [a, b]: [Vec<f32>; 2] = b.each_ref().map(|b| common::down(g, b)); assert!(a.iter().all(|v| v.is_finite()) && a.iter().any(|v| *v != 0.0)); differ(&a, &b) }).collect();
+                assert!(d.iter().all(|d| *d == 0), "{name}: {nt} tokens, streams of {n}, step {step}, add {add}: values that differ in the streams and the reads: {d:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn nemo_relu_sqr_matches_host_with_partial_block() {
     let mut seed = 63;
@@ -533,7 +811,7 @@ fn nemo_sparse_keys_and_attention_match_host() {
                     weights[t * 4 + h] = if nt > 1 && t + 1 == nt { 0.0 } else { [1., -2., 3., -4.][h] };
                 }
             }
-            let (qb, wb, kb) = (common::up(g, &queries), common::up(g, &weights), common::up(g, &keys));
+            let (qb, wb, kb) = (common::up(g, &queries), common::up(g, &weights), up_keys(g, &keys));
             let (scratch, ids) = (g.zeros::<u32>(nt*n).unwrap(), g.zeros::<u32>(nt*top).unwrap());
             g.nemo_select(qb.addr(), wb.addr(), kb.addr(), scratch.addr(), ids.addr(), nt, n, 0.5).unwrap();
             let selected: Vec<u32> = common::down(g, &ids);
@@ -601,9 +879,9 @@ fn nemo_select_matches_reference() {
                     k.iter_mut().enumerate().for_each(|(i, x)| *x = if i % 128 == 0 { ((i / 128) % 50) as f32 } else { 0.0 });
                 }
                 "ulps" => {
-                    q.iter_mut().enumerate().for_each(|(i, x)| *x = if i % 512 == 0 { 1.0 } else { 0.0 });
+                    q.iter_mut().enumerate().for_each(|(i, x)| *x = match i % 512 { 0 => 1.0, 1 => f32::EPSILON, 2 => 64.0 * f32::EPSILON, _ => 0.0 });
                     w.iter_mut().for_each(|x| *x = 1.0);
-                    k.iter_mut().enumerate().for_each(|(i, x)| *x = if i % 128 == 0 { 1.0 + ((i / 128 * 7919) % 3000) as f32 * f32::EPSILON } else { 0.0 });
+                    k.iter_mut().enumerate().for_each(|(i, x)| { let m = (i / 128 * 7919) % 3000; *x = match i % 128 { 0 => 1.0, 1 => (m % 64) as f32, 2 => (m / 64) as f32, _ => 0.0 } });
                 }
                 "zero threshold" => {
                     // One key in 30 scores above 0, the rest exactly 0 (a negative dot product, through the relu).
@@ -613,7 +891,7 @@ fn nemo_select_matches_reference() {
                 }
                 _ => {}
             }
-            let (qb, wb, kb) = (common::up(g, &q), common::up(g, &w), common::up(g, &k));
+            let (qb, wb, kb) = (common::up(g, &q), common::up(g, &w), up_keys(g, &k));
             let (scratch, ids) = (g.zeros::<u32>(nt * nk).unwrap(), common::up(g, &vec![u32::MAX; nt * top]));
             g.nemo_select(qb.addr(), wb.addr(), kb.addr(), scratch.addr(), ids.addr(), nt, nk, 0.5).unwrap();
             let (keys, got): (Vec<u32>, Vec<u32>) = (common::down(g, &scratch), common::down(g, &ids));
@@ -803,14 +1081,14 @@ fn down_columns_match_rows(bk: &str, g: &dyn Backend) {
     let mut s = 5u64;
     let mut next = || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 40) as usize };
     let by_row: Vec<u8> = (0..bank * rows * rb).map(|i| if i % 17 == 0 { 105 + (next() % 20) as u8 } else { next() as u8 }).collect();
-    // The layout of `cpu_moe::mxfp4_cols`: tiles of 128 rows x 32 columns, 128 exponents, then 64 bytes a column.
+    // The layout of `cpu_moe::mxfp4_cols`: for every 32 columns an exponent a row, then the columns, 64 bytes for 128 rows each.
     let mut by_col = vec![0u8; by_row.len()];
     for (e, (src, out)) in by_row.chunks(rows * rb).zip(by_col.chunks_mut(rows * rb)).enumerate() {
         assert!(e < bank);
         for r in 0..rows { for c in 0..groups {
-            let (b, o, q) = (&src[r * rb + c * 17..][..17], (r / 128 * groups + c) * 2176, r % 128);
-            out[o + q] = b[0];
-            for i in 0..32 { out[o + 128 + 64 * i + q % 64] |= (if i < 16 { b[1 + i] & 15 } else { b[i - 15] >> 4 }) << (4 * (q / 64)); }
+            let (b, o, q) = (&src[r * rb + c * 17..][..17], c * 17 * rows, r % 128);
+            out[o + r] = b[0];
+            for i in 0..32 { out[o + rows + i * rows / 2 + r / 128 * 64 + q % 64] |= (if i < 16 { b[1 + i] & 15 } else { b[i - 15] >> 4 }) << (4 * (q / 64)); }
         } }
     }
     let (br, bc) = (common::up(g, &by_row), common::up(g, &by_col));
@@ -830,8 +1108,8 @@ fn down_columns_match_rows(bk: &str, g: &dyn Backend) {
         let slots = common::up(g, &vec![1i32; k]);
         let tab = |b| common::up(g, &(0..bank).flat_map(|e| [0u64, at(b, e)]).collect::<Vec<_>>());
         let (tr, tc) = (tab(&br), tab(&bc));
-        g.nemo_experts_1_f8_dev(rows, cols, tr.addr(), ids.addr(), slots.addr(), k, q.addr(), sc.addr(), yr.addr(), 1, false, true, 0.0).unwrap();
-        g.nemo_down_cols(rows, cols, tc.addr(), ids.addr(), slots.addr(), k, q.addr(), sc.addr(), yc.addr()).unwrap();
+        g.nemo_experts_1_f8_dev(rows, cols, tr.addr(), ids.addr(), slots.addr(), k, 1, q.addr(), sc.addr(), yr.addr(), 1, false, true, 0.0).unwrap();
+        g.nemo_down_cols(rows, cols, tc.addr(), ids.addr(), slots.addr(), k, 1, q.addr(), sc.addr(), yc.addr()).unwrap();
         same(k * rows, &format!("{k} picks"));
     }
     for big in [false, true] {
@@ -842,6 +1120,139 @@ fn down_columns_match_rows(bk: &str, g: &dyn Backend) {
         g.moe_f8_cols(tc.addr(), n / t, big, rows, cols, q.addr(), 2 * cols, sc.addr(), 0, yc.addr(), rows).unwrap();
         same(n * rows, &format!("tiles of {t} rows"));
     }
+}
+
+/// The activations of the routed experts in E4M3 (`quant_f8`) against the same rounding on the host, with the card's 8-bit floats or in integers:
+/// the scale, the rounded row and what the rounding left, to the bit.
+#[test]
+fn quant_f8_rounds_to_nearest_even() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    // To nearest, ties to even, among the values of E4M3 up to 448: steps of an eighth of the power of two, of 2^-9 below 2^-6.
+    let code = |v: f32| -> (u8, f32) {
+        let a = v.abs() as f64;
+        let step = if a < 2f64.powi(-6) { 2f64.powi(-9) } else { 2f64.powi(a.log2().floor() as i32 - 3) };
+        let r = (a / step).round_ties_even() * step;
+        let q = if r < 2f64.powi(-6) { (r * 512.0) as u8 } else { let e = r.log2().floor() as i32; (((e + 7) << 3) as u8) | ((r / 2f64.powi(e) - 1.0) * 8.0) as u8 };
+        (q | if v.is_sign_negative() { 0x80 } else { 0 }, if v.is_sign_negative() { -r as f32 } else { r as f32 })
+    };
+    let (rows, cols) = (40usize, 768usize);
+    let mut s = 3u64;
+    let mut x = rand(rows * cols, &mut s, 1.0);
+    for (r, row) in x.chunks_exact_mut(cols).enumerate() {
+        for (c, v) in row.iter_mut().enumerate() {
+            // Rows of any size, small values among large ones, exact ties, zeros of both signs.
+            *v *= 2f32.powi(r as i32 - 20) * 2f32.powi(-((c % 23) as i32));
+            if c % 7 == 3 { *v = 2f32.powi(r as i32 - 22) * (1.0 + (2 * (c % 8) + 1) as f32 / 16.0); }
+            if c % 31 == 5 { *v = if c % 2 == 0 { 0.0 } else { -0.0 }; }
+        }
+        if r == 9 { row.fill(0.0); }
+    }
+    let (xb, q, sc) = (common::up(g, &x), g.alloc(2 * rows * cols).unwrap(), g.alloc(4 * rows).unwrap());
+    g.quant_f8(xb.addr(), cols, false, 0, cols, rows, q.addr(), 2 * cols, sc.addr()).unwrap();
+    let (q, sc): (Vec<u8>, Vec<f32>) = (g.get(&q, 0, 2 * rows * cols).unwrap(), g.get(&sc, 0, rows).unwrap());
+    for (r, row) in x.chunks_exact(cols).enumerate() {
+        let m = row.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let k = if m > 0.0 { 7 - m.log2().floor() as i32 } else { 0 };
+        assert_eq!(sc[r], 2f32.powi(-k), "row {r}: scale");
+        for (c, &v) in row.iter().enumerate() {
+            let v = v * 2f32.powi(k);
+            let (hi, back) = code(v);
+            assert_eq!((q[2 * r * cols + c], q[(2 * r + 1) * cols + c] & 0x7f), (hi, code(v - back).0 & 0x7f), "row {r}, column {c}: {v}");
+        }
+    }
+}
+
+/// The routed experts of a decode token on the card, up and down, for real and other shapes: the bits of all outputs. Most activations
+/// are zero, some picks are the CPU's.
+fn expert_steps(g: &dyn Backend) -> Vec<u32> {
+    let mut s = 17u64;
+    let mut next = || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 40) as usize };
+    let bank = 4;
+    let mut out = vec![];
+    // (latent, width): the up side is width x latent, the down side latent x width by column.
+    for (nl, ur) in [(768usize, 4096usize), (768, 1024), (256, 2048), (1024, 512), (512, 3072)] {
+        // E4M3 rows as `quant_f8` leaves them, high and low part, `keep` percent of the columns not zero.
+        let mut rows = |n: usize, cols: usize, keep: usize| -> Vec<u8> {
+            (0..n).flat_map(|_| {
+                let hi: Vec<u8> = (0..cols).map(|_| if next() % 100 < keep { (next() % 0x7f) as u8 | (next() as u8 & 0x80) } else { 0 }).collect();
+                let lo: Vec<u8> = hi.iter().map(|&h| if h & 0x7f > 40 { (next() % 40) as u8 | (next() as u8 & 0x80) } else { 0 }).collect();
+                [hi, lo].concat()
+            }).collect()
+        };
+        for k in [1usize, 3, 10, 20] {
+            let (xu, xd) = (rows(k, nl, 97), rows(k, ur, [12, 0, 50, 100][k % 4]));
+            let mx = |n: usize, next: &mut dyn FnMut() -> usize| -> Vec<u8> { (0..n * nl * ur / 32 * 17).map(|i| if i % 17 == 0 { 105 + (next() % 20) as u8 } else { next() as u8 }).collect() };
+            let mut t = 91 + k as u64;
+            let mut other = || { t = t.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (t >> 40) as usize };
+            // By column the bytes mean other weights; the exponents are a byte a row in front of each 32 columns.
+            let (wu, mut wd) = (mx(bank, &mut other), mx(bank, &mut other));
+            for b in wd.chunks_exact_mut(17 * nl) { for e in &mut b[..nl] { *e = 105 + *e % 20; } }
+            let (bu, bd) = (common::up(g, &wu), common::up(g, &wd));
+            let one = (nl * ur / 32 * 17) as u64;
+            let tab = common::up(g, &(0..bank as u64).flat_map(|e| [bu.addr() + e * one, bd.addr() + e * one]).collect::<Vec<u64>>());
+            let ids = common::up(g, &(0..k).map(|j| (j * 3 % bank) as i32).collect::<Vec<_>>());
+            let slots = common::up(g, &(0..k).map(|j| if j % 5 == 2 { -1i32 } else { 1 }).collect::<Vec<_>>());
+            let sc = common::up(g, &(0..k).map(|j| 0.001 * (j + 1) as f32).collect::<Vec<f32>>());
+            let (xu, xd) = (common::up(g, &xu), common::up(g, &xd));
+            let (yu, yd) = (common::up(g, &vec![0x5a5a5a5au32; k * ur / 2]), common::up(g, &vec![0x5a5a5a5au32; k * nl]));
+            // Every pick with a row of its own, as those of two tokens, or one row for all.
+            for (lim, own) in [(0.0f32, true), (30.0, true), (30.0, false)] {
+                g.nemo_experts_1_f8_dev(ur, nl, tab.addr(), ids.addr(), slots.addr(), k, 1, xu.addr(), sc.addr(), yu.addr(), 0, true, own, lim).unwrap();
+                out.extend(common::down::<u32>(g, &yu));
+            }
+            g.nemo_down_cols(nl, ur, tab.addr(), ids.addr(), slots.addr(), k, 1, xd.addr(), sc.addr(), yd.addr()).unwrap();
+            out.extend(common::down::<u32>(g, &yd));
+        }
+    }
+    out
+}
+
+/// The second step of a token's experts has the same bits alone and with those of up to three drafts beside it.
+#[test]
+fn experts_of_a_token_do_not_depend_on_its_drafts() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    let (nl, ur, k, mut s) = (768usize, 4096usize, 10usize, 23u64);
+    let mut next = move || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 40) as usize };
+    let one = nl * ur / 32 * 17;
+    let mut w: Vec<u8> = (0..3 * one).map(|_| next() as u8).collect();
+    for b in w.chunks_exact_mut(2176) { for e in &mut b[..128] { *e = 105 + *e % 20; } }
+    let w = common::up(g, &w);
+    let tab = common::up(g, &(0..3).flat_map(|e| [w.addr() + (e * one) as u64; 2]).collect::<Vec<u64>>());
+    let x: Vec<u8> = (0..4 * k).flat_map(|_| { let hi: Vec<u8> = (0..ur).map(|_| if next() % 8 == 0 { next() as u8 & 0xbf } else { 0 }).collect(); [hi, vec![0u8; ur]].concat() }).collect();
+    let (x, ids, slots) = (common::up(g, &x), common::up(g, &(0..4 * k).map(|j| (j * 7 % 3) as i32).collect::<Vec<_>>()), common::up(g, &vec![1i32; 4 * k]));
+    let (sc, y) = (common::up(g, &vec![0.01f32; 4 * k]), g.zeros::<f32>(4 * k * nl).unwrap());
+    let run = |t: usize, nt: usize| {
+        let at = |b: &rusting_strata::backend::Buf, n: usize| b.addr() + (t * k * n) as u64;
+        g.nemo_down_cols(nl, ur, tab.addr(), at(&ids, 4), at(&slots, 4), k * nt, nt, at(&x, 2 * ur), at(&sc, 4), y.addr()).unwrap();
+        common::down::<f32>(g, &y)[..nt * k * nl].to_vec()
+    };
+    let alone: Vec<f32> = (0..4).flat_map(|t| run(t, 1)).collect();
+    assert!(alone.iter().any(|v| *v != 0.0));
+    for nt in 2..=4 { assert_eq!(differ(&run(0, nt), &alone[..nt * k * nl]), 0, "{nt} tokens"); }
+}
+
+/// The kernels of a decode token's experts for subgroups of 32 (`nemo_up_tile`, `nemo_down_tile`) against those that run where they do not fit
+/// (`nemo_moe_f8_dev`, `nemo_down_col`), which a child process takes with less shared memory: the same bits.
+#[test]
+fn expert_kernels_match_the_ones_they_stand_in_for() {
+    const NAME: &str = "expert_kernels_match_the_ones_they_stand_in_for";
+    let child = std::env::var_os("NEMO_TEST_EXPERTS_OUT");
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let got = expert_steps(&vk);
+    if let Some(p) = child { return std::fs::write(p, got.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap(); }
+    let path = std::env::temp_dir().join(format!("strata_experts_{}", std::process::id()));
+    let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME, "--nocapture"])
+        .env("NEMO_TEST_EXPERTS_OUT", &path).env("STRATA_VK_SMEM_LIMIT", "4096").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let want: Vec<u32> = std::fs::read(&path).unwrap().chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(got.len(), want.len());
+    let nan = got.iter().filter(|&&x| f32::from_bits(x).is_nan()).count();
+    assert!(nan == 0 && got.iter().any(|&x| x != 0 && x != 0x5a5a5a5a), "{nan} values are not numbers");
+    let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+    assert!(differ == 0, "{differ} of {} values differ", got.len());
 }
 
 /// The MXFP8 GEMV of fast mode (`gemv_f8`) against f64, one and two rows, a tall and a flat matrix, blocks at every offset in a

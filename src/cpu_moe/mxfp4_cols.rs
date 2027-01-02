@@ -1,13 +1,13 @@
 //! MXFP4 matrices stored by column (`GgmlType::MXFP4Cols`): NemoChonk's down experts, whose activation is mostly zero after
 //! the squared ReLU (85 to 91 % of the columns), so that the columns of a zero are not read.
-//! A tile is 128 rows x 32 columns in the 2176 bytes the same rows take by row: 128 exponents, then 64 bytes a column,
-//! the low nibbles rows 0..64 and the high ones rows 64..128. The tiles of a matrix: by 128 rows, then by 32 columns.
+//! 32 columns take the bytes they take by row: first the exponents of all rows, then a column after the other, each whole: 64 bytes for
+//! every 128 rows, the low nibbles rows 0..64 and the high ones rows 64..128. So a column that is read lies in one piece: a card fetches
+//! 256 bytes at a time, and a CPU the line next to the one it asks for, which here another thread's rows need.
 use super::Q8K;
 use rayon::prelude::*;
 use std::arch::x86_64::*;
 
 pub const ROWS: usize = 128;
-pub const TILE: usize = ROWS * 17;
 /// Columns prefetched ahead of the one computed.
 const AHEAD: usize = 12;
 
@@ -21,13 +21,14 @@ pub fn takes(rows: usize, cols: usize) -> bool {
 /// The rows of `m` (by row, 17 bytes per 32 columns) turned to columns in place; `buf` is scratch.
 pub fn to_cols(m: &mut [u8], cols: usize, buf: &mut Vec<u8>) {
     let rb = cols / 32 * 17;
-    assert!(cols % 32 == 0 && m.len() % (ROWS * rb) == 0);
-    for tiles in m.chunks_exact_mut(ROWS * rb) {
-        buf.clear();
-        buf.extend_from_slice(tiles);
-        for (g, o) in tiles.chunks_exact_mut(TILE).enumerate() {
-            let at = |r: usize| r * rb + g * 17;
-            for r in 0..ROWS { o[r] = buf[at(r)]; }
+    let rows = m.len() / rb;
+    assert!(cols % 32 == 0 && rows % ROWS == 0 && m.len() == rows * rb);
+    buf.clear();
+    buf.extend_from_slice(m);
+    for (g, o) in m.chunks_exact_mut(17 * rows).enumerate() {
+        for t in 0..rows / ROWS {
+            let at = |r: usize| (t * ROWS + r) * rb + g * 17;
+            for r in 0..ROWS { o[t * ROWS + r] = buf[at(r)]; }
             // 16 rows of each half at a time: byte b of a block holds the codes of columns b (low) and 16 + b (high).
             for q in 0..4 {
                 // SAFETY: SSE2 loads of 16 bytes inside `buf` and stores inside `o`, both bounds-checked slices.
@@ -37,8 +38,8 @@ pub fn to_cols(m: &mut [u8], cols: usize, buf: &mut Vec<u8>) {
                     for c in 0..16 {
                         let lo = _mm_or_si128(_mm_and_si128(a[c], low), _mm_slli_epi16::<4>(_mm_and_si128(b[c], low)));
                         let hi = _mm_or_si128(_mm_and_si128(_mm_srli_epi16::<4>(a[c]), low), _mm_andnot_si128(low, b[c]));
-                        _mm_storeu_si128(o[ROWS + c * 64 + q * 16..][..16].as_mut_ptr().cast(), lo);
-                        _mm_storeu_si128(o[ROWS + (16 + c) * 64 + q * 16..][..16].as_mut_ptr().cast(), hi);
+                        _mm_storeu_si128(o[rows + c * rows / 2 + t * 64 + q * 16..][..16].as_mut_ptr().cast(), lo);
+                        _mm_storeu_si128(o[rows + (16 + c) * rows / 2 + t * 64 + q * 16..][..16].as_mut_ptr().cast(), hi);
                     }
                 }
             }
@@ -57,12 +58,11 @@ unsafe fn transpose(mut v: [__m128i; 16]) -> [__m128i; 16] {
 /// W x[t] for each row of `xs`, a token after the other: the bits of the same matrix by row.
 pub fn matvec(data: &[u8], rows: usize, cols: usize, scale: f32, xs: &[&[f32]]) -> Vec<f32> {
     assert!(rows % ROWS == 0 && cols % 32 == 0 && data.len() == rows * (cols / 32) * 17 && xs.iter().all(|x| x.len() == cols));
-    let sz = ROWS * (cols / 32) * 17;
     let xq: Vec<(Vec<Q8K>, Active)> = xs.par_iter().map(|x| { let q = super::quantize_q8k(x); let mut a = Active::default(); a.of(&q, cols); (q, a) }).collect();
     let mut y = vec![0f32; xs.len() * rows];
     y.par_chunks_mut(ROWS).enumerate().for_each(|(i, o)| {
         let (t, r) = (i / (rows / ROWS), i % (rows / ROWS));
-        rows128(&data[r * sz..(r + 1) * sz], &xq[t].0, &xq[t].1, o);
+        rows128(data, rows, r, &xq[t].0, &xq[t].1, o);
         if scale != 1.0 { for v in o { *v *= scale; } }
     });
     y
@@ -84,15 +84,17 @@ impl Active {
     }
 }
 
-/// 128 rows (`w`: their tiles, one per 32 columns) times the activation `xq` with its columns `a`: the bits of
-/// `dotn_mxfp4` a row.
-pub fn rows128(w: &[u8], xq: &[Q8K], a: &Active, out: &mut [f32]) {
-    assert!(out.len() == ROWS && w.len() == (a.start.len() - 1) * TILE && xq.len() * 8 >= a.start.len() - 1);
+/// Rows `128 part ..` of the matrix `w` of `rows` rows times the activation `xq` with its columns `a`: the bits of `dotn_mxfp4` a row.
+pub fn rows128(w: &[u8], rows: usize, part: usize, xq: &[Q8K], a: &Active, out: &mut [f32]) {
+    // The bytes of 32 columns and of one.
+    let (group, column) = (17 * rows, rows / 2);
+    assert!(out.len() == ROWS && (part + 1) * ROWS <= rows && w.len() == (a.start.len() - 1) * group && xq.len() * 8 >= a.start.len() - 1);
     out.fill(0.0);
     unsafe {
         let lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::quant::KVALUES_FP4.as_ptr().cast()));
         let (low, half) = (_mm256_set1_epi8(15), _mm256_set1_ps(crate::quant::mxfp4_scale(127)));
-        let base = w.as_ptr();
+        // These rows' exponents and their piece of the columns in the first 32 columns.
+        let (exps, cols) = (w.as_ptr().add(part * ROWS), w.as_ptr().add(rows + part * 64));
         let ahead = AHEAD;
         for g in 0..a.start.len() - 1 {
             let (s, e) = (a.start[g] as usize, a.start[g + 1] as usize);
@@ -101,11 +103,11 @@ pub fn rows128(w: &[u8], xq: &[Q8K], a: &Active, out: &mut [f32]) {
             let mut pg = g;
             for k in if g == 0 { s } else { s + ahead }..(e + ahead).min(a.cols.len()) {
                 while a.start[pg + 1] as usize <= k { pg += 1; }
-                let p = base.add(pg * TILE);
-                _mm_prefetch::<_MM_HINT_T0>(p.add(ROWS + a.cols[k].0 as usize * 64).cast());
+                let p = exps.add(pg * group);
+                _mm_prefetch::<_MM_HINT_T0>(cols.add(pg * group + a.cols[k].0 as usize * column).cast());
                 if k == a.start[pg] as usize { _mm_prefetch::<_MM_HINT_T0>(p.cast()); _mm_prefetch::<_MM_HINT_T0>(p.add(64).cast()); }
             }
-            let t = base.add(g * TILE);
+            let (t, tc) = (exps.add(g * group), cols.add(g * group));
             let yd = _mm256_set1_ps(xq[g / 8].d);
             for h in 0..2usize {
                 // Rows h * 64.. in the unpack order: [32-row half][rows 0-7 and 16-23, rows 8-15 and 24-31].
@@ -123,7 +125,7 @@ pub fn rows128(w: &[u8], xq: &[Q8K], a: &Active, out: &mut [f32]) {
                         let (s0, s1) = (_mm256_set1_epi8(q0), _mm256_set1_epi8(q1));
                         for v in 0..2 {
                             let ld = |c: u8| {
-                                let x = _mm256_loadu_si256(t.add(ROWS + c as usize * 64 + 32 * v).cast());
+                                let x = _mm256_loadu_si256(tc.add(c as usize * column + 32 * v).cast());
                                 _mm256_shuffle_epi8(lut, _mm256_and_si256(if h == 0 { x } else { _mm256_srli_epi16::<4>(x) }, low))
                             };
                             let (x0, x1) = (_mm256_sign_epi8(ld(c0), s0), _mm256_sign_epi8(ld(c1), s1));
@@ -166,13 +168,13 @@ mod tests {
         let mut out = vec![0u8; src.len()];
         for t in 0..rows / ROWS {
             for g in 0..ng {
-                let o = &mut out[(t * ng + g) * TILE..][..TILE];
+                let o = &mut out[g * 17 * rows..][..17 * rows];
                 for r in 0..ROWS {
                     let b = &src[(t * ROWS + r) * rb + g * 17..][..17];
-                    o[r] = b[0];
+                    o[t * ROWS + r] = b[0];
                     for c in 0..32 {
                         let v = if c < 16 { b[1 + c] & 15 } else { b[1 + c - 16] >> 4 };
-                        o[ROWS + c * 64 + r % 64] |= v << (4 * (r / 64));
+                        o[rows + c * rows / 2 + t * 64 + r % 64] |= v << (4 * (r / 64));
                     }
                 }
             }
@@ -207,7 +209,7 @@ mod tests {
             let mut a = Active::default(); a.of(&x, cols);
             for t in 0..rows / ROWS {
                 let mut o = [0f32; ROWS];
-                rows128(&c[t * ROWS * rb..(t + 1) * ROWS * rb], &x, &a, &mut o);
+                rows128(&c, rows, t, &x, &a, &mut o);
                 for i in 0..ROWS { let k = t * ROWS + i; assert_eq!(o[i].to_bits(), dot(&w[k * rb..(k + 1) * rb], &x).to_bits(), "keep {keep}, row {k}"); }
             }
         }

@@ -1,0 +1,16 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_KHR_memory_scope_semantics : require
+// A decode step tells the host how far it is while the card goes on: `n` words from `src` into the mailbox at `at`, then the step's
+// number `seq` into word `flag`, which the host polls. Everything queued before is done (the barrier in front of this kernel).
+layout(local_size_x = 64) in;
+#include "common.glsl"
+#include "mailbox.glsl"
+layout(push_constant) uniform P { MB mb; U32 src; uint flag; uint at; uint n; uint seq; } p;
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    for (uint i = t; i < p.n; i += 64) p.mb.v[p.at + i] = p.src.v[i];
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable);
+    barrier();
+    if (t == 0) atomicStore(p.mb.v[p.flag], p.seq, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+}

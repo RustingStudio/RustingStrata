@@ -1,14 +1,14 @@
 #version 460
 // The down side of nemo_moe_f8_dev (`side` 1, x row j a pick, no activation) for weights by column
-// (`cpu_moe::mxfp4_cols`): a tile of 128 rows x 32 columns is 128 exponents, then 64 bytes a column, whose word i holds rows
-// 4 i .. 4 i + 3 in the low nibbles and 64 + 4 i .. in the high ones. Warps, lanes and `split` as there: a warp takes 4 rows,
+// (`cpu_moe::mxfp4_cols`): 32 columns are an exponent a row, then a column after the other, 64 bytes for 128 rows each, whose word i
+// holds rows 4 i .. 4 i + 3 in the low nibbles and 64 + 4 i .. in the high ones. Warps, lanes and `split` as there: a warp takes 4 rows,
 // a lane 8 columns of every block it has, and adds their products in the same order, so the sums are the same bits; a
 // column whose x is zero, which leaves a sum as it is, is not read. x of the next block is loaded beside a block's columns.
 layout(local_size_x = 256) in;
 #include "common.glsl"
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
 layout(push_constant) uniform P { U64 tab; I32 ids; I32 slots; U32 x; F32 s; U32 y; uint rows; uint cols; uint split; } p;
-const uint R = 4, TILE = 2176;
+const uint R = 4;
 shared float red[NWARPS * R];
 
 // As in nemo_moe_f8_dev.
@@ -38,14 +38,14 @@ void main() {
     bool rok = row0 < p.rows;
     U32 xr32 = U32(uint64_t(p.x) + uint64_t(j) * 2u * p.cols);
     uint q4 = 4u * (lane & 3u), rq = (row0 & 127u) >> 2;
-    uint64_t tb = waddr + uint64_t(row0 >> 7) * nb * TILE;
+    uint block = 17u * p.rows, r128 = row0 >> 7;  // the bytes of 32 columns
     bool lo = rq < 16u;
     float acc[R];
     [[unroll]] for (uint r = 0; r < R; r++) acc[r] = 0.0;
     uint xw[4], ew;
     #define LOADX(cb) { uint bc = 32u * (cb) + q4; \
         xw[0] = xr32.v[bc >> 2]; xw[1] = xr32.v[(bc + 16u) >> 2]; xw[2] = xr32.v[(p.cols + bc) >> 2]; xw[3] = xr32.v[(p.cols + bc + 16u) >> 2]; \
-        ew = U32(tb + uint64_t(cb) * TILE + 4u * rq).v[0]; }
+        ew = U32(waddr + uint64_t(cb) * block + 128u * r128 + 4u * rq).v[0]; }
     uint cb = part * 8u + (lane >> 2), step = 8u * split;
     if (rok && cb < nb) LOADX(cb)
     if (rok) for (; cb < nb; cb += step) {
@@ -60,7 +60,8 @@ void main() {
         x[4] = ha.x; x[5] = ha.y; x[6] = hb.x; x[7] = hb.y;
         uint m = 0u;
         [[unroll]] for (uint i = 0; i < 8; i++) if (x[i] != 0.0) m |= 1u << i;
-        uint64_t cw = tb + uint64_t(cb) * TILE + 128u + 64u * q4 + 4u * (rq & 15u);
+        uint cs = p.rows >> 1;
+        uint64_t cw = waddr + uint64_t(cb) * block + p.rows + cs * q4 + 64u * r128 + 4u * (rq & 15u);
         bool more = cb + step < nb, first = true;
         float s[R];
         [[unroll]] for (uint r = 0; r < R; r++) s[r] = 0.0;
@@ -68,7 +69,7 @@ void main() {
             uint k[4], u[4];
             [[unroll]] for (uint i = 0; i < 4; i++) { k[i] = m != 0u ? uint(findLSB(m)) : 8u; m &= m - 1u; }
             // Column k of the order: 0 2 1 3, then 16 further.
-            [[unroll]] for (uint i = 0; i < 4; i++) u[i] = k[i] < 8u ? U32(cw + 64u * (((0x3120u >> (4u * (k[i] & 3u))) & 3u) + 4u * (k[i] & 4u))).v[0] : 0u;
+            [[unroll]] for (uint i = 0; i < 4; i++) u[i] = k[i] < 8u ? U32(cw + cs * (((0x3120u >> (4u * (k[i] & 3u))) & 3u) + 4u * (k[i] & 4u))).v[0] : 0u;
             if (first && more) LOADX(cb + step)
             first = false;
             [[unroll]] for (uint i = 0; i < 4; i++) if (k[i] < 8u) {

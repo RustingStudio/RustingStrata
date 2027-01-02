@@ -1714,9 +1714,10 @@ impl Engine {
             }
             return;
         }
-        // NemoChonk drafts one token a step with the MTP head of `--mtp-model`, or of the main file with `--mtp`.
+        // NemoChonk drafts up to three tokens a step with the MTP head of `--mtp-model`, or of the main file with `--mtp`.
         if arch == rusting_strata::nemochonk::ARCH {
-            if self.mtp.is_some_and(|n| n > 1) { say!("warning: '{arch}' models draft one MTP token a step: --mtp counts as 1"); }
+            if let Some(n) = self.mtp.filter(|&n| n > 0) { rusting_strata::nemochonk::MTP.store(n.min(3), std::sync::atomic::Ordering::Relaxed); }
+            if self.mtp.is_some_and(|n| n > 3) { say!("warning: '{arch}' models draft at most three MTP tokens a step: --mtp counts as 3"); }
             if self.mtp_model.is_none() && self.mtp.is_some_and(|n| n > 0) && !has_nextn_block(g) {
                 say!("warning: '{arch}' drafts only with an MTP head: there is none in the file or next to it, so --mtp is ignored");
             }

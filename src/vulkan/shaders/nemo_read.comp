@@ -3,12 +3,28 @@ layout(local_size_x = 256) in;
 #include "common.glsl"
 // NemoChonk block input: o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm, over the three streams x[s * n ..].
 // One workgroup a token; token r (workgroup y) reads x[r * 3n ..] and writes o[r * n ..].
+// Each invocation issues all its loads before it uses the first one: a loop that loads and sums waits for the memory once a
+// round, 24 times for 3072 floats, and that wait was nearly all of the kernel's time.
+layout(constant_id = 1) const uint N = 3072;
+const uint R = (N + 255) / 256;
+const bool FULL = N % 256 == 0;
 layout(push_constant) uniform P { F32 x; F32 w; F32 norm; F32 o; uint n; float eps; } p;
 void main() {
-    uint n = p.n, t = gl_LocalInvocationID.x, xb = gl_WorkGroupID.y * 3 * n, ob = gl_WorkGroupID.y * n;
+    uint t = gl_LocalInvocationID.x, xb = gl_WorkGroupID.y * 3 * N, ob = gl_WorkGroupID.y * N;
+    float a[R], b[R], c[R], g[R];
     float w0 = p.w.v[0], w1 = p.w.v[1], w2 = p.w.v[2];
-    float s = 0.0;
-    for (uint i = t; i < n; i += 256) { float v = w0 * p.x.v[xb + i] + w1 * p.x.v[xb + n + i] + w2 * p.x.v[xb + 2 * n + i]; s += v * v; }
-    float inv = fdiv(1.0, sqrt_(block_sum(s) / float(n) + p.eps));
-    for (uint i = t; i < n; i += 256) { float v = w0 * p.x.v[xb + i] + w1 * p.x.v[xb + n + i] + w2 * p.x.v[xb + 2 * n + i]; p.o.v[ob + i] = v * inv * p.norm.v[i]; }
+    [[unroll]] for (uint r = 0; r < R; r++) {
+        uint i = FULL ? t + 256 * r : min(t + 256 * r, N - 1);
+        a[r] = p.x.v[xb + i]; b[r] = p.x.v[xb + N + i]; c[r] = p.x.v[xb + 2 * N + i]; g[r] = p.norm.v[i];
+    }
+    // 0, but not to the compiler: from a known 0 it fuses the unrolled sum's first two terms as fma(a0, a0, a1 * a1), other bits
+    // than the loop's fma(a1, a1, a0 * a0).
+    float s = uintBitsToFloat(p.n >> 31);
+    [[unroll]] for (uint r = 0; r < R; r++) {
+        a[r] = w0 * a[r] + w1 * b[r] + w2 * c[r];
+        if (FULL || t + 256 * r < N) s += a[r] * a[r];
+    }
+    // By the push constant: a division by the specialization constant folds into other bits.
+    float inv = fdiv(1.0, sqrt_(block_sum(s) / float(p.n) + p.eps));
+    [[unroll]] for (uint r = 0; r < R; r++) if (FULL || t + 256 * r < N) p.o.v[ob + t + 256 * r] = a[r] * inv * g[r];
 }

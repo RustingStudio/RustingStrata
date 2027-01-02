@@ -19,7 +19,7 @@ pub use budget::{
 pub use contiguous::{pool_slots, retry_frac, FreeOffsets, RETRY_STEP};
 pub use segmented::{SegmentPlan, DEFAULT_SEGMENT};
 pub use sparse::{
-    end_without_portions, grow_portions, over_by_bytes, FreeRanges, DEFAULT_PORTION, SLOT_ALIGN,
+    end_without_portions, grow_portions, over_by_bytes, settled_room, Count, FreeRanges, DEFAULT_PORTION, SLOT_ALIGN,
 };
 pub use weights::{offset_in_chunk, WEIGHT_CHUNK, WEIGHT_CHUNK_ALIGN};
 

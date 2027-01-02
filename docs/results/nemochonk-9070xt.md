@@ -1,7 +1,7 @@
 # NemoChonk Nano on an RX 9070 XT
 
 Q4_K_M and MXFP4 files on an RX 9070 XT (16 GB), 64 tokens generated, mean of two runs unless stated. The flags and
-the mechanism are in [MODELS.md](../MODELS.md#gpu-paths-fast-mode) and
+the mechanism are in [dev/nemochonk.md](../dev/nemochonk.md#gpu-paths-fast-mode) and
 [dev/internals.md](../dev/internals.md#nemochonk-nano-gpu-paths).
 
 ## Vulkan, `--vram-margin 2048`

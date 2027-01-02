@@ -1,0 +1,129 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x = 1024) in;
+#include "common.glsl"
+// nemo_select for one query (a decode token): the positions of the 2048 greatest of nk score keys (ties to the earlier one) in order.
+// nemo_select reads the row four times in tiles of 1024, each tile only when the one before is done: 36 waits for the memory at
+// 8K. Here an invocation has a contiguous run of the row, all of it loaded at once and kept in registers.
+// A workgroup takes BLOCK keys. A longer row runs in two steps (`Vk::nemo_select`): every block's own 2048 best side by side, with their
+// keys (`outs`), then the best of those, their positions in the row in `pos`. In order of position both times, so ties fall the same way.
+// The 2048th greatest key: a histogram of 2048 bins down from the greatest key, 2^14 wide (4 octaves of the scores together), finds the
+// bin it lies in, and of the few keys there it is the one with the right number of keys before it. A bin with more than 32 keys is counted
+// again in bins of 8. If that leaves too many (equal scores), or 2048 keys are not in reach of the greatest: nemo_select's radix select.
+layout(push_constant) uniform P { U32 scores; U32 pos; U32 ids; U32 outs; uint nk; } p;
+layout(constant_id = 1) const uint TM = 16;
+const uint BLOCK = 1024 * TM;  // the longest run of an invocation
+const uint CAND = 32, SH = 14;
+shared uint hist[2048], sthr, skk, ws[32], smax, scnt, slow, list[CAND];
+
+// Exclusive prefix sum over the workgroup; tot gets the total. Call in uniform control flow.
+uint block_scan(uint v, out uint tot) {
+    uint x = subgroupInclusiveAdd(v), w = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    barrier();
+    if (lane == 31) ws[w] = x;
+    barrier();
+    if (w == 0) ws[lane] = subgroupInclusiveAdd(ws[lane]);
+    barrier();
+    tot = ws[31];
+    return x - v + (w > 0 ? ws[w - 1] : 0);
+}
+
+void main() {
+    uint i = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID, s0 = gl_WorkGroupID.x * BLOCK, o0 = gl_WorkGroupID.x * 2048, n = min(p.nk - s0, BLOCK);
+    bool named = uint64_t(p.pos) != 0, keys = uint64_t(p.outs) != 0;
+    if (n <= 2048) {
+        for (uint j = i; j < n; j += 1024) { p.ids.v[o0 + j] = named ? p.pos.v[s0 + j] : s0 + j; if (keys) p.outs.v[o0 + j] = p.scores.v[s0 + j]; }
+        return;
+    }
+    // Left undefined past T: a value there would have to wait for the loads.
+    uint T = (n + 1023) / 1024, a = i * T, have = n > a ? min(n - a, T) : 0, k[TM], at[TM];
+    [[unroll]] for (uint r = 0; r < TM; r++) if (r < T) k[r] = p.scores.v[s0 + min(a + r, n - 1)];
+    if (named) { [[unroll]] for (uint r = 0; r < TM; r++) if (r < T) at[r] = p.pos.v[s0 + min(a + r, n - 1)]; }
+    else [[unroll]] for (uint r = 0; r < TM; r++) at[r] = s0 + a + r;
+    // thr = the 2048th greatest key, kk = how many keys equal to it to take.
+    uint thr = 0, kk = 2048, mx = 0, tot;
+    [[unroll]] for (uint r = 0; r < TM; r++) if (r < T) mx = max(mx, r < have ? k[r] : 0);
+    mx = subgroupMax(mx);
+    hist[i] = 0; hist[i + 1024] = 0;
+    if (i == 0) { smax = 0; scnt = 0; slow = 0; skk = 0; }
+    barrier();
+    if (lane == 0) atomicMax(smax, mx);
+    barrier();
+    mx = smax;
+    // Bin b holds the keys mx - (b + 1) 2^sh + 1 .. mx - b 2^sh; a second time inside the bin found, 8 wide, when it has too many keys.
+    uint sh = SH, bin = 0;
+    [[unroll]] for (uint q = 0; q < 2; q++) if (q == 0 || slow != 0 && skk != 0) {
+        if (q == 1) {
+            mx -= sthr << SH; sh = SH - 11; kk = skk;
+            barrier();
+            hist[i] = 0; hist[i + 1024] = 0; if (i == 0) { slow = 0; skk = 0; }
+            barrier();
+        }
+        [[unroll]] for (uint r = 0; r < TM; r++) if (r < T) { uint b = (mx - k[r]) >> sh; if (r < have && k[r] <= mx && b < 2048) atomicAdd(hist[b], 1); }
+        barrier();
+        uint h0 = hist[2 * i], h1 = hist[2 * i + 1], x = block_scan(h0 + h1, tot);
+        if (x < kk && x + h0 + h1 >= kk) {
+            bool first = x + h0 >= kk;
+            sthr = 2 * i + uint(!first); skk = kk - (first ? x : x + h0); slow = (first ? h0 : h1) > CAND ? 1 : 0;
+        }
+        barrier();
+    }
+    if (skk != 0 && slow == 0) {
+        uint before = skk, c[2];
+        bin = sthr;
+        barrier();
+        [[unroll]] for (uint r = 0; r < TM; r++) if (r < T) if (r < have && k[r] <= mx && (mx - k[r]) >> sh == bin) list[atomicAdd(scnt, 1)] = k[r];
+        barrier();
+        // A wave a candidate: how many are greater, how many as great or greater.
+        uint nc = scnt, w = gl_SubgroupID, u = lane < nc ? list[lane] : 0, o = subgroupShuffle(u, w);
+        c[0] = bitCount(subgroupBallot(lane < nc && u > o).x); c[1] = bitCount(subgroupBallot(lane < nc && u >= o).x);
+        barrier();
+        if (lane == 0 && w < nc && c[0] < before && c[1] >= before) { sthr = o; skk = before - c[0]; }
+        barrier();
+        thr = sthr; kk = skk;
+        barrier();
+    } else {
+    uint hi = 0;
+    kk = 2048;
+    [[unroll]] for (uint d = 0; d < 3; d++) {
+        uint sh = d == 0 ? 21 : d == 1 ? 10 : 0, nbin = d == 2 ? 1024 : 2048;
+        hist[i] = 0; hist[i + 1024] = 0;
+        barrier();
+        [[unroll]] for (uint r = 0; r < TM; r++) if (r < T) {
+            uint u = k[r], bin = (u >> sh) & (nbin - 1);
+            bool m = r < have && (u & hi) == thr;
+            uint b = subgroupBallot(m).x;
+            if (b != 0) {  // counted keys of one bin (most waves in the first pass: the keys share their top bits) go in one addition
+                uint lo = subgroupShuffle(bin, findLSB(b));
+                if (subgroupBallot(m && bin == lo).x == b) { if (lane == 0) atomicAdd(hist[lo], bitCount(b)); }
+                else if (m) atomicAdd(hist[bin], 1);
+            }
+        }
+        barrier();
+        // The highest bin whose count, with the bins above it, reaches kk: invocation i sums bins nbin-1-2i and nbin-2-2i, the scan
+        // adds the bins above them.
+        bool own = 2 * i < nbin;
+        uint hb = nbin - 1 - 2 * min(i, nbin / 2 - 1), h1 = own ? hist[hb] : 0, h0 = own ? hist[hb - 1] : 0;
+        uint e = block_scan(h1 + h0, tot);
+        if (own && e < kk && e + h1 + h0 >= kk) {
+            bool first = e + h1 >= kk;
+            sthr = thr | (first ? hb : hb - 1) << sh; skk = kk - (first ? e : e + h1);
+        }
+        barrier();
+        thr = sthr; kk = skk; hi |= (nbin - 1) << sh;
+        barrier();
+    }
+    }
+    // Every key above thr and the first kk equal to it, each at its rank among those: at most 2048 greater (12 bits), and equal
+    // ones up to the whole row (20 bits).
+    uint ge = 0;
+    [[unroll]] for (uint r = 0; r < TM; r++) if (r < T) if (r < have) ge += k[r] > thr ? 1u << 20 : uint(k[r] == thr);
+    ge = block_scan(ge, tot);
+    uint g = ge >> 20, e = ge & 0xfffffu;
+    [[unroll]] for (uint r = 0; r < TM; r++) if (r < T) if (r < have) {
+        bool gt = k[r] > thr, eq = k[r] == thr;
+        if (gt || eq && e < kk) { uint o = o0 + g + min(e, kk); p.ids.v[o] = at[r]; if (keys) p.outs.v[o] = k[r]; }
+        g += uint(gt); e += uint(eq);
+    }
+}

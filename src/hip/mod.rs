@@ -2543,7 +2543,7 @@ impl Backend for Gpu {
                 (cols / 64) as i32, 0i32, 0.0f32);
         Ok(())
     }
-    fn nemo_down_cols(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, x: u64, s: u64, y: u64) -> anyhow::Result<()> {
+    fn nemo_down_cols(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, _nt: usize, x: u64, s: u64, y: u64) -> anyhow::Result<()> {
         anyhow::ensure!(rows % 128 == 0 && cols % 256 == 0 && k > 0 && k <= 65535, "nemo_down_cols: {rows} x {cols}, {k} picks");
         let split = down_split(rows, cols, k);
         launch!(self, "nemo_down_col", cfg((rows.div_ceil(8 / split * 4) as u32, k as u32), 256, 0), tab, ids, slots, x, s, y,
@@ -2596,7 +2596,8 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn nemo_experts_1_f8_dev(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, x: u64, s: u64, y: u64,
+    /// `_nt`, the tokens the picks belong to: the kernel takes each pick alone, so it does not matter here (nor in `nemo_down_cols`).
+    fn nemo_experts_1_f8_dev(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, _nt: usize, x: u64, s: u64, y: u64,
                              side: u32, act: bool, per_slot: bool, lim: f32) -> anyhow::Result<()> {
         anyhow::ensure!(cols % 64 == 0 && rows % 8 == 0 && k > 0 && k <= 65535 && side <= 1, "nemo_experts_1_f8_dev: {rows} x {cols}, {k} picks");
         let split = down_split(rows, cols, k);

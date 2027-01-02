@@ -1,0 +1,80 @@
+#version 460
+// The up side of a decode token's routed experts (nemo_moe_f8_dev with `side` 0, `act` 1, `split` 1; the same bits):
+// lanes as there, 8 values of a block of 32, a step 8 blocks, ROWS rows a warp. 8 blocks of 17 bytes are 34 words, so a lane finds
+// its codes at the same shift and at fixed distances in every step and row: all of them are asked for at once and without
+// arithmetic. The workgroup decodes x once, and one warp finishes the rows of all.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(constant_id = 1) const uint STEPS = 3;  // cols / 256
+const uint ROWS = 8;
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+layout(push_constant) uniform P { U64 tab; I32 ids; I32 slots; U32 x; F32 s; U32 y; uint rows; uint cols; uint side; uint per_slot; uint act; float lim; uint split; } p;
+shared vec4 xs[256];  // two a step and lane, in the order their products are added
+shared float red[NWARPS * ROWS];
+
+// As in nemo_moe_f8_dev: four E4M3 bytes as two half words (bytes 0 2, 1 3), times 2^-8.
+void e4m3x4(uint u, out uint a, out uint b) {
+    uint t = u & 0x7F7F7F7Fu, bad = (t + 0x01010101u) & 0x80808080u;
+    t ^= bad - (bad >> 7);
+    a = ((t << 7) & 0x3F803F80u) | ((u << 8) & 0x80008000u);
+    b = ((t >> 1) & 0x3F803F80u) | (u & 0x80008000u);
+}
+void main() {
+    uint j = gl_WorkGroupID.y, lane = LANE, w = WARP, g = w * 32u + lane;
+    int slot = p.slots.v[j];
+    uint id = uint(p.ids.v[j]);
+    uint jx = p.per_slot != 0u ? j : 0u;  // x: pick j's own row, or one for all
+    uint at = (jx * 2u * p.cols) / 4u + min(g, p.cols / 4u - 1u), h = p.x.v[at], l = p.x.v[at + p.cols / 4u];
+    if (slot < 0) return;
+    uint64_t waddr = p.tab.v[2u * id];
+    if (waddr == 0ul) return;
+    const uint ROWW = STEPS * 34u;  // words a row
+    uint row0 = (gl_WorkGroupID.x * NWARPS + w) * ROWS;
+    uint64_t ra = waddr + uint64_t(row0 * ROWW * 4u);
+    // The block's scale is its byte 0, the lane's codes the bytes 1 + 4 q .. 4 + 4 q: the pair of words that holds the byte before
+    // them, so that it never ends past the row.
+    uint eo = 17u * (lane >> 2), co = eo + 4u * (lane & 3u), es = 8u * (eo & 3u), cs = 8u * (co & 3u) + 8u;
+    U32 qe = U32(ra + uint64_t(eo & ~3u)), qc = U32(ra + uint64_t(co & ~3u));
+    uint e[STEPS * ROWS], c0[STEPS * ROWS], c1[STEPS * ROWS];
+    [[unroll]] for (uint r = 0; r < ROWS; r++) [[unroll]] for (uint i = 0; i < STEPS; i++) {
+        uint k = r * ROWW + i * 34u;
+        c0[r * STEPS + i] = qc.v[k]; c1[r * STEPS + i] = qc.v[k + 1u];
+        e[r * STEPS + i] = qe.v[k];
+    }
+    if (g < p.cols / 4u) {
+        uint a, b;
+        e4m3x4(h, a, b); vec2 ha = unpackHalf2x16(a), hb = unpackHalf2x16(b);
+        e4m3x4(l, a, b); ha += unpackHalf2x16(a); hb += unpackHalf2x16(b);
+        xs[(g >> 3) * 8u + (g & 3u) * 2u + ((g >> 2) & 1u)] = vec4(ha, hb);
+    }
+    barrier();
+    vec4 x[STEPS * 2];
+    [[unroll]] for (uint i = 0; i < STEPS; i++) { x[2 * i] = xs[i * 64u + 2u * lane]; x[2 * i + 1] = xs[i * 64u + 2u * lane + 1u]; }
+    [[unroll]] for (uint r = 0; r < ROWS; r++) {
+        float acc = 0.0;
+        [[unroll]] for (uint i = 0; i < STEPS; i++) {
+            uint k = r * STEPS + i;
+            uint u = uint(packUint2x32(uvec2(c0[k], c1[k])) >> cs);
+            // The codes as halves times 2^-14: sign in bit 15, the magnitude in bits 9 .. 11; a nibble and its copy 3 bits off have both in place.
+            uint lo = u & 0x0F0F0F0Fu, hi = u & 0xF0F0F0F0u; lo |= lo << 3; hi |= hi >> 3;
+            vec2 a = unpackHalf2x16((lo << 9) & 0x8E008E00u), b = unpackHalf2x16((lo << 1) & 0x8E008E00u);
+            vec2 c = unpackHalf2x16((hi << 8) & 0x8E008E00u), d = unpackHalf2x16(hi & 0x8E008E00u);
+            vec4 x0 = x[2 * i], x1 = x[2 * i + 1];
+            float s = fma(a.x, x0.x, 0.0); s = fma(a.y, x0.y, s); s = fma(b.x, x0.z, s); s = fma(b.y, x0.w, s);
+            s = fma(c.x, x1.x, s); s = fma(c.y, x1.y, s); s = fma(d.x, x1.z, s); s = fma(d.y, x1.w, s);
+            // The scale 2^(e - 127), twice the block's: sc has the half.
+            acc = fma(s, uintBitsToFloat(((e[k] >> es) & 0xFFu) << 23), acc);
+        }
+        acc = warp_sum(acc);
+        if (lane == 0u) red[w * ROWS + r] = acc;
+    }
+    barrier();
+    if (g >= NWARPS * ROWS / 2u) return;
+    float sc = p.s.v[jx] * 4194304.0;
+    vec2 v = (0.0 + vec2(red[2u * g], red[2u * g + 1u])) * sc;
+    if (p.lim > 0.0) v = p.lim * tanh(v / p.lim);
+    v = max(v, 0.0);
+    v = v * v;
+    // One at a time: of a pair RADV makes one instruction with the square, which then is not rounded on its own.
+    p.y.v[(j * p.rows + gl_WorkGroupID.x * NWARPS * ROWS) / 2u + g] = (packHalf2x16(vec2(v.x, 0.0)) & 0xFFFFu) | packHalf2x16(vec2(v.y, 0.0)) << 16;
+}

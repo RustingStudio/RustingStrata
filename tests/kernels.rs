@@ -3299,7 +3299,7 @@ fn idx_scores_cm_match_f32() {
 
     let (nk, nt, scale) = (3001usize, 70usize, 0.25f32);
     let k: Vec<f32> = rand(nk * 128, 1.0).iter().map(|&x| half::f16::from_f32(x).to_f32()).collect();
-    let kb = up(g, &k);
+    let kb = up(g, &k.iter().map(|&x| half::f16::from_f32(x).to_bits()).collect::<Vec<u16>>());
     for size in [1e-6f32, 1.0, 300.0, 3e5] {
         let q = rand(nt * 512, size);
         let w: Vec<f32> = rand(nt * 4, 0.1).iter().enumerate().map(|(i, x)| (1.0 + x) * [1.0, -1.0][i % 2]).collect();

@@ -156,8 +156,8 @@ impl Dev {
     }
     /// NemoChonk's attention past the indexer's `top` keys with no readback but its output: the scores and the pick
     /// (`Backend::nemo_select`, in blocks of queries that keep the scores under 128 MB) and the attention over the
-    /// picked rows (`Backend::attn_sel`), all on the card. `ik` the indexer keys (f32 rows of `id`, kept under
-    /// `ikey`), `k`/`v` the cache rows (kept as f16 under `kvkey`), all up to the last position; the rows from `p0` on
+    /// picked rows (`Backend::attn_sel`), all on the card. `ik` the indexer keys (rows of `id`, kept under
+    /// `ikey` as `Backend::idx_key_bytes` says), `k`/`v` the cache rows (kept as f16 under `kvkey`), all up to the last position; the rows from `p0` on
     /// are new. `q` [t][nh][hd], `iq` [t][ih][id], `w` [t][ih] already scaled. Returns [t][nh][hd]; None when a
     /// kernel refuses (nothing is changed but the rows on the card).
     #[allow(clippy::too_many_arguments)]
@@ -187,7 +187,8 @@ impl Dev {
     pub fn kv_rows_card(&mut self, ikey: usize, kvkey: usize, p0: usize, nt: usize, src: &KvSrc, hd: usize, id: usize) -> Option<()> {
         if self.rows_held(ikey).min(self.rows_held(kvkey)) < p0 && (src.ik.len() < p0 * id || src.k.len() < p0 * hd || src.v.len() < p0 * hd) { return None; }
         let nk = p0 + nt;
-        let ic = self.rows_up(ikey, p0, p0, nk, src.ik, id, false)? + (4 * p0 * id) as u64;
+        let kb = self.parts.first()?.be.idx_key_bytes();
+        let ic = self.rows_up(ikey, p0, p0, nk, src.ik, id, kb == 2)? + (kb * p0 * id) as u64;
         let kc = self.rows_up(kvkey, p0, p0, nk, src.k, hd, true)? + (2 * p0 * hd) as u64;
         let vc = self.rows_up(v_key(kvkey), p0, p0, nk, src.v, hd, true)? + (2 * p0 * hd) as u64;
         self.parts[0].be.nemo_kv_rows(src.k_at, src.v_at, src.ik_at, src.nw, src.nb, kc, vc, ic, 0, 0, src.host.unwrap_or([0; 3]), nt, hd, id, 0, src.eps, 1.0).ok()?;
@@ -199,7 +200,7 @@ impl Dev {
         let be = &self.parts.first()?.be;
         if !matches!(be.name(), "vulkan" | "hip" | "cuda") || (ih, id, top) != (4, 128, 2048) { return None; }
         let nt = match (&keys, &q) { (Keys::Host { w, .. }, _) => w.len() / ih, (Keys::Card(_), Rows::Dev { nt, .. }) => *nt, _ => return None };
-        let nk = p0 + nt;
+        let (nk, kb) = (p0 + nt, be.idx_key_bytes());
         let q_ok = match q { Rows::Host(q) => q.len() == nt * nh * hd, Rows::Dev { nt: n, .. } => n == nt };
         if nt == 0 || !q_ok { return None; }
         if let Keys::Host { ik, k, v, iq, .. } = &keys && (ik.len() != nk * id || iq.len() != nt * ih * id || k.len() != nk * hd || v.len() != k.len()) { return None; }
@@ -209,7 +210,7 @@ impl Dev {
             && (s.ik.len() < p0 * id || s.k.len() < p0 * hd || s.v.len() < p0 * hd) { return None; }
         let (kaddr, ka, va) = match &keys {
             Keys::Host { ik, k, v, .. } => {
-                let kaddr = self.rows_on_card(ikey, p0, bytes_of(ik), 4 * id)?;
+                let kaddr = self.rows_up(ikey, p0, nk, nk, ik, id, kb == 2)?;
                 let (ka, va) = self.kv_rows_f16(kvkey, p0, k, v, hd)?;
                 (kaddr, ka, va)
             }
@@ -218,7 +219,7 @@ impl Dev {
             Keys::Card(s) => {
                 // The chunk's own rows count once they are queued below: a refusal before that (no scratch)
                 // leaves them to the host, and the next call brings them up from there.
-                (self.rows_up(ikey, p0, p0, nk, s.ik, id, false)?, self.rows_up(kvkey, p0, p0, nk, s.k, hd, true)?,
+                (self.rows_up(ikey, p0, p0, nk, s.ik, id, kb == 2)?, self.rows_up(kvkey, p0, p0, nk, s.k, hd, true)?,
                     self.rows_up(v_key(kvkey), p0, p0, nk, s.v, hd, true)?)
             }
         };
@@ -242,7 +243,7 @@ impl Dev {
             }
             Keys::Card(s) => {
                 let h = |i: usize| s.host.map_or(0, |h| h[i]);
-                p.be.nemo_kv_rows(s.k_at, s.v_at, s.ik_at, s.nw, s.nb, ka + (2 * p0 * hd) as u64, va + (2 * p0 * hd) as u64, kaddr + (4 * p0 * id) as u64,
+                p.be.nemo_kv_rows(s.k_at, s.v_at, s.ik_at, s.nw, s.nb, ka + (2 * p0 * hd) as u64, va + (2 * p0 * hd) as u64, kaddr + (kb * p0 * id) as u64,
                     s.w_at, a(1), [h(0), h(1), h(2)], nt, hd, id, ih, s.eps, s.wscale).ok()?;
                 for key in [ikey, kvkey, v_key(kvkey)] { if let Some(x) = self.kv.get_mut(&key) { x.1 = nk; } }
                 s.iq_at

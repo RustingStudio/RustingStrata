@@ -4,19 +4,34 @@
 //! with the stream write queued behind it. Where the host can wait for a part of the queue (`Ahead`), a MoE layer's router
 //! logits and latent come back before its mixer has run, so the CPU experts start beside the mixer.
 //! The attention runs here for a context of at most `CTX` keys, the model's indexer `top_k`: until then the indexer keeps
-//! every key, so it needs no selection (`mix_attn`). Past that the attention reads the caches the prompt
-//! path keeps on the card (`mix_attn_card`): the indexer scores every key, picks the top ones and the attention runs over
-//! them, all queued. Where that is not possible (`NemoModel::forward_at`) it reads its input back and runs from the host's caches
+//! every key, so it needs no selection (`mix_attn`). Past that, and at every length where the card chooses the experts, the attention
+//! reads the caches the prompt path keeps on the card (`mix_attn_card`): the indexer scores every key, picks the top ones and the
+//! attention runs over them, all queued. Over few keys that costs little, and its kernels spread one token over the whole card. Where that is not possible (`NemoModel::forward_at`) it reads its input back and runs from the host's caches
 //! (`mixer_in`, `mixer_out`); the recurrent layers stay on the device.
-use crate::backend::{Buf, GpuTensor, HostSignal, SignalWaiter};
-use crate::deepseek::mat::{Mat, dev::{Dev, KvSrc, NemoGdp, STAGED}};
+use crate::backend::{Buf, GpuTensor, HostSignal, LOGITS_NEAR, SignalWaiter};
+use crate::deepseek::mat::{Mat, dev::{Beside, Dev, KvSrc, NemoGdp, STAGED}};
 use std::sync::atomic::Ordering::Relaxed;
 
 /// Rows of the device K/V and indexer caches of an attention layer.
 pub(super) const CTX: usize = 2048;
 
-/// Tokens one device forward takes with an MTP head: the token and its draft.
-pub(super) const ROWS: usize = 2;
+/// Tokens one device forward takes with an MTP head: the token and its drafts.
+pub(super) const ROWS: usize = 4;
+
+/// The normed trunk rows the card keeps for an MTP head (`NemoDev::rows`), those of the last steps.
+pub(super) const KEPT: usize = 256;
+
+/// The tokens an MTP head guesses among on the card, the first ones of the vocabulary (262144): of 2920 of its guesses that held, on German chat and prose,
+/// code and JSON, 97 % were below this, and the output projection is most of the head's time.
+pub(super) const GUESSED: usize = 131072;
+
+/// `GUESSED` on this card. HIP's head guesses among all tokens.
+pub(super) fn guessed(d: &Dev) -> usize { if d.parts[0].be.name() == "hip" { usize::MAX } else { GUESSED } }
+
+/// A trunk row an MTP head has not run yet: on the host, in place `0..KEPT` of `NemoDev::rows`, or for the second draft of a chain and those after it the
+/// head's own output (`HeadDev::own`).
+#[derive(Clone)]
+pub(super) enum Row { Host(Vec<f32>), Card(usize), Own }
 
 /// A stream block's weights: read (3), write (3), mix (3 x 3, row-major), as one buffer.
 pub(super) struct DevHc(pub(super) Buf);
@@ -32,6 +47,10 @@ pub(super) struct DevLayer { pub attn_norm: Buf, pub attn_hc: DevHc, pub ffn: Op
 
 pub(super) struct NemoDev {
     pub n: usize,
+    /// A write to the streams that goes out with the next read of them (`write`): the weights' mix and write, the update, rows added to it, and
+    /// how many tokens'. Only while `joins` is up, which a step on the card without a readback does.
+    pub unwritten: std::sync::Mutex<Option<([u64; 4], usize)>>,
+    pub joins: std::sync::atomic::AtomicBool,
     /// The buffers below hold a row (or three streams, `xs`) for each of up to `ROWS` tokens.
     pub xs: Buf,
     pub cur: Buf,
@@ -53,6 +72,12 @@ pub(super) struct NemoDev {
     pub iw: Buf,
     pub att: Buf,
     pub logits: Buf,
+    /// The normed rows of the last steps' tokens, what `head_queue` projects: `KEPT` with an MTP head, which reads them here, else one. And where the
+    /// next step's go.
+    pub rows: Buf,
+    pub next_row: std::sync::atomic::AtomicUsize,
+    /// Host memory from which the card copies the rows a step begins with (`send`), its address there, and where the next go.
+    pub sent: Option<(Buf, usize, std::sync::atomic::AtomicUsize)>,
     pub head_read: Buf,
     pub out_norm: Buf,
     pub ahead: Option<Ahead>,
@@ -60,7 +85,7 @@ pub(super) struct NemoDev {
 }
 
 /// What the MTP head needs on the device beside `NemoDev`'s buffers: its norm weights, the joined input rows (`2 n` floats
-/// each), its residual rows, and host memory for its K, V and indexer rows, `ROWS` of each one after another.
+/// each) and its residual rows.
 pub(super) struct HeadDev {
     pub enorm: Buf,
     pub hnorm: Buf,
@@ -75,7 +100,8 @@ pub(super) struct HeadDev {
     pub q_norm: (Buf, Buf),
     pub joined: Buf,
     pub res: Buf,
-    pub kvh: (Buf, usize),
+    /// The head's own normed output of its last row.
+    pub own: Buf,
 }
 
 /// Host memory the card copies a MoE layer's router logits, latent and shared expert row to, one after another, each
@@ -123,6 +149,20 @@ pub(super) fn together(d: &Dev, mut f: impl FnMut() -> Option<()>) -> Option<()>
     done
 }
 
+/// `together` for step `i` of a mixer, with the caller's ops for it queued first.
+fn step_beside(d: &Dev, beside: Option<Beside>, i: usize, mut f: impl FnMut() -> Option<()>) -> Option<()> {
+    together(d, || { if let Some(b) = beside { b(d, i)?; } f() })
+}
+
+/// The logits `Backend::logits_near` left as `words`, most likely first; empty when there were more than it returns.
+pub(super) fn near(words: &[u32]) -> Vec<(u32, f32)> {
+    let n = words[0] as usize;
+    if n > LOGITS_NEAR { return vec![]; }
+    let mut v: Vec<(u32, f32)> = words[1..1 + 2 * n].chunks_exact(2).map(|p| (p[1], f32::from_bits(p[0]))).collect();
+    v.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    v
+}
+
 pub(super) fn upload(d: &Dev, v: &[f32]) -> Option<Buf> {
     d.small_f32(v)
 }
@@ -151,9 +191,64 @@ impl NemoDev {
     /// Row `t` of a buffer of `n`-float rows.
     fn row(b: &Buf, t: usize, n: usize) -> u64 { b.addr() + 4 * (t * n) as u64 }
 
+    /// Queue the write of `nt` tokens' updates in `upd`, plus the rows at `add` (0: none), to their streams with `hc`'s weights. Where
+    /// the backend has both in one kernel, it only goes out with the next `read` of the streams, or with `settle`.
+    fn write(&self, d: &Dev, hc: &DevHc, nt: usize, add: u64) -> Option<()> {
+        self.settle(d)?;
+        let upd = Self::a(&self.upd);
+        if self.joins.load(Relaxed) && be(d).nemo_streams_ok() {
+            *self.unwritten.lock().unwrap_or_else(|e| e.into_inner()) = Some(([hc.mix(), hc.write(), upd, add], nt));
+            return Some(());
+        }
+        self.write_now(d, [hc.mix(), hc.write(), upd, add], nt)
+    }
+
+    fn write_now(&self, d: &Dev, [mix, wr, upd, add]: [u64; 4], nt: usize) -> Option<()> {
+        if add != 0 { be(d).add(upd, add, nt * self.n).ok()?; }
+        together(d, || { for t in 0..nt { be(d).nemo_write(Self::row(&self.xs, t, 3 * self.n), mix, wr, upd + 4 * (t * self.n) as u64, self.n).ok()?; } Some(()) })
+    }
+
+    /// Queue the write that waits for a read, if there is one: before what else needs the streams, and where what is queued after it may
+    /// run without what is queued before (a combine that gives up, the end of a step begun ahead of its token).
+    pub fn settle(&self, d: &Dev) -> Option<()> {
+        let Some((w, nt)) = self.unwritten.lock().unwrap_or_else(|e| e.into_inner()).take() else { return Some(()) };
+        self.write_now(d, w, nt)
+    }
+
+    /// Queue block inputs of `nt` tokens from their streams, none waiting for another, with the write before them: per input the weights, the
+    /// norm, where the first token's goes and the floats from one token's to the next.
+    fn read(&self, d: &Dev, reads: &[(u64, u64, u64, usize)], nt: usize, eps: f32) -> Option<()> {
+        let kept = self.unwritten.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(([mix, wr, upd, add], of)) = kept {
+            assert!(nt == of, "nemochonk: a stream write kept for {of} tokens, read for {nt}");
+            return be(d).nemo_streams(Self::a(&self.xs), mix, wr, upd, add, reads, self.n, eps, nt).ok();
+        }
+        together(d, || {
+            for t in 0..nt { for &(w, norm, to, step) in reads { be(d).nemo_read(Self::row(&self.xs, t, 3 * self.n), w, norm, to + 4 * (t * step) as u64, self.n, eps).ok()?; } }
+            Some(())
+        })
+    }
+
+    /// `rows` from the host to float `at` of `to`, for each of `ats`, queued. For a step whose end the caller waits for: the room for them is used again
+    /// a few steps later. Through the command buffer, `put`'s way, the host takes four times as long, and the card waits for it.
+    fn send(&self, d: &Dev, rows: &[f32], to: &Buf, ats: &[usize]) -> Option<()> {
+        let room = self.sent.as_ref().map_or(0, |s| s.0.len() / 4);
+        let Some((buf, host, next)) = self.sent.as_ref().filter(|_| rows.len() <= room / 4) else {
+            for &at in ats { be(d).put(rows, to, at).ok()?; }
+            return Some(());
+        };
+        let (mut at, len) = (next.load(Relaxed), rows.len());
+        if at + len > room { at = 0; }
+        next.store(at + len, Relaxed);
+        // SAFETY: inside `sent`, whose rows of that long ago the card has read.
+        unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr(), (*host as *mut f32).add(at), len) };
+        together(d, || { for &a in ats { be(d).dtod(buf, 4 * at, to, 4 * a, 4 * len).ok()?; } Some(()) })
+    }
+
     /// The embedding of token `t` into all three of its streams.
     pub fn embed(&self, d: &Dev, t: usize, emb: &[f32]) -> Option<()> {
-        be(d).put(&emb.repeat(3), &self.xs, 3 * t * self.n).ok()
+        self.settle(d)?;
+        self.send(d, emb, &self.xs, &[0, 1, 2].map(|i| (3 * t + i) * self.n))
     }
 
     /// The router inputs of layer `il` (the streams before its mixer) into the second half of the rows of `fin`.
@@ -208,8 +303,8 @@ impl NemoDev {
     /// The router's bias of layer `il`.
     pub fn router_bias(&self, il: usize) -> Option<u64> { self.layers[il].ffn.as_ref()?.bias.as_ref().map(Self::a) }
 
-    /// The shared expert of `nt` tokens on their block inputs in `fin`, into `shared`, in the steps of `DevRoute::experts`, beside
-    /// which they run: with `il` the first one reads those inputs from the streams behind the mixer. None, with nothing queued,
+    /// Step `step` of the shared expert of `nt` tokens on their block inputs in `fin`, into `shared`; each reads what the one before
+    /// wrote. With `il` step 0 reads those inputs from the streams behind the mixer. None, with nothing queued,
     /// unless both matrices are in VRAM on the first GPU.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_shared(&self, d: &Dev, il: Option<usize>, up_sh: &Mat, down_sh: &Mat, nt: usize, step: usize, lim: f32, eps: f32) -> Option<()> {
@@ -217,7 +312,7 @@ impl NemoDev {
         let (p, h) = (&d.parts[0], Self::a(&self.hid));
         let (owned, ts) = d.tensors(p, &[&[*up_sh, *down_sh][..]])?;
         match step {
-            0 => if let Some(il) = il { self.ffn_reads(d, il, nt, eps)?; },
+            0 => if let Some(il) = il { self.ffn_read(d, il, nt, eps)?; },
             1 => Self::mv(d, &ts[0], Self::a(&self.fin), 2 * self.n, h, nt)?,
             2 => p.be.relu_sqr(h, nt * up_sh.rows, lim).ok()?,
             _ => Self::mv(d, &ts[1], h, up_sh.rows, Self::a(&self.shared), nt)?,
@@ -227,68 +322,92 @@ impl NemoDev {
     }
 
     /// The MTP head's input for `embs.len() / n` rows, queued: the normed embeddings and trunk rows `hs` joined, `eh_proj`, the
-    /// attention's projections of the normed result (`q` too, and the indexer's, when `query`). Returns where its K/V rows
-    /// come from; the host's copies go to `kvh`.
+    /// attention's projections of the normed result (`q` too, and the indexer's, when `query`). `router`: the choice of the last row's
+    /// experts, which reads the row before the attention, in two steps beside the projections, so that the CPU has its request early.
+    /// Returns where its K/V rows come from.
     #[allow(clippy::too_many_arguments)]
-    pub fn head_in<'k>(&self, d: &Dev, h: &HeadDev, eh: &Mat, ms: [&Mat; 6], embs: &[f32], hs: &[f32], query: bool, dims: AttnDims, eps: f32, norm_eps: f32, kv: (&'k [f32], &'k [f32], &'k [f32])) -> Option<KvSrc<'k>> {
+    pub fn head_in<'k>(&self, d: &Dev, h: &HeadDev, eh: &Mat, ms: [&Mat; 6], embs: &[f32], hs: &[Row], router: Option<&dyn Fn(usize) -> Option<()>>, dims: AttnDims, eps: f32, norm_eps: f32, kv: (&'k [f32], &'k [f32], &'k [f32])) -> Option<KvSrc<'k>> {
         let (n, nt, p) = (self.n, embs.len() / self.n, &d.parts[0]);
-        let AttnDims { nh: _, hd, id, ih, .. } = dims;
+        let AttnDims { id, ih, .. } = dims;
         let all = [&[*eh][..], &ms.map(|m| *m)[..]].concat();
         let (owned, ts) = d.tensors(p, &[&all[..]])?;
         let b = &*p.be;
         let (cur, upd, res, joined) = (Self::a(&self.cur), Self::a(&self.upd), Self::a(&h.res), Self::a(&h.joined));
-        b.put(embs, &self.cur, 0).ok()?;
-        b.put(hs, &self.upd, 0).ok()?;
+        // Without a router nothing waits for these rows.
+        if router.is_some() { self.send(d, embs, &self.cur, &[0])?; } else { b.put(embs, &self.cur, 0).ok()?; }
+        // The rows where they are when the card has them one after another.
+        let place = |i: usize| match &hs[i] { Row::Card(s) => Some(Self::row(&self.rows, *s, n)), Row::Own => Some(Self::a(&h.own)), Row::Host(_) => None };
+        let hs_at = match place(0) { Some(a) if (1..nt).all(|i| place(i) == Some(a + 4 * (i * n) as u64)) => a, _ => upd };
+        if hs_at == upd {
+            for (i, r) in hs.iter().enumerate() {
+                match r {
+                    Row::Host(v) => b.put(v, &self.upd, i * n),
+                    Row::Card(s) => b.dtod(&self.rows, 4 * s * n, &self.upd, 4 * i * n, 4 * n),
+                    Row::Own => b.dtod(&h.own, 0, &self.upd, 4 * i * n, 4 * n),
+                }.ok()?;
+            }
+        }
         together(d, || {
             b.rms_norm(cur, n, Self::a(&h.enorm), joined, 2 * n, n, nt, eps).ok()?;
-            b.rms_norm(upd, n, Self::a(&h.hnorm), joined + 4 * n as u64, 2 * n, n, nt, eps).ok()
+            b.rms_norm(hs_at, n, Self::a(&h.hnorm), joined + 4 * n as u64, 2 * n, n, nt, eps).ok()
         })?;
         Self::mv(d, &ts[0], joined, 2 * n, res, nt)?;
-        b.rms_norm(res, n, Self::a(&h.attn_norm), cur, n, n, nt, eps).ok()?;
         together(d, || {
-            for (t, out) in ts[1..4].iter().zip([&self.k, &self.v, &self.ik]) { Self::mv(d, t, cur, n, Self::a(out), nt)?; }
-            if !query { return Some(()); }
-            Self::mv(d, &ts[4], cur, n, Self::a(&self.q), nt)?;
-            Self::mv(d, &ts[6], cur, n, Self::a(&self.iw), nt)?;
-            b.vit_norm(cur, upd, Self::a(&h.q_norm.0), Self::a(&h.q_norm.1), nt, n, norm_eps).ok()
+            b.rms_norm(res, n, Self::a(&h.attn_norm), cur, n, n, nt, eps).ok()?;
+            if router.is_some() { b.rms_norm(Self::row(&h.res, nt - 1, n), n, Self::a(&h.pre_norm), Self::row(&self.fin, 1, n), n, n, 1, eps).ok()?; }
+            Some(())
         })?;
-        if query { Self::mv(d, &ts[5], upd, n, Self::a(&self.iq), nt)?; }
+        together(d, || {
+            if let Some(f) = router { f(0)?; }
+            for (t, out) in ts[1..4].iter().zip([&self.k, &self.v, &self.ik]) { Self::mv(d, t, cur, n, Self::a(out), nt)?; }
+            Some(())
+        })?;
+        if let Some(f) = router {
+            together(d, || {
+                f(1)?;
+                Self::mv(d, &ts[4], cur, n, Self::a(&self.q), nt)?;
+                Self::mv(d, &ts[6], cur, n, Self::a(&self.iw), nt)?;
+                b.vit_norm(cur, upd, Self::a(&h.q_norm.0), Self::a(&h.q_norm.1), nt, n, norm_eps).ok()
+            })?;
+            // The card starts on these while the rest is recorded. No earlier: it would be done before the next submission comes, and stand still.
+            b.kick().ok()?;
+            Self::mv(d, &ts[5], upd, n, Self::a(&self.iq), nt)?;
+        }
         drop(owned);
-        let at = h.kvh.0.addr();
         Some(KvSrc { k_at: Self::a(&self.k), v_at: Self::a(&self.v), ik_at: Self::a(&self.ik), iq_at: Self::a(&self.iq), w_at: Self::a(&self.iw),
             nw: Self::a(&h.k_norm.0), nb: Self::a(&h.k_norm.1), eps: norm_eps, wscale: 1.0 / ((id * ih) as f32).sqrt(), k: kv.0, v: kv.1, ik: kv.2,
-            host: Some([at, at + (4 * ROWS * hd) as u64, at + (8 * ROWS * hd) as u64]) })
+            host: None })
     }
 
-    /// The MTP head's last row of `nt` behind its attention (in `att`), up to its FFN's inputs in `fin`, queued: the router
-    /// reads the normed row before the attention, the experts the normed sum of both.
+    /// The MTP head's last row of `nt` behind its attention (in `att`), up to the shared expert's input in `fin`, queued: the normed sum of the two.
     pub fn head_mid(&self, d: &Dev, h: &HeadDev, o: &Mat, nt: usize, eps: f32) -> Option<()> {
         let (n, p) = (self.n, &d.parts[0]);
         let (owned, ts) = d.tensors(p, &[&[*o][..]])?;
         let (b, last) = (&*p.be, Self::row(&h.res, nt - 1, n));
         b.gemv(&ts[0], Self::row(&self.att, nt - 1, o.cols), Self::a(&self.upd)).ok()?;
-        b.rms_norm(last, n, Self::a(&h.pre_norm), Self::row(&self.fin, 1, n), n, n, 1, eps).ok()?;
         b.add(last, Self::a(&self.upd), n).ok()?;
         b.rms_norm(last, n, Self::a(&h.ffn_norm), Self::a(&self.fin), n, n, 1, eps).ok()?;
         drop(owned);
         Some(())
     }
 
-    /// The MTP head's logits of that row, whose routed sum is in `sums`, read back.
+    /// The MTP head's logits of that row, whose routed sum is in `sums`, queued: those of the first `GUESSED` tokens.
     #[allow(clippy::too_many_arguments)]
-    pub fn head_out(&self, d: &Dev, h: &HeadDev, lat_up: &Mat, out_w: &Mat, nt: usize, eps: f32) -> Option<Vec<f32>> {
+    pub fn head_out(&self, d: &Dev, h: &HeadDev, lat_up: &Mat, out_w: &Mat, nt: usize, eps: f32) -> Option<()> {
         let (n, p) = (self.n, &d.parts[0]);
         let (owned, ts) = d.tensors(p, &[&[*lat_up, *out_w][..]])?;
         let (b, last) = (&*p.be, Self::row(&h.res, nt - 1, n));
         b.gemv(&ts[0], Self::a(&self.sums), Self::a(&self.upd)).ok()?;
         b.add(last, Self::a(&self.upd), n).ok()?;
         b.add(last, Self::a(&self.shared), n).ok()?;
-        b.rms_norm(last, n, Self::a(&h.shared_norm), Self::a(&self.cur), n, n, 1, eps).ok()?;
-        b.gemv(&ts[1], Self::a(&self.cur), Self::a(&self.logits)).ok()?;
-        crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
-        let y = b.get::<f32>(&self.logits, 0, out_w.rows).ok();
+        b.rms_norm(last, n, Self::a(&h.shared_norm), Self::a(&h.own), n, n, 1, eps).ok()?;
+        let w = &ts[1];
+        let rows = w.rows.min(guessed(d));
+        let some = GpuTensor::new(w.ty, rows, w.cols, Buf::new(w.ptr, w.bytes() / w.rows * rows, ())).with_scale(w.scale);
+        // A matrix with a LoRA adapter goes whole: the view has no part of its factors, and the product would leave the step out.
+        b.gemv(if w.adapter.is_some() { w } else { &some }, Self::a(&h.own), Self::a(&self.logits)).ok()?;
         drop(owned);
-        y
+        Some(())
     }
 
     /// The rest of a MoE layer for `nt` tokens whose routed sums are in `sums`: normalized, projected up, the shared expert's
@@ -296,13 +415,10 @@ impl NemoDev {
     pub fn moe_tail(&self, d: &Dev, il: usize, lat_up: &Mat, nt: usize) -> Option<()> {
         let (f, nl) = (self.layers[il].ffn.as_ref()?, lat_up.cols);
         if !resident(d, &[lat_up]) || self.sums.len() < 4 * nt * nl { return None; }
-        let b = be(d);
         let (owned, ts) = d.tensors(&d.parts[0], &[&[*lat_up][..]])?;
         Self::mv(d, &ts[0], Self::a(&self.sums), nl, Self::a(&self.upd), nt)?;
-        b.add(Self::a(&self.upd), Self::a(&self.shared), nt * self.n).ok()?;
-        together(d, || { for t in 0..nt { b.nemo_write(Self::row(&self.xs, t, 3 * self.n), f.hc.mix(), f.hc.write(), Self::row(&self.upd, t, self.n), self.n).ok()?; } Some(()) })?;
         drop(owned);
-        Some(())
+        self.write(d, &f.hc, nt, Self::a(&self.shared))
     }
 
     /// The router inputs (`route_read`) and the mixer's block inputs of layer `il`, which read the same streams, side by side: the
@@ -310,22 +426,15 @@ impl NemoDev {
     pub fn block_in(&self, d: &Dev, il: usize, nt: usize, eps: f32) -> Option<()> {
         let (l, n) = (&self.layers[il], self.n);
         let (w, norm) = l.ffn.as_ref()?.route.as_ref()?;
-        together(d, || {
-            for t in 0..nt {
-                be(d).nemo_read(Self::row(&self.xs, t, 3 * n), Self::a(w), Self::a(norm), Self::row(&self.fin, 2 * t + 1, n), n, eps).ok()?;
-                be(d).nemo_read(Self::row(&self.xs, t, 3 * n), l.attn_hc.read(), Self::a(&l.attn_norm), Self::row(&self.cur, t, n), n, eps).ok()?;
-            }
-            Some(())
-        })
+        self.read(d, &[(Self::a(w), Self::a(norm), Self::row(&self.fin, 1, n), 2 * n), (l.attn_hc.read(), Self::a(&l.attn_norm), Self::a(&self.cur), n)], nt, eps)
     }
 
     /// The mixer's block inputs (`read`: not there yet), then the mixer into `upd`, then the stream writes.
     fn mixer_io(&self, d: &Dev, il: usize, nt: usize, read: bool, eps: f32, run: &dyn Fn() -> Option<()>) -> Option<()> {
         let (l, n) = (&self.layers[il], self.n);
-        if read { together(d, || { for t in 0..nt { be(d).nemo_read(Self::row(&self.xs, t, 3 * n), l.attn_hc.read(), Self::a(&l.attn_norm), Self::row(&self.cur, t, n), n, eps).ok()?; } Some(()) })?; }
+        if read { self.read(d, &[(l.attn_hc.read(), Self::a(&l.attn_norm), Self::a(&self.cur), n)], nt, eps)?; }
         run()?;
-        together(d, || { for t in 0..nt { be(d).nemo_write(Self::row(&self.xs, t, 3 * n), l.attn_hc.mix(), l.attn_hc.write(), Self::row(&self.upd, t, n), n).ok()?; } Some(()) })?;
-        Some(())
+        self.write(d, &l.attn_hc, nt, 0)
     }
 
     /// The mixer's block inputs of layer `il`, read back: for an attention layer that runs from the host's caches.
@@ -345,17 +454,18 @@ impl NemoDev {
     }
 
     /// Recurrent layer `il`, queued. `snap`: keep the state after the first token (`Dev::nemo_gdp_restore`); `scan`: with the prompt chunk's
-    /// kernels (`Dev::nemo_gdp_dev`).
+    /// kernels; `beside` as there (`Dev::nemo_gdp_dev`).
     #[allow(clippy::too_many_arguments)]
-    pub fn mix_gdp(&self, d: &Dev, il: usize, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, nt: usize, snap: bool, scan: bool, read: bool, dims: (usize, usize, usize, usize), eps: f32, dmin: Option<f32>) -> Option<()> {
+    pub fn mix_gdp(&self, d: &Dev, il: usize, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, nt: usize, snap: bool, scan: bool, read: bool, dims: (usize, usize, usize, usize), eps: f32, dmin: Option<f32>, beside: Option<Beside>) -> Option<()> {
         let (h, dk, dv, r) = dims;
-        self.mixer_io(d, il, nt, read, eps, &|| d.nemo_gdp_dev(g, ms, o, Self::a(&self.cur), Self::a(&self.upd), self.n, nt, snap, scan, h, dk, dv, r, eps, 1e-6, dmin))
+        self.mixer_io(d, il, nt, read, eps, &|| d.nemo_gdp_dev(g, ms, o, Self::a(&self.cur), Self::a(&self.upd), self.n, nt, snap, scan, h, dk, dv, r, eps, 1e-6, dmin, beside))
     }
 
     /// Attention layer `il` on the tokens at `pos..pos + nt`, queued: q, k, v and the indexer key from the block inputs, then
-    /// token by token the cache row and the attention over the keys up to its own, then the output projection.
+    /// token by token the cache row and the attention over the keys up to its own, then the output projection. `beside`: step 0 is
+    /// the indexer's part of the projections, step 1 q, k and v.
     #[allow(clippy::too_many_arguments)]
-    pub fn mix_attn(&self, d: &Dev, il: usize, ms: [&Mat; 5], norm_eps: f32, dims: AttnDims, pos: usize, nt: usize, read: bool, eps: f32) -> Option<()> {
+    pub fn mix_attn(&self, d: &Dev, il: usize, ms: [&Mat; 5], norm_eps: f32, dims: AttnDims, pos: usize, nt: usize, read: bool, eps: f32, beside: Option<Beside>) -> Option<()> {
         let [q, k, v, o, idx_k] = ms;
         if !resident(d, &ms) || pos + nt > CTX { return None; }
         let p = &d.parts[0];
@@ -366,10 +476,12 @@ impl NemoDev {
         self.mixer_io(d, il, nt, read, eps, &|| {
             let (cur, b) = (Self::a(&self.cur), &*p.be);
             let mv = |i: usize, x: u64, xs: usize, y: &Buf, ys: usize| if nt == 1 { b.gemv(&ts[i], x, Self::a(y)).ok() } else { b.gemvn(&ts[i], x, xs, Self::a(y), ys, nt).ok() };
-            mv(0, cur, self.n, &self.q, nh * hd)?;
-            mv(1, cur, self.n, &self.k, hd)?;
-            mv(2, cur, self.n, &self.v, hd)?;
-            mv(3, cur, self.n, &self.ik, id)?;
+            step_beside(d, beside, 0, || mv(3, cur, self.n, &self.ik, id))?;
+            step_beside(d, beside, 1, || {
+                mv(0, cur, self.n, &self.q, nh * hd)?;
+                mv(1, cur, self.n, &self.k, hd)?;
+                mv(2, cur, self.n, &self.v, hd)
+            })?;
             for t in 0..nt {
                 b.nemo_kv(Self::row(&self.k, t, hd), Self::row(&self.v, t, hd), Self::row(&self.ik, t, id), Self::a(&kv.nw), Self::a(&kv.nb), Self::a(&kv.kc), Self::a(&kv.vc), Self::a(&kv.ic), pos + t, hd, id, norm_eps).ok()?;
                 b.nemo_attn(Self::row(&self.q, t, nh * hd), Self::a(&kv.kc), Self::a(&kv.vc), Self::row(&self.att, t, nh * hd), pos + t + 1, hd, nh, 1.0 / (hd as f32).sqrt()).ok()?;
@@ -385,9 +497,9 @@ impl NemoDev {
     /// input, the token's cache rows into the caches there, the indexer's scores over all `pos + 1` keys, the pick of
     /// the top `dims.top` and the attention over them, the output projection. `host`: the host's cache rows (K, V,
     /// indexer keys), read only for rows the card lacks. None when a matrix is not in VRAM or a kernel refuses before
-    /// anything is queued.
+    /// anything is queued. `beside` as in `mix_attn`.
     #[allow(clippy::too_many_arguments)]
-    pub fn mix_attn_card(&self, d: &mut Dev, il: usize, ms: [&Mat; 7], keys: (usize, usize), host: (&[f32], &[f32], &[f32]), norm_eps: f32, dims: AttnDims, pos: usize, nt: usize, read: bool, eps: f32) -> Option<()> {
+    pub fn mix_attn_card(&self, d: &mut Dev, il: usize, ms: [&Mat; 7], keys: (usize, usize), host: (&[f32], &[f32], &[f32]), norm_eps: f32, dims: AttnDims, pos: usize, nt: usize, read: bool, eps: f32, beside: Option<Beside>) -> Option<()> {
         let [q, k, v, o, idx_k, idx_q, idx_w] = ms;
         if !resident(d, &ms) { return None; }
         let (l, kv) = (&self.layers[il], self.layers[il].kv.as_ref()?);
@@ -398,13 +510,17 @@ impl NemoDev {
             let all = [*q, *k, *v, *idx_k, *idx_q, *idx_w];
             let (owned, ts) = d.tensors(p, &[&all[..]])?;
             let b = &*p.be;
-            if read { together(d, || { for t in 0..nt { b.nemo_read(Self::row(&self.xs, t, 3 * n), l.attn_hc.read(), Self::a(&l.attn_norm), Self::row(&self.cur, t, n), n, eps).ok()?; } Some(()) })?; }
+            if read { self.read(d, &[(l.attn_hc.read(), Self::a(&l.attn_norm), Self::a(&self.cur), n)], nt, eps)?; }
             // The indexer query reads the layer-normed block input (in `upd` until the output lands there).
-            together(d, || {
-                for (t, out) in [&ts[0], &ts[1], &ts[2], &ts[3], &ts[5]].into_iter().zip([&self.q, &self.k, &self.v, &self.ik, &self.iw]) { Self::mv(d, t, cur, n, Self::a(out), nt)?; }
-                b.vit_norm(cur, upd, Self::a(&kv.qw), Self::a(&kv.qb), nt, n, norm_eps).ok()
+            step_beside(d, beside, 0, || {
+                b.vit_norm(cur, upd, Self::a(&kv.qw), Self::a(&kv.qb), nt, n, norm_eps).ok()?;
+                for (t, out) in [(&ts[3], &self.ik), (&ts[5], &self.iw)] { Self::mv(d, t, cur, n, Self::a(out), nt)?; }
+                Some(())
             })?;
-            Self::mv(d, &ts[4], upd, n, Self::a(&self.iq), nt)?;
+            step_beside(d, beside, 1, || {
+                for (t, out) in ts[..3].iter().zip([&self.q, &self.k, &self.v]) { Self::mv(d, t, cur, n, Self::a(out), nt)?; }
+                Self::mv(d, &ts[4], upd, n, Self::a(&self.iq), nt)
+            })?;
             drop(owned);
         }
         let src = KvSrc { k_at: Self::a(&self.k), v_at: Self::a(&self.v), ik_at: Self::a(&self.ik), iq_at: Self::a(&self.iq), w_at: Self::a(&self.iw),
@@ -414,17 +530,13 @@ impl NemoDev {
         let (owned, ts) = d.tensors(p, &[&[*o][..]])?;
         Self::mv(d, &ts[0], Self::a(&self.att), nh * hd, upd, nt)?;
         drop(owned);
-        together(d, || { for t in 0..nt { p.be.nemo_write(Self::row(&self.xs, t, 3 * n), l.attn_hc.mix(), l.attn_hc.write(), Self::row(&self.upd, t, n), n).ok()?; } Some(()) })
+        self.write(d, &l.attn_hc, nt, 0)
     }
 
     /// The FFN's block inputs of layer `il` into their rows of `fin`, queued.
-    fn ffn_read(&self, d: &Dev, il: usize, nt: usize, eps: f32) -> Option<()> { together(d, || self.ffn_reads(d, il, nt, eps)) }
-
-    /// `ffn_read` inside a batch.
-    fn ffn_reads(&self, d: &Dev, il: usize, nt: usize, eps: f32) -> Option<()> {
-        let (f, n) = (self.layers[il].ffn.as_ref()?, self.n);
-        for t in 0..nt { be(d).nemo_read(Self::row(&self.xs, t, 3 * n), f.hc.read(), Self::a(&f.norm), Self::row(&self.fin, 2 * t, n), n, eps).ok()?; }
-        Some(())
+    fn ffn_read(&self, d: &Dev, il: usize, nt: usize, eps: f32) -> Option<()> {
+        let f = self.layers[il].ffn.as_ref()?;
+        self.read(d, &[(f.hc.read(), Self::a(&f.norm), Self::a(&self.fin), 2 * self.n)], nt, eps)
     }
 
     /// The FFN's block inputs and router inputs of layer `il`, read back in one trip.
@@ -452,9 +564,8 @@ impl NemoDev {
         Self::mv(d, &ts[0], Self::a(&self.fin), 2 * self.n, Self::a(&self.hid), nt)?;
         b.relu_sqr(Self::a(&self.hid), nt * up.rows, super::RELU_CLAMP).ok()?;
         Self::mv(d, &ts[1], Self::a(&self.hid), up.rows, Self::a(&self.upd), nt)?;
-        for t in 0..nt { b.nemo_write(Self::row(&self.xs, t, 3 * self.n), f.hc.mix(), f.hc.write(), Self::row(&self.upd, t, self.n), self.n).ok()?; }
         drop(owned);
-        Some(())
+        self.write(d, &f.hc, nt, 0)
     }
 
     /// The FFN's outputs of layer `il` go up and into the streams (queued).
@@ -466,7 +577,7 @@ impl NemoDev {
     }
 
     /// The three streams of the first token (check runs).
-    pub fn streams(&self, d: &Dev) -> Option<Vec<f32>> { be(d).get::<f32>(&self.xs, 0, 3 * self.n).ok() }
+    pub fn streams(&self, d: &Dev) -> Option<Vec<f32>> { self.settle(d)?; be(d).get::<f32>(&self.xs, 0, 3 * self.n).ok() }
 
     /// The head on the streams of one token at device address `xs`.
     pub fn head_at(&self, d: &Dev, out_w: &Mat, xs: u64, eps: f32) -> Option<Vec<f32>> {
@@ -481,28 +592,49 @@ impl NemoDev {
         Some(y)
     }
 
-    /// The head: the streams weighted and normed, then the output projection. Returns the logits of tokens `from..nt` (none
-    /// when `from == nt`) and, with `rows`, the normed row of every token.
-    pub fn head(&self, d: &Dev, out_w: &Mat, nt: usize, from: usize, rows: bool, eps: f32) -> Option<(Vec<f32>, Vec<Vec<f32>>)> {
+    /// The head, queued: the streams weighted and normed, then the output projection of tokens `from..nt` (none when `from == nt`),
+    /// with `beside` beside it. `head_read` brings the logits. Returns the place of the first token's normed row in `rows`, the others' follow.
+    pub fn head_queue(&self, d: &Dev, out_w: &Mat, nt: usize, from: usize, eps: f32, beside: impl Fn() -> Option<()>) -> Option<usize> {
         if !resident(d, &[out_w]) { return None; }
         let (p, n) = (&d.parts[0], self.n);
         let (owned, ts) = d.tensors(p, &[&[*out_w][..]])?;
-        for t in 0..nt { p.be.nemo_read(Self::row(&self.xs, t, 3 * n), Self::a(&self.head_read), Self::a(&self.out_norm), Self::row(&self.cur, t, n), n, eps).ok()?; }
-        let want = nt - from;
-        match want {
-            0 => {}
-            1 => p.be.gemv(&ts[0], Self::row(&self.cur, from, n), Self::a(&self.logits)).ok()?,
-            _ => p.be.gemvn(&ts[0], Self::row(&self.cur, from, n), n, Self::a(&self.logits), out_w.rows, want).ok()?,
-        }
-        crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
-        // The rows come back behind the logits, in one wait.
-        let (nl, nh) = (want * out_w.rows, if rows { nt * n } else { 0 });
-        if nh > 0 { p.be.dtod(&self.cur, 0, &self.logits, 4 * nl, 4 * nh).ok()?; }
-        let mut y = if nl + nh > 0 { p.be.get::<f32>(&self.logits, 0, nl + nh).ok()? } else { vec![] };
-        let hs = y[nl..].chunks_exact(n).map(|c| c.to_vec()).collect();
-        y.truncate(nl);
+        let kept = self.rows.len() / 4 / n;
+        let at = self.next_row.load(Relaxed);
+        let at = if at + nt > kept { 0 } else { at };
+        self.next_row.store(at + nt, Relaxed);
+        self.read(d, &[(Self::a(&self.head_read), Self::a(&self.out_norm), Self::row(&self.rows, at, n), n)], nt, eps)?;
+        let x = Self::row(&self.rows, at + from, n);
+        together(d, || {
+            beside()?;
+            match nt - from {
+                0 => Some(()),
+                1 => p.be.gemv(&ts[0], x, Self::a(&self.logits)).ok(),
+                want => p.be.gemvn(&ts[0], x, n, Self::a(&self.logits), out_w.rows, want).ok(),
+            }
+        })?;
         drop(owned);
-        Some((y, hs))
+        Some(at)
+    }
+
+    /// Rows `from..from + rows` of the logits of that `head_queue`.
+    pub fn head_read(&self, d: &Dev, out_w: &Mat, from: usize, rows: usize) -> Option<Vec<f32>> {
+        crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
+        be(d).get::<f32>(&self.logits, from * out_w.rows, rows * out_w.rows).ok()
+    }
+
+    /// The normed row at place `s` of `rows`, read back.
+    pub fn row_down(&self, d: &Dev, s: usize) -> Option<Vec<f32>> {
+        crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
+        be(d).get::<f32>(&self.rows, s * self.n, self.n).ok()
+    }
+
+    /// The logits of the last `head_queue` of one token within `range` of the best (`near`), read back in place of all of them, which
+    /// stay on the card (`head_read`). None where the backend cannot pick them.
+    pub fn head_near(&self, d: &Dev, out_w: &Mat, range: f32) -> Option<Vec<(u32, f32)>> {
+        let at = be(d).logits_near(Self::a(&self.logits), out_w.rows, range).ok()??;
+        crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
+        let n = 1 + 2 * LOGITS_NEAR;
+        Some(near(&be(d).get::<u32>(&Buf::new(at, 4 * n, ()), 0, n).ok()?))
     }
 
     /// Rows `0..rows` of layer `il`'s caches: K, V, indexer keys.

@@ -3,6 +3,13 @@
 use super::*;
 use crate::backend::Buf;
 
+/// What of this process's frees the driver still lacks, for a wait that started at `since` (`Backend::returning`). HIP
+/// keeps no such account: there the wait is for whatever lacks, `FREE_SETTLE` in all.
+pub(super) fn returning(be: &dyn crate::backend::Backend, since: std::time::Instant) -> usize {
+    if be.name() != "hip" { return be.returning(); }
+    if since.elapsed() <= crate::backend::FREE_SETTLE { usize::MAX } else { 0 }
+}
+
 impl Dev {
     /// The address of rows (`rb` bytes each) that stay on the first GPU under `key`: the rows from `new` on (and
     /// any not yet uploaded) go up, the ones before are taken as unchanged since the last call.
@@ -94,7 +101,7 @@ impl Dev {
         if done.is_err() {
             for (r, &had) in rows.iter().zip(&had) { let _ = self.ranges[&r.0].unbind_from(had); }
             self.parts[0].budget = budget;
-            if !self.lending { self.tier_grow(); }
+            self.tier_grow(false);
         }
         for (key, ..) in rows {
             let r = &self.ranges[key];
@@ -140,19 +147,17 @@ impl Dev {
         }
         if self.exs.len() < had {
             let what = if n > 0 { format!("the context of {n} tokens") } else { format!("a prompt chunk with {} MiB of buffers", need >> 20) };
-            crate::say!("warning: {what} takes room from the expert cache, which now holds {} expert matrices in VRAM", self.exs.len());
+            let line = format!("{what} takes room from the expert cache, which now holds {} expert matrices in VRAM", self.exs.len());
+            // A cache that fills the card (`arena_limit`) gives way like this as a matter of course.
+            if self.follows_text() && TIER_LENDS.load(std::sync::atomic::Ordering::Relaxed) { crate::detail!("{line}"); } else { crate::say!("warning: {line}"); }
         }
         Ok(())
     }
     /// The bytes the card has for `need` more: this process's count, which sees a free at once, and the kernel
-    /// driver's, which sees it a moment later and is waited for where only it lacks them (as `SlotArena::grow`).
+    /// driver's, which sees it a moment later and is waited for where only it lacks them (`settled_room`).
     pub(super) fn room_for(&self, need: usize) -> usize {
-        let (own, t) = (self.room_left(), std::time::Instant::now());
-        loop {
-            let room = self.parts[0].be.free_now().map_or(own, |f| own.min(f.saturating_sub(self.room_kept())));
-            if room >= need || own < need || t.elapsed() > crate::backend::FREE_SETTLE { return room; }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        let (be, t) = (&self.parts[0].be, std::time::Instant::now());
+        crate::gpu_arena::settled_room(need, self.room_left(), self.room_kept(), &crate::gpu_arena::Count { free: || be.free_now(), returning: || returning(&**be, t) })
     }
     /// What the card lacks for `need` bytes beside what stays free (`room_kept`), by this process's count and by the
     /// kernel driver's: not capped at `need`, since other programs may hold some of what stays free.
@@ -166,9 +171,11 @@ impl Dev {
     fn short_of(&self, need: usize) -> usize {
         let t = std::time::Instant::now();
         loop {
+            // Asked first, as in `Count::settled`.
+            let returning = returning(&*self.parts[0].be, t);
             let (own, card) = self.lacks(need);
             if own > 0 { return own; }
-            if card == 0 || t.elapsed() > crate::backend::FREE_SETTLE { return card; }
+            if card == 0 || returning < card { return card; }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
