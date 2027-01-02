@@ -663,7 +663,9 @@ impl NemoDev {
 /// host-mapped memory (buffer, pointer), where the host reads the choice without waiting for later work. None where
 /// the backend has no such memory.
 pub(super) struct ChunkDev { pub cap: usize, pub xs: Buf, pub cur: Buf, pub routed: Buf, pub upd: Buf, pub shared: Buf, pub logits: Buf, pub lat: Buf, pub sums: Buf, pub att: Buf,
-                             pub ids: Buf, pub host: Option<(Buf, usize)> }
+                             pub ids: Buf, pub host: Option<(Buf, usize)>,
+                             /// What `start` writes the embedding into each stream with: three ones, then a mix of nine zeros.
+                             first: Buf }
 
 impl ChunkDev {
     /// The VRAM `new` takes for `cap` tokens.
@@ -672,7 +674,9 @@ impl ChunkDev {
     #[allow(clippy::too_many_arguments)]
     pub fn new(d: &Dev, n: usize, ne: usize, nl: usize, k: usize, cap: usize, att: Buf) -> Option<Self> {
         let host = be(d).alloc_host_mapped(8 * k * cap).ok().flatten().map(|(b, p)| (b, p as usize));
-        Some(ChunkDev { cap, xs: zeros(d, 3 * n * cap)?, cur: zeros(d, n * cap)?, routed: zeros(d, n * cap)?, upd: zeros(d, n * cap)?,
+        let first = zeros(d, 12)?;
+        be(d).put(&[1f32; 3], &first, 0).ok()?;
+        Some(ChunkDev { first, cap, xs: zeros(d, 3 * n * cap)?, cur: zeros(d, n * cap)?, routed: zeros(d, n * cap)?, upd: zeros(d, n * cap)?,
                         shared: zeros(d, n * cap)?, logits: zeros(d, ne * cap)?, lat: zeros(d, nl * cap)?, sums: zeros(d, nl * cap)?,
                         att, ids: zeros(d, 2 * k * cap)?, host })
     }
@@ -685,6 +689,23 @@ impl ChunkDev {
         crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
         let v = be(d).get::<f32>(buf, 0, n * nt).ok()?;
         Some(v.chunks_exact(n).map(|c| c.to_vec()).collect())
+    }
+
+    /// The streams of a chunk's `nt` tokens, all three the token's embedding, which `row` writes: it goes up once, through `shared`, in
+    /// pieces the host's threads fill.
+    pub fn start(&self, d: &Dev, n: usize, nt: usize, row: impl Fn(usize, &mut [f32]) + Sync) -> Option<()> {
+        use rayon::prelude::*;
+        const ROWS: usize = 1024;
+        let mut part = vec![0f32; n * nt.min(ROWS)];
+        for at in (0..nt).step_by(ROWS) {
+            let part = &mut part[..n * ROWS.min(nt - at)];
+            part.par_chunks_exact_mut(n).enumerate().for_each(|(i, e)| row(at + i, e));
+            be(d).put(part, &self.shared, at * n).ok()?;
+        }
+        // Cleared first: a mix of zeros would keep a NaN of the chunk before.
+        be(d).memset(&self.xs).ok()?;
+        let one = self.first.addr();
+        be(d).nemo_write_rows(self.xs.addr(), one + 12, one, self.shared.addr(), n, nt).ok()
     }
 
     /// Host rows into `buf`.

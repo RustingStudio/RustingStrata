@@ -2045,6 +2045,9 @@ impl<'a> NemoModel<'a> {
         let routed = self.ways.lock().unwrap().plan.is_some_and(|(p, n, _, w)| (p, n) == (p0, nt) && w.routed);
         let t_way = std::time::Instant::now();
         self.way_begin(nt, p0);
+        // Before the experts' copies: where the upload fills the staging memory it waits for every copy under way, and those of the first
+        // two MoE layers take longer than the layers before them.
+        self.cdev.as_ref().unwrap().start(&lock(), n, nt, |t, e| self.tok_embd.row_into(toks[t] as usize, e)).expect("nemochonk: chunk embedding");
         self.lend_issue(routed);
         self.kv_to_host();
         // Trunk rows of the last steps still wait on the card for the MTP head: they come down while the model has its device buffers.
@@ -2054,15 +2057,6 @@ impl<'a> NemoModel<'a> {
         let (nd, c) = (self.ndev.take().unwrap(), self.cdev.take().unwrap());
         let cfg = self.cfg.clone();
         let (h, dk, dv, r) = (cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
-        {
-            let mut xs = vec![0f32; 3 * n * nt];
-            let mut emb = vec![0f32; n];
-            for (t, &tok) in toks.iter().enumerate() {
-                self.tok_embd.row_into(tok as usize, &mut emb);
-                for s in 0..3 { xs[(3 * t + s) * n..(3 * t + s + 1) * n].copy_from_slice(&emb); }
-            }
-            lock().parts[0].be.put(&xs, &c.xs, 0).expect("nemochonk: chunk embedding");
-        }
         let (mut t_mix, mut t_ffn) = (0f64, 0f64);
         // The attention layers whose cache rows wait in `kvh` (layer, slot).
         let mut pend: Vec<(usize, usize)> = vec![];
