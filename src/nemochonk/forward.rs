@@ -2026,9 +2026,10 @@ impl<'a> NemoModel<'a> {
             let cfg = &self.cfg;
             self.cdev = Some(ChunkDev::new(&lock(), cfg.n_embd, cfg.n_expert, cfg.latent, cfg.n_used, nt, att)?);
             self.kvh = None;
-            // One more for an MTP head (`head_rows_chunk`).
+            // One more for an MTP head (`head_rows_chunk`), whose rows of the decode step before come on top of the chunk's.
             let na = self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count() + self.mtp.is_some() as usize;
-            self.kvh = lock().parts[0].be.alloc_host_mapped(4 * na * nt * (2 * cfg.head_dim + cfg.idx_dim)).ok().flatten().map(|(b, p)| (b, p as usize, nt));
+            let cap = nt + if self.mtp.is_some() { super::dev::ROWS } else { 0 };
+            self.kvh = lock().parts[0].be.alloc_host_mapped(4 * na * cap * (2 * cfg.head_dim + cfg.idx_dim)).ok().flatten().map(|(b, p)| (b, p as usize, cap));
         }
         Some(())
     }
