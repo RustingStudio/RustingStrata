@@ -13,7 +13,7 @@ use crate::gguf::Gguf;
 use crate::hy4::forward::{sigmoid, silu};
 use crate::ops::{grouped_attention, pack_heads, packed_dots};
 use anyhow::{Context, Result};
-use half::f16;
+use half::{f16, slice::HalfFloatSliceExt};
 use rayon::prelude::*;
 
 mod cold;
@@ -95,15 +95,15 @@ pub struct Checkpoint {
 pub struct Session {
     pub toks: Vec<u32>,
     rec: Vec<Rec>,
-    kv: Vec<Kv>,
-    head: Option<(mtp::HeadAt, Kv)>,
+    kv: Vec<Rows>,
+    head: Option<(mtp::HeadAt, Rows)>,
 }
 
 impl Session {
     /// The host memory it takes.
     pub fn bytes(&self) -> usize {
         let head = self.head.as_ref().map_or(0, |(at, kv)| kv.bytes() + at.bytes());
-        4 * self.toks.len() + self.rec.iter().map(Rec::bytes).sum::<usize>() + self.kv.iter().map(Kv::bytes).sum::<usize>() + head
+        4 * self.toks.len() + self.rec.iter().map(Rec::bytes).sum::<usize>() + self.kv.iter().map(Rows::bytes).sum::<usize>() + head
     }
 
     /// For tests: a conversation of `toks` without states.
@@ -133,20 +133,44 @@ impl Rec {
 }
 
 impl Kv {
-    fn bytes(&self) -> usize { 4 * (self.k.len() + self.v.len() + self.idx.len()) }
-
-    /// A copy of the first `n` of its `rows` rows, on the host alone.
-    fn first(&self, n: usize, rows: usize) -> Kv {
-        let cut = |x: &[f32]| x[..x.len() / rows.max(1) * n].to_vec();
-        Kv { k: cut(&self.k), v: cut(&self.v), idx: cut(&self.idx), sparse: None }
+    /// A copy of the first `n` of its `rows` rows.
+    fn first(&self, n: usize, rows: usize) -> Rows {
+        let cut = |x: &[f32]| half_rows(&x[..x.len() / rows.max(1) * n]);
+        Rows { k: cut(&self.k), v: cut(&self.v), idx: cut(&self.idx) }
     }
 
-    /// Its rows without the spare capacity and the device's mirror, which leaves this cache empty.
-    fn take_host(&mut self) -> Kv {
-        let mut kv = std::mem::take(self);
-        kv.sparse = None;
-        for x in [&mut kv.k, &mut kv.v, &mut kv.idx] { x.shrink_to_fit(); }
-        kv
+    /// Its rows, which leaves this cache empty.
+    fn take_host(&mut self) -> Rows { std::mem::take(self).first(1, 1) }
+}
+
+/// The host's rows of a `Kv` while their conversation is out of the model, at half the size: they are f16 values on every path
+/// (`kv_extend`, the kernels `nemo_kv` and `nemo_kv_rows`).
+struct Rows {
+    k: Vec<f16>,
+    v: Vec<f16>,
+    idx: Vec<f16>,
+}
+
+fn half_rows(x: &[f32]) -> Vec<f16> {
+    let mut h = vec![f16::ZERO; x.len()];
+    h.convert_from_f32_slice(x);
+    debug_assert!(h.iter().zip(x).all(|(h, x)| h.to_f32().to_bits() == x.to_bits()), "nemochonk: a cache row that is not f16");
+    h
+}
+
+impl Rows {
+    fn bytes(&self) -> usize { 2 * (self.k.len() + self.v.len() + self.idx.len()) }
+
+    /// A copy of the first `n` of its `rows` rows.
+    fn first(&self, n: usize, rows: usize) -> Rows {
+        let cut = |x: &[f16]| x[..x.len() / rows.max(1) * n].to_vec();
+        Rows { k: cut(&self.k), v: cut(&self.v), idx: cut(&self.idx) }
+    }
+
+    /// The cache as it was, on the host alone.
+    fn full(&self) -> Kv {
+        let wide = |h: &[f16]| { let mut x = vec![0f32; h.len()]; h.convert_to_f32_slice(&mut x); x };
+        Kv { k: wide(&self.k), v: wide(&self.v), idx: wide(&self.idx), sparse: None }
     }
 }
 
@@ -1131,7 +1155,7 @@ impl<'a> NemoModel<'a> {
         self.lend_end();
         self.kv_to_host();
         self.rec_to_host();
-        let s = Session { toks: std::mem::take(&mut self.toks), rec: self.rec.clone(), kv: self.kv.iter_mut().map(Kv::take_host).collect(), head: self.head_park() };
+        let s = Session { toks: std::mem::take(&mut self.toks), rec: self.rec.clone(), kv: self.kv.par_iter_mut().map(Kv::take_host).collect(), head: self.head_park() };
         self.reset();
         s
     }
@@ -1142,14 +1166,14 @@ impl<'a> NemoModel<'a> {
         let (n, rows) = (c.toks.len(), self.toks.len());
         assert!(self.toks.starts_with(&c.toks), "nemochonk: a checkpoint of another sequence");
         let head = self.head_copy(c.head.as_ref());
-        Session { toks: c.toks.clone(), rec: c.rec.clone(), kv: self.kv.iter().map(|kv| kv.first(n, rows)).collect(), head }
+        Session { toks: c.toks.clone(), rec: c.rec.clone(), kv: self.kv.par_iter_mut().map(|kv| kv.first(n, rows)).collect(), head }
     }
 
     /// Go on with `s`, a conversation `park` took out of this model, in place of the one it holds. The rows and states go up
     /// to the card with the next tokens that run there.
     pub fn resume(&mut self, s: Session) {
         self.reset();
-        (self.toks, self.rec, self.kv) = (s.toks, s.rec, s.kv);
+        (self.toks, self.rec, self.kv) = (s.toks, s.rec, s.kv.par_iter().map(Rows::full).collect());
         self.prompt_end = self.toks.len();
         if let Some(h) = s.head { self.head_resume(h); }
     }

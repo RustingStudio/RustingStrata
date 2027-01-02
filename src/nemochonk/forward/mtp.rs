@@ -447,20 +447,20 @@ impl<'a> NemoModel<'a> {
     }
 
     /// The head's part of `NemoModel::park`: its place and its rows, which `kv_to_host` has brought to the host.
-    pub(super) fn head_park(&mut self) -> Option<(HeadAt, Kv)> {
+    pub(super) fn head_park(&mut self) -> Option<(HeadAt, Rows)> {
         let at = self.head_saved()?;
         Some((at, self.mtp.as_mut()?.kv.take_host()))
     }
 
     /// Its part of `NemoModel::copy_at`.
-    pub(super) fn head_copy(&self, at: Option<&HeadAt>) -> Option<(HeadAt, Kv)> {
+    pub(super) fn head_copy(&self, at: Option<&HeadAt>) -> Option<(HeadAt, Rows)> {
         let (mt, at) = self.mtp.as_ref().zip(at)?;
         Some((at.clone(), mt.kv.first(at.done, mt.done)))
     }
 
     /// Its part of `NemoModel::resume`, after a `reset`.
-    pub(super) fn head_resume(&mut self, (at, kv): (HeadAt, Kv)) {
-        if let Some(mt) = &mut self.mtp { (mt.done, mt.hs, mt.kv) = (at.done, at.hs, kv); }
+    pub(super) fn head_resume(&mut self, (at, kv): (HeadAt, Rows)) {
+        if let Some(mt) = &mut self.mtp { (mt.done, mt.hs, mt.kv) = (at.done, at.hs, kv.full()); }
     }
 
     /// The head goes back to `at`, a state it had since the last `reset`: its cache rows before that are as they were.
