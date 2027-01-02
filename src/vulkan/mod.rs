@@ -941,14 +941,23 @@ impl Vk {
             .unwrap_or_default() } else { vec![] };
         let shape = |k, ab, cr| props.iter().any(|c| (c.m_size, c.n_size, c.k_size) == (16, 16, k) && c.scope == vk::ScopeKHR::SUBGROUP
             && c.a_type == ab && c.b_type == ab && c.c_type == cr && c.result_type == cr);
+        let dev_props = unsafe { instance.get_physical_device_properties(pd) };
+        let limits = dev_props.limits;
+        let igpu = dev_props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+        let name_up = name.to_ascii_uppercase();
+        // AMD RDNA2 (RX 6xxx / W6xxx / gfx103x) has no hardware WMMA; AMD's driver emulates VK_KHR_cooperative_matrix
+        // in software (~13x slower), so disable coop & conditional rendering by default on RDNA2 (override with =0).
+        let rdna2 = dev_props.vendor_id == 0x1002 && !igpu
+            && ["RX 6", "W6", "GFX103", "NAVI2", "V620"].iter().any(|k| name_up.contains(k));
         let fp16 = std::env::var_os("STRATA_VK_NO_FP16").is_none() && {
             let mut f12_q = vk::PhysicalDeviceVulkan12Features::default();
             let mut f_q = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12_q);
             unsafe { instance.get_physical_device_features2(pd, &mut f_q) };
             f12_q.shader_float16 == vk::TRUE
         };
+        let no_coop_env = std::env::var("STRATA_VK_NO_COOP").ok();
         let coop = fp16 && !wave64 && shape(16, vk::ComponentTypeKHR::FLOAT16, vk::ComponentTypeKHR::FLOAT32)
-            && std::env::var_os("STRATA_VK_NO_COOP").is_none() && std::env::var_os("STRATA_VK_NO_FP16").is_none();  // STRATA_VK_NO_COOP: run the kernels for devices without them
+            && rdna2_opt_enabled(no_coop_env.as_deref(), rdna2) && std::env::var_os("STRATA_VK_NO_FP16").is_none();  // STRATA_VK_NO_COOP: run the kernels for devices without them
         let coop_i8 = if !coop || std::env::var_os("STRATA_VK_NO_COOP_I8").is_some() { 0 }
             else if shape(32, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32) { 32 }
             else if shape(16, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32) { 16 }
@@ -987,13 +996,6 @@ impl Vk {
             Some(_) => true,
             None => idp.integer_dot_product4x8_bit_packed_signed_accelerated != 0 || drv.driver_id == vk::DriverId::MESA_RADV,
         };
-        // The tiled fallback needs a 1024-thread workgroup and 32 KB of shared memory (see attn_prefill_tile.comp).
-        let dev_props = unsafe { instance.get_physical_device_properties(pd) };
-        let limits = dev_props.limits;
-        let igpu = dev_props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
-        let name_up = name.to_ascii_uppercase();
-        let rdna2 = dev_props.vendor_id == 0x1002 && !igpu
-            && ["RX 6", "W6", "GFX103", "NAVI2", "V620"].iter().any(|k| name_up.contains(k));
         // shaderFloat64: the kernels that use double have FP64-free variants (`SPV_NOFP64`), taken when the device has none
         // (Intel Arc) or with STRATA_VK_NO_FP64 set, to try them on a device that does.
         let fp64 = std::env::var_os("STRATA_VK_NO_FP64").is_none() && {
@@ -1022,7 +1024,8 @@ impl Vk {
         if amd_plain && !explicit_handoff { crate::say!("warning: this AMD GPU has no VK_AMD_device_coherent_memory; experts on the CPU will make decode slow (the GPU \
             does not see the CPU worker's answers in time)"); }
         let mut fcr = vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default();
-        let cond = has(ash::ext::conditional_rendering::NAME) && std::env::var_os("STRATA_VK_NO_COND").is_none() && {
+        let no_cond_env = std::env::var("STRATA_VK_NO_COND").ok();
+        let cond = has(ash::ext::conditional_rendering::NAME) && rdna2_opt_enabled(no_cond_env.as_deref(), rdna2) && {
             unsafe { instance.get_physical_device_features2(pd, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut fcr)) };
             fcr.conditional_rendering == vk::TRUE
         };
@@ -1141,7 +1144,8 @@ impl Vk {
         let q8_0_mmvq = q8_0_mmvq_policy(q8_0_mmvq.as_deref(), intel, dp4);
         let fuse_down = !intel;
         let fast_sum = intel && !crate::cuda::llama_numerics() && std::env::var("STRATA_VK_FAST_SUM").as_deref() == Ok("1");
-        let gemv_wgs = if intel { 128 } else { 0 };
+        // Minimum target workgroup count before splitting a row across subgroups (not threads/WG; 2 WGs/CU on 40-CU RDNA2).
+        let gemv_wgs = if intel { 128 } else if rdna2 { 80 } else { 0 };
         let mm = tune_flag("STRATA_VK_MM", intel) && limits.max_compute_work_group_invocations >= 512;
         let f16_acc = fp16 && !crate::cuda::llama_numerics() && std::env::var("STRATA_VK_F16_ACC").as_deref() == Ok("1");
         let has_sg = |n: u32| (sg.min_subgroup_size..=sg.max_subgroup_size).contains(&n);
@@ -1243,6 +1247,11 @@ impl Vk {
         self.sync()?;
         Ok(skipped && unsafe { p.add(2).read_volatile() } == 1.0 && !self.stalled())
     }
+}
+
+/// Resolve `STRATA_VK_NO_COOP` / `STRATA_VK_NO_COND`: unset disables on discrete RDNA2, `"0"` forces on, any other value forces off.
+fn rdna2_opt_enabled(no_flag_env: Option<&str>, rdna2: bool) -> bool {
+    match no_flag_env { Some("0") => true, Some(_) => false, None => !rdna2 }
 }
 
 // Adapted from Andrey Svininykh's #472 (6354065e).
@@ -7151,6 +7160,16 @@ fn vulkan_batch_quant_xq_scratch_ordering() {
         }
         gpu.graph_clear().unwrap();
     }
+}
+
+#[test]
+fn rdna2_defaults_disable_coop_and_cond_unless_overridden() {
+    assert!(!rdna2_opt_enabled(None, true));
+    assert!(rdna2_opt_enabled(Some("0"), true));
+    assert!(!rdna2_opt_enabled(Some("1"), true));
+    assert!(rdna2_opt_enabled(None, false));
+    assert!(rdna2_opt_enabled(Some("0"), false));
+    assert!(!rdna2_opt_enabled(Some("1"), false));
 }
 
 #[cfg(test)]
