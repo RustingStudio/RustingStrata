@@ -10,7 +10,11 @@ both shards, the codec file, checksums and measurements.
 
 ## Start the server
 
-Use a [source build](../README.md#development). For AMD, pass
+Download [RustingStrata v1.9.6](https://github.com/RustingStudio/RustingStrata/releases/tag/v1.9.6) or newer.
+On Linux, run `chmod +x rustingstrata-linux-x86_64` and use `./rustingstrata-linux-x86_64`
+in place of `rustingstrata` below. On Windows, use `.\rustingstrata-windows-x86_64.exe`.
+
+For AMD, pass
 `--backend vulkan`. This path is experimental and needs testing on AMD hardware.
 For NVIDIA, use `--backend cuda`. The example uses Q4. For Q5, change
 `Q4` to `Q5` and `q4` to `q5` in the filenames.
