@@ -643,7 +643,7 @@ fn goes_on(have: &[u32], ckpts: &Ckpts, ids: &[u32]) -> (usize, Option<usize>) {
 }
 
 /// A conversation that waits in host memory while the model serves another.
-struct Parked { s: super::forward::Session, ckpts: Ckpts, owner: u64, bytes: usize }
+struct Parked { s: super::forward::Session, ckpts: Ckpts, owner: u64, waits: Option<std::time::Instant>, bytes: usize }
 
 /// The parked conversations, the last used at the end, in at most `room` bytes (`--cache-ram`).
 struct Lot { parked: Vec<Parked>, room: usize }
@@ -652,11 +652,13 @@ struct Lot { parked: Vec<Parked>, room: usize }
 const LOT_SPARE: u64 = 2 << 30;
 /// Shorter conversations are not parked: the recurrent states take 32 MB however few the tokens, which are soon read again.
 const LOT_MIN: usize = 256;
+/// A tool call nobody answered for this long counts no more.
+const LOT_WAIT: std::time::Duration = std::time::Duration::from_secs(3600);
 
 impl Lot {
-    /// Keep a conversation, unless it is larger than the room by itself; the ones unused the longest go when the room, or the
-    /// machine's memory, runs out.
-    fn push(&mut self, s: super::forward::Session, ckpts: Ckpts, owner: u64) {
+    /// Keep a conversation, unless it is larger than the room by itself; others go (`victim`) when the room, or the machine's
+    /// memory, runs out. `waits`: `Talk::waits`.
+    fn push(&mut self, s: super::forward::Session, ckpts: Ckpts, owner: u64, waits: Option<std::time::Instant>) {
         let bytes = s.bytes() + ckpts.bytes();
         if bytes > self.room {
             crate::detail!("nemochonk: a conversation of {} tokens, {} MB, is not parked: --cache-ram is smaller", s.toks.len(), bytes >> 20);
@@ -665,10 +667,16 @@ impl Lot {
         // One that this one continues adds nothing.
         self.parked.retain(|p| p.owner != owner || !s.toks.starts_with(&p.s.toks));
         crate::detail!("nemochonk: parked a conversation of {} tokens, {} MB, beside {}", s.toks.len(), bytes >> 20, self.parked.len());
-        self.parked.push(Parked { s, ckpts, owner, bytes });
+        self.parked.push(Parked { s, ckpts, owner, waits, bytes });
         while !self.parked.is_empty() && (self.parked.iter().map(|p| p.bytes).sum::<usize>() > self.room || crate::memory::available_ram().is_some_and(|a| a < LOT_SPARE)) {
-            self.parked.remove(0);
+            self.parked.remove(self.victim());
         }
+    }
+
+    /// The one to drop next: unused the longest, and one that waits for a tool's result only when all do. Its client comes back,
+    /// while the subagents it may have started for that are done when their reply ends.
+    fn victim(&self) -> usize {
+        (0..self.parked.len()).min_by_key(|&i| self.parked[i].waits.is_some_and(|t| t.elapsed() < LOT_WAIT)).unwrap_or(0)
     }
 
     /// The conversation of `owner` that keeps the most of `ids`: its place, and what `goes_on` says.
@@ -680,7 +688,12 @@ impl Lot {
 
 /// The conversation in the model, or in one of its two seats: its checkpoints and the API key it belongs to.
 #[derive(Default)]
-struct Talk { ckpts: Ckpts, owner: u64 }
+struct Talk {
+    ckpts: Ckpts,
+    owner: u64,
+    /// When its last reply ended with a tool call, whose result the next request brings.
+    waits: Option<std::time::Instant>,
+}
 
 impl Talk {
     /// Make the model hold the longest start of `ids` that a conversation of `owner` has: the one in the model, or a
@@ -689,6 +702,7 @@ impl Talk {
     /// that end only the reply is dropped, which the next request of the same conversation may send back changed.
     /// Returns the tokens kept and, when they are all of `ids`, the logits after them.
     fn turn_to(&mut self, m: &mut NemoModel, lot: &mut Lot, ids: &[u32], owner: u64) -> (usize, Option<Vec<f32>>) {
+        let waits = self.waits.take();
         let (live, back) = if self.owner == owner { goes_on(&m.toks, &self.ckpts, ids) } else { (0, None) };
         let other = lot.best(ids, owner).filter(|x| x.1 > live);
         let whole = |c: &Ckpts, i: usize| (c.0[i].0.toks.len(), c.0[i].1.clone().filter(|_| c.0[i].0.toks.len() == ids.len()));
@@ -699,7 +713,7 @@ impl Talk {
             } else {
                 let s = m.park();
                 m.resume(s.at(&self.ckpts.0[i].0));
-                lot.push(s, self.ckpts.clone(), owner);
+                lot.push(s, self.ckpts.clone(), owner, waits);
             }
             self.ckpts = self.ckpts.first(i + 1);
             return whole(&self.ckpts, i);
@@ -716,7 +730,7 @@ impl Talk {
             }
         });
         let ckpts = std::mem::take(&mut self.ckpts);
-        if lot.room > 0 && m.toks.len() >= LOT_MIN { let s = m.park(); lot.push(s, ckpts, self.owner); } else { m.reset(); }
+        if lot.room > 0 && m.toks.len() >= LOT_MIN { let s = m.park(); lot.push(s, ckpts, self.owner, waits); } else { m.reset(); }
         self.owner = owner;
         let Some((s, c, kept)) = next else { return (0, None) };
         m.resume(s);
@@ -859,10 +873,11 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
             }
         });
         let (d1, held) = chair.counts();
+        let (calls, mut done) = reply_calls(&bodies, q, stopped || hold.stopped);
+        if calls.is_some() { chair.waits(); }
         // The next request can have the seat while this one writes the rest.
         drop(chair);
         if let Some(e) = full { crate::say!("request: the reply ends at {held} tokens of context: {e:#}"); }
-        let (calls, mut done) = reply_calls(&bodies, q, stopped || hold.stopped);
         // calls that do not parse (or were not asked for) stay in the answer as the model wrote them
         let mut tail = String::new();
         if calls.is_none() && !bodies.is_empty() {
@@ -935,31 +950,49 @@ mod tests {
         assert_eq!((many.0.len(), many.0[0].0.toks.len(), many.0.last().unwrap().0.toks.len()), (CKPT_CAP, 10, 10 + 4 * (2 * CKPT_CAP - 1)));
         assert_eq!(goes_on(&ids[..90], &many, &[&ids[..12], &[7, 7]].concat()), (10, Some(0)));
         let mut lot = Lot { parked: vec![], room: 1 << 20 };
-        lot.push(Session::bare(&ids[..20]), Ckpts::default(), 1);
-        lot.push(Session::bare(&ids[..40]), Ckpts::default(), 2);
-        lot.push(Session::bare(&[5, 6]), Ckpts::default(), 1);
+        lot.push(Session::bare(&ids[..20]), Ckpts::default(), 1, None);
+        lot.push(Session::bare(&ids[..40]), Ckpts::default(), 2, None);
+        lot.push(Session::bare(&[5, 6]), Ckpts::default(), 1, None);
         assert_eq!(lot.best(&ids, 1), Some((0, 20, None)));
         assert_eq!(lot.best(&ids, 2), Some((1, 40, None)), "a key goes on with its own conversations");
         assert_eq!(lot.best(&ids, 3), None);
         // The same conversation again, longer: the shorter one goes, the other key's stays.
-        lot.push(Session::bare(&ids[..50]), Ckpts::default(), 1);
+        lot.push(Session::bare(&ids[..50]), Ckpts::default(), 1, None);
         assert_eq!(lot.parked.iter().map(|p| (p.s.toks.len(), p.owner)).collect::<Vec<_>>(), [(40, 2), (2, 1), (50, 1)]);
         // Room for the newest alone.
         lot.room = 4 * 60;
-        lot.push(Session::bare(&[8; 30]), Ckpts::default(), 1);
+        lot.push(Session::bare(&[8; 30]), Ckpts::default(), 1, None);
         assert_eq!(lot.parked.iter().map(|p| p.s.toks.len()).collect::<Vec<_>>(), [30]);
     }
 
     #[test]
     fn parked_conversations_make_room() {
         use crate::nemochonk::forward::Session;
+        let now = std::time::Instant::now();
         let held = |lot: &Lot| lot.parked.iter().map(|p| p.s.toks[0]).collect::<Vec<_>>();
-        let push = |lot: &mut Lot, tok: u32, n: usize| lot.push(Session::bare(&vec![tok; n]), Ckpts::default(), 1);
+        let push = |lot: &mut Lot, tok: u32, n: usize, waits| lot.push(Session::bare(&vec![tok; n]), Ckpts::default(), 1, waits);
         // Room for 60 tokens. One that is too long alone is not kept, and neither the others nor its own beginning go for it.
         let mut lot = Lot { parked: vec![], room: 4 * 60 };
-        for t in [1, 2, 3] { push(&mut lot, t, 20); }
-        push(&mut lot, 3, 61);
+        for t in [1, 2, 3] { push(&mut lot, t, 20, None); }
+        push(&mut lot, 3, 61, None);
         assert_eq!(held(&lot), [1, 2, 3]);
+        // An agent that waits for its subagents' results stays; they go one after the other, the last one too.
+        let mut lot = Lot { parked: vec![], room: 4 * 60 };
+        push(&mut lot, 1, 30, Some(now));
+        for t in [2, 3] { push(&mut lot, t, 30, None); }
+        assert_eq!(held(&lot), [1, 3]);
+        push(&mut lot, 4, 40, None);
+        assert_eq!(held(&lot), [1]);
+        // Where all wait, the oldest goes.
+        for t in [5, 6] { push(&mut lot, t, 30, Some(now)); }
+        assert_eq!(held(&lot), [5, 6]);
+        // One that has waited for too long counts as the others do.
+        if let Some(old) = now.checked_sub(LOT_WAIT) {
+            let mut lot = Lot { parked: vec![], room: 4 * 60 };
+            push(&mut lot, 1, 30, Some(old));
+            for t in [2, 3] { push(&mut lot, t, 30, None); }
+            assert_eq!(held(&lot), [2, 3]);
+        }
     }
 
     // The strings below come from rendering the GGUF's `tokenizer.chat_template` with jinja2

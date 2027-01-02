@@ -92,7 +92,7 @@ impl Floor<'_> {
             self.sit(1 - i);
             let ckpts = self.seats[1 - i].talk.ckpts.first(c + 1);
             let s = self.m.copy_at(&ckpts.0[c].0);
-            self.lot.push(s, ckpts, owner);
+            self.lot.push(s, ckpts, owner, None);
         }
         self.sit(i);
         self.seats[i].talk.turn_to(&mut self.m, &mut self.lot, ids, owner)
@@ -187,6 +187,9 @@ impl Chair<'_, '_> {
         f.sit(self.i);
         (f.m.drafts(), f.m.toks.len())
     }
+
+    /// The reply ended with a tool call (`Talk::waits`).
+    pub fn waits(&self) { self.room.lock().seats[self.i].talk.waits = Some(Instant::now()); }
 }
 
 impl Feed for Chair<'_, '_> {

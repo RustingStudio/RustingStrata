@@ -146,8 +146,9 @@ and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention
 - `serve` also keeps earlier conversations in RAM, up to `--cache-ram` MB (190-300 MB for one of 9,000-12,000 tokens,
   its checkpoints included; K/V and indexer rows in f16). Several clients that take turns go on where they were, and a new
   conversation starts behind a system prompt that another one has read. The ones unused the longest go first, also when
-  less than 2 GiB of RAM is available. One that is larger than `--cache-ram` by itself is not kept, and the others stay.
-  Replies are generated one after the other, unless `--parallel 2` is given.
+  less than 2 GiB of RAM is available. One whose last reply ended with a tool call goes after all others, for up to an
+  hour: an agent outlasts the subagents it waits for. One that is larger than `--cache-ram` by itself is not kept, and
+  the others stay. Replies are generated one after the other, unless `--parallel 2` is given.
 - `serve --parallel 2` answers two requests at once, in fast mode where the card chooses the experts (Vulkan, HIP); a
   higher number counts as 2. Each step feeds one token of both replies, without MTP drafts; a reply that is alone drafts
   as usual. Two replies together came to about 80 tokens/s on HIP and 95 on Vulkan, against 65 and 75 for one at a time
