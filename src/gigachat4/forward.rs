@@ -144,7 +144,7 @@ pub struct GigaChat4Model<'a> {
     pub drafts: (usize, usize),
     pub toks: Vec<u32>,
     pub trace: bool,
-    /// The experts' pages registered with the GPU (`STRATA_DS_PIN`), released when the model goes.
+    /// The experts' pages registered with the GPU (`HostPins::wanted`), released when the model goes.
     pins: HostPins<'a>,
 }
 
@@ -281,18 +281,14 @@ impl<'a> GigaChat4Model<'a> {
             trace: std::env::var("STRATA_DS_TRACE").is_ok(),
             pins: HostPins::default(),
         };
-        // STRATA_DS_PIN=1: page-lock the routed experts in the mapped file, so a prompt's staged copies are DMAs from
-        // there instead of a CPU copy into the pinned ring first.
-        if std::env::var("STRATA_DS_PIN").is_ok_and(|v| v == "1") {
-            let t0 = std::time::Instant::now();
+        // STRATA_MLOCK_EXPERTS=1, or STRATA_DS_PIN=1: page-lock the routed experts in the mapped file, so a prompt's staged
+        // copies are DMAs from there instead of a CPU copy into the pinned ring first.
+        if HostPins::wanted(std::env::var("STRATA_DS_PIN").is_ok_and(|v| v == "1")) {
             let experts: Vec<&'a [u8]> = m.layers.iter().filter_map(|l| match &l.ffn {
                 Ffn::Moe { gexps, uexps, dexps, .. } => Some([gexps.data, uexps.data, dexps.data]),
                 _ => None,
             }).flatten().collect();
-            let (pins, r) = HostPins::register(&experts);
-            if let Err(e) = r { crate::say!("warning: gigachat4: registering the experts' pages stopped ({e:#}); the rest are copied through the ring"); }
-            crate::say!("gigachat4: pinned {:.2} GB of experts in {:.1} s", pins.bytes() as f64 / 1e9, t0.elapsed().as_secs_f64());
-            m.pins = pins;
+            m.pins = HostPins::register_experts(&experts);
         }
         m.reset();
         Ok(m)

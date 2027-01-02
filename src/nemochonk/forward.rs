@@ -578,20 +578,12 @@ pub fn fast() -> bool { std::env::var("STRATA_NEMO_FAST").as_deref() == Ok("1") 
 pub fn lends(hip: bool, arena: bool) -> bool { arena || hip && fast() && crate::weights::mlock_experts_on() && crate::weights::fits_ram() }
 
 /// `STRATA_MLOCK_EXPERTS` with the model in RAM, on a GPU: page-lock the expert tensors `exps` that lie in the file with the device, so a
-/// prompt's staged copies DMA from the mapped file as Qwen4's do (`gpu_model.rs`). Stops at the first refusal or
-/// error (one warning line); the rest stage through the ring.
+/// prompt's staged copies DMA from the mapped file as Qwen4's do (`gpu_model.rs`).
 fn pin_experts<'a>(exps: &[Mat<'a>]) -> Option<HostPins<'a>> {
-    if !(crate::weights::mlock_experts_on() && crate::weights::fits_ram()) { return None; }
+    if !HostPins::wanted(false) { return None; }
     let d = crate::deepseek::mat::dev::get()?;
-    // A backend whose registration may copy the pages into RAM is left alone (`pin_cold_only`: CUDA on every card,
-    // since its GeForce fallback remaps the pages).
-    if d.lock().unwrap().parts.first().is_none_or(|p| p.be.pin_cold_only()) { return None; }
-    let t0 = std::time::Instant::now();
     let there: Vec<&[u8]> = { let d = d.lock().unwrap(); exps.iter().map(|m| m.data).filter(|m| !d.homed(m)).collect() };
-    let (pins, r) = HostPins::register(&there);
-    if let Err(e) = r { crate::say!("warning: registering the expert pages stopped ({e:#}); the rest stage through the ring"); }
-    if pins.bytes() > 0 { crate::say!("expert pages: registered {} MB with the device in {:.1} s (staging copies DMA from them)", pins.bytes() >> 20, t0.elapsed().as_secs_f64()); }
-    Some(pins)
+    Some(HostPins::register_experts(&there))
 }
 
 fn gpu_moe_min() -> usize { std::env::var("STRATA_NEMO_GPU_MOE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(48) }

@@ -205,7 +205,8 @@ TU116/TU117 cards are the GTX 16 series, MX450/MX550, T400-T2000 and CMP 30HX.
 | `STRATA_DS_CPU_SHARE=X` | Fixes the CPU's share of the experts that miss the cache. |
 | `STRATA_DS_PROF=1` | Prints timers of the forward (route, experts, attention). |
 | `STRATA_DS_CHUNK=N` | GigaChat 4: prompt chunk in tokens. |
-| `STRATA_DS_PIN=1` | GigaChat 4: page-locks the routed experts (about 21 GB of RAM). |
+| `STRATA_MLOCK_EXPERTS=1` | Locks the routed experts' pages in RAM and, for the Qwen family, GigaChat 4, Inkling 2 and NemoChonk, registers them with the card. Only for a model that fits in RAM. |
+| `STRATA_DS_PIN=1` | GigaChat 4: older name for the registration (about 21 GB of RAM), for a model of any size. |
 | `STRATA_MLA_SIMT=1` | GigaChat 4: MLA prompt attention on the one-wave-a-head kernel. |
 | `STRATA_IDX_WMMA=1` | GigaChat 4: prompt indexer scores on the matrix cores. |
 | `STRATA_GIGA_CPU_ATTN=1` | GigaChat 4: MLA attention on the CPU. Output matches the GPU until the first near-tie. |
@@ -213,7 +214,7 @@ TU116/TU117 cards are the GTX 16 series, MX450/MX550, T400-T2000 and CMP 30HX.
 | `STRATA_CTRL_TILE=0`, `STRATA_DS_ATTN_OLD=1`, `STRATA_DS_ATTN_KP4=1` | Inkling 2: per-kernel overrides. See [Inkling 2](#inkling-2). |
 | `STRATA_DS_ATTN_G3=1`, `STRATA_DS_ATTN_WM=1` | Inkling 2 on WMMA cards: GQA-combined decode and WMMA prefill attention. Off by default; the win grows with context. |
 | `STRATA_INK_SLABS=1` | Inkling 2: slabs, and a pool only for the layers they leave out. |
-| `STRATA_INK_PIN=1` | Inkling 2: page-locks the pooled experts. |
+| `STRATA_INK_PIN=1` | Inkling 2: older name for the registration of the pooled experts, for a model of any size. |
 | `STRATA_DS_PF_TOKENS=N` | Inkling 2: rows of a prompt chunk. |
 | `STRATA_RPW`, `STRATA_RPW_MOE`, `STRATA_RPW_DENSE` | GEMV rows per warp: all, MoE or dense. The default sizes them by the card's CU count. |
 | `STRATA_GEMV_BLOCK`, `STRATA_GEMV_BLOCK_MOE`, `STRATA_GEMV_BLOCK_DENSE` | Threads per block of the integer GEMV. |

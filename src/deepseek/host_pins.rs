@@ -102,6 +102,23 @@ impl<'a> HostPins<'a> {
         (HostPins { held, _map: std::marker::PhantomData }, r)
     }
 
+    /// Whether a model should register its experts' pages: `STRATA_MLOCK_EXPERTS` with a model that fits in RAM, on a
+    /// backend whose registration cannot copy the pages into RAM (`pin_cold_only`: CUDA, whose GeForce fallback remaps
+    /// them). `own` is the model's older variable, which asks for it whatever the backend and the model's size.
+    pub fn wanted(own: bool) -> bool {
+        own || crate::weights::mlock_experts_on() && crate::weights::fits_ram()
+            && dev::get().is_some_and(|d| d.lock().unwrap().parts.first().is_some_and(|p| !p.be.pin_cold_only()))
+    }
+
+    /// `register` for a model's experts, which says how much was registered and why it stopped.
+    pub fn register_experts(tensors: &[&'a [u8]]) -> HostPins<'a> {
+        let t0 = std::time::Instant::now();
+        let (pins, r) = Self::register(tensors);
+        if let Err(e) = r { crate::say!("warning: registering the expert pages stopped ({e:#}); the rest stage through the ring"); }
+        if pins.bytes() > 0 { crate::say!("expert pages: registered {} MB with the device in {:.1} s (staging copies DMA from them)", pins.bytes() >> 20, t0.elapsed().as_secs_f64()); }
+        pins
+    }
+
     /// Bytes registered, in whole pages where the backend takes whole pages.
     pub fn bytes(&self) -> usize { self.held.iter().map(|r| r.1).sum() }
 }

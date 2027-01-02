@@ -1,10 +1,10 @@
-//! `STRATA_DS_PIN=1` on GigaChat 4: the experts' pages are registered with the GPU while the model lives and not after,
-//! and the output does not change. Gated by STRATA_GIGACHAT4_MODEL (path to a GigaChat 4 GGUF) and a GPU. Skips when unset.
+//! `STRATA_MLOCK_EXPERTS=1` and `STRATA_DS_PIN=1` on GigaChat 4: the experts' pages are registered with the GPU while the
+//! model lives and not after, and the output does not change. Gated by STRATA_GIGACHAT4_MODEL (path to a GigaChat 4 GGUF) and a GPU. Skips when unset.
 use rusting_strata::{deepseek::{host_pins::is_registered, mat}, gguf::Gguf, gigachat4, tokenizer::Tokenizer};
 
 /// Loads the model, reads a prompt longer than one chunk, decodes, and unloads. Returns the tokens.
-fn run(path: &str, pin: bool) -> Vec<u32> {
-    unsafe { std::env::set_var("STRATA_DS_PIN", if pin { "1" } else { "0" }) };
+fn run(path: &str, switch: Option<&str>) -> Vec<u32> {
+    for k in ["STRATA_MLOCK_EXPERTS", "STRATA_DS_PIN"] { unsafe { std::env::set_var(k, if switch == Some(k) { "1" } else { "0" }) } }
     // VRAM left free for the desktop; closing the device clears it.
     let mb = std::env::var("STRATA_TEST_MARGIN_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
     mat::dev_set_margin_mb(&[mb]);
@@ -14,7 +14,8 @@ fn run(path: &str, pin: bool) -> Vec<u32> {
     let registered = || g.expert_ranges().iter().filter(|r| is_registered(unsafe { std::slice::from_raw_parts(r.1 as *const u8, 1) })).count();
     let mut m = gigachat4::forward::GigaChat4Model::new(&g).unwrap();
     let backend = mat::dev_info().expect("the test needs a GPU").0;
-    // Vulkan registers no host memory.
+    // Vulkan registers no host memory, and CUDA only with the older variable.
+    let pin = switch.is_some_and(|k| backend != "cuda" || k != "STRATA_MLOCK_EXPERTS");
     if backend != "vulkan" { assert_eq!(registered() > 0, pin, "registered expert ranges after the load"); }
     let text = "The history of the printing press began in Mainz. ".repeat(150);
     let ids = tok.encode(&text).unwrap();
@@ -40,7 +41,7 @@ fn registered_pages_go_with_the_model() {
     rusting_strata::CTX.store(4096, std::sync::atomic::Ordering::Relaxed);
     unsafe { std::env::set_var("STRATA_DS_GPU_EXPERTS", "4") };
     rusting_strata::deepseek::chat::gpu_defaults();
-    let plain = run(&p, false);
+    let plain = run(&p, None);
     // Twice: the second load registers the pages of a file that was unloaded before.
-    for _ in 0..2 { assert_eq!(run(&p, true), plain); }
+    for k in ["STRATA_MLOCK_EXPERTS", "STRATA_DS_PIN"] { assert_eq!(run(&p, Some(k)), plain, "{k}"); }
 }

@@ -606,12 +606,8 @@ impl<'a> Inkling2Model<'a> {
     /// instead of a host copy through the pinned ring. Not in `Pool`: a rebuild makes a new pool of the same layers
     /// while the device is locked, and `HostPins` takes that lock.
     fn pin_experts(&self, layers: &[usize]) {
-        let t0 = std::time::Instant::now();
         let experts: Vec<&'a [u8]> = layers.iter().flat_map(|&ip| [self.layers[ip].gate_up.data, self.layers[ip].down.data]).collect();
-        let (pins, r) = HostPins::register(&experts);
-        if let Err(e) = r { eprintln!("inkling2: pinning the experts failed ({e:#}); staging copies go through the ring"); }
-        eprintln!("inkling2: pinned {:.2} GB of experts in {:.1} s", pins.bytes() as f64 / 1e9, t0.elapsed().as_secs_f64());
-        let _ = self.pins.set(pins);
+        let _ = self.pins.set(HostPins::register_experts(&experts));
     }
 
     pub fn reset(&mut self) {
