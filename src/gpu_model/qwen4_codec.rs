@@ -223,6 +223,25 @@ impl GpuModel<'_> {
     pub fn validate_codec(&self, codec: &Codec) -> Result<()> {
         self.check_reload()?;
         codec.validate_model(self.m.w.g)?;
+        let input = Input::new(self)?;
+        let mut end = 0;
+        for stage in self.parts() {
+            ensure!(
+                stage.first == end
+                    && stage.ctx == self.ctx
+                    && stage.pos == self.pos
+                    && stage.gpu.name() == self.gpu.name()
+                    && Input::new(stage)?.mode == input.mode,
+                "inconsistent Qwen4 codec stages"
+            );
+            stage.validate_codec_stage()?;
+            end += stage.layers.len();
+        }
+        ensure!(end == self.m.cfg.n_layer, "incomplete Qwen4 layer split");
+        Ok(())
+    }
+
+    fn validate_codec_stage(&self) -> Result<()> {
         let c = &self.m.cfg;
         ensure!(
             c.arch == "qwen4exp"
@@ -237,24 +256,28 @@ impl GpuModel<'_> {
                 && !self.has_ext_draft()
                 && self.rpc.is_empty()
                 && matches!(self.gpu.name(), "cuda" | "vulkan")
-                && self.next.is_none()
                 && self.kvrt.is_none()
                 && self.kv_cap.is_empty()
                 && self.kv_window() == (0, 0)
                 && self.stream.is_none()
                 && self.cur == 0
-                && self.layers.len() == c.n_layer
                 && self.ctx <= 524288 + 1024
                 && std::env::var_os("STRATA_NO_GRAPH").is_some(),
-            "--kv-codec needs one CUDA or Vulkan device, one slot and the unmodified Qwen4 model with contiguous F16, Q8 or Q4 KV"
+            "--kv-codec needs local CUDA or Vulkan devices, one slot and the unmodified Qwen4 model with contiguous F16, Q8 or Q4 KV"
         );
         let input = Input::new(self)?;
-        let index = self.qsa.as_ref().context("missing QSA indexer")?;
-        ensure!(
-            index.sst == 2053 && index.top == 512,
-            "unexpected QSA configuration"
-        );
-        for (il, layer) in self.layers.iter().enumerate() {
+        if LAYERS
+            .iter()
+            .any(|il| (self.first..self.first + self.layers.len()).contains(il))
+        {
+            let index = self.qsa.as_ref().context("missing QSA indexer")?;
+            ensure!(
+                index.sst == 2053 && index.top == 512,
+                "unexpected QSA configuration"
+            );
+        }
+        for (local, layer) in self.layers.iter().enumerate() {
+            let il = local + self.first;
             if let Mixer::Attn { kc, vc, qsa, .. } = &layer.mixer {
                 ensure!(
                     LAYERS.contains(&il)
@@ -285,8 +308,10 @@ impl GpuModel<'_> {
             "invalid codec prompt length"
         );
         let input = Input::new(self)?;
-        self.gpu.sync()?;
-        self.gpu.graph_clear()?;
+        for stage in self.parts() {
+            stage.gpu.sync()?;
+            stage.gpu.graph_clear()?;
+        }
         let mut guard = Restore {
             model: self,
             ready: false,
@@ -304,7 +329,8 @@ impl GpuModel<'_> {
                 } else {
                     0
                 };
-            if m.gpu.mem_info()?.0 < keep
+            if m.next.is_none()
+                && m.gpu.mem_info()?.0 < keep
                 && m.pf_arena.is_none()
                 && let Some(cache) = m.cache.as_ref()
                 && cache.can_resize_pools()
@@ -315,12 +341,11 @@ impl GpuModel<'_> {
                 m.vram_reserve(Some(keep))?;
             }
             let free_before = m.gpu.mem_info()?.0;
-            let d = shared::Direct::compact(m, &codec.data, input)?;
-            let bytes = d.bytes();
-            m.qwen4_direct = Some(Box::new(d));
+            let bytes = shared::compact(m, &codec.data, input)?;
             // The contiguous expert cache must be rebuilt to change size.
             // Only pay that cost on long prompts when the user opts in.
-            if std::env::var_os("STRATA_CODEC_EXPERTS").is_some()
+            if m.next.is_none()
+                && std::env::var_os("STRATA_CODEC_EXPERTS").is_some()
                 && m.pf_arena.is_none()
                 && let Some(cache) = m.cache.as_mut()
                 && cache.can_resize_pools()
@@ -345,18 +370,25 @@ impl GpuModel<'_> {
             decode(
                 &mut |token| {
                     ensure!(m.pos < m.ctx, "codec context exhausted");
-                    m.qwen4_direct
-                        .as_mut()
-                        .unwrap()
-                        .reserve(&*m.gpu, m.pos, m.ctx)?;
+                    let mut part = Some(&mut *m);
+                    while let Some(stage) = part {
+                        if let Some(cache) = &mut stage.qwen4_direct {
+                            cache.reserve(&*stage.gpu, stage.pos, stage.ctx)?;
+                        }
+                        part = stage.next.as_deref_mut();
+                    }
                     m.step(token)
                 },
                 bytes,
             )
         })();
-        m.gpu.sync()?;
-        m.qwen4_direct = None;
-        m.gpu.sync_freed()?;
+        let mut part = Some(&mut *m);
+        while let Some(stage) = part {
+            stage.gpu.sync()?;
+            stage.qwen4_direct = None;
+            stage.gpu.sync_freed()?;
+            part = stage.next.as_deref_mut();
+        }
         if let Some(budget) = restore_budget {
             let cache = m.cache.as_mut().context("missing expert cache")?;
             super::finish_cache_update(
@@ -365,14 +397,19 @@ impl GpuModel<'_> {
             )?;
             m.gpu.sync_freed()?;
         }
-        for il in LAYERS {
-            if let Mixer::Attn { kc, vc, .. } = &mut m.layers[il].mixer {
-                for buf in [&mut kc[0], &mut vc[0]] {
-                    if buf.len() != m.ctx * input.bytes {
-                        *buf = super::kv_alloc(&*m.gpu, il, m.ctx * input.bytes, false)?;
+        let mut part = Some(&mut *m);
+        while let Some(m) = part {
+            for (local, layer) in m.layers.iter_mut().enumerate() {
+                let il = m.first + local;
+                if let Mixer::Attn { kc, vc, .. } = &mut layer.mixer {
+                    for buf in [&mut kc[0], &mut vc[0]] {
+                        if buf.len() != m.ctx * input.bytes {
+                            *buf = super::kv_alloc(&*m.gpu, il, m.ctx * input.bytes, false)?;
+                        }
                     }
                 }
             }
+            part = m.next.as_deref_mut();
         }
         m.reset()?;
         guard.ready = true;

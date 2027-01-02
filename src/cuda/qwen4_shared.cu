@@ -20,10 +20,22 @@ extern "C" __global__ void shared_append(const float *row,H *exact,const int *st
 
 // Q4SHR001: 256 coordinates common to all ten attention layers and
 // 768 residual coordinates per consecutive pair. One code per position.
+// Qwen4 uses a fixed RoPE base. Store the double-precision CUDA values
+// of pow(1.e7, -lane / 32.) once instead of repeating it per position.
+__device__ static const double rope_frequency[32] = {
+    1.0, 0.6042963902381328, 0.36517412725483767, 0.220673406908459,
+    0.1333521432163324, 0.08058421877614819, 0.04869675251658631, 0.029427271762092817,
+    0.01778279410038923, 0.010746078283213174, 0.006493816315762113, 0.003924189758484535,
+    0.0023713737056616554, 0.0014330125702369627, 0.0008659643233600653, 0.0005232991146814947,
+    0.00031622776601683794, 0.00019109529749704405, 0.00011547819846894581, 6.978305848598664e-05,
+    4.216965034285822e-05, 2.5482967479793464e-05, 1.539926526059492e-05, 9.305720409296989e-06,
+    5.62341325190349e-06, 3.3982083289425593e-06, 2.0535250264571465e-06, 1.2409377607517195e-06,
+    7.498942093324558e-07, 4.531583637600818e-07, 2.738419634264361e-07, 1.6548170999431816e-07,
+};
 __device__ float rotated(const float *mean, int i, int pos) {
     if ((i&255)>=64) return mean[i];
     double sn,cs;
-    sincos((double)pos*pow(1.e7,-(double)(i&31)/32.),&sn,&cs);
+    sincos((double)pos*rope_frequency[i&31],&sn,&cs);
     return mean[i]*(float)cs + (i&32 ? 1.f:-1.f)*mean[i^32]*(float)sn;
 }
 // Same head-major byte layout and half rounding as ldkv in kernels.cu.
@@ -97,7 +109,7 @@ extern "C" __global__ void shared_phases(const int *sel,const int *step,float2 *
     int p=cell(sel,t);
     if(exact_index(p,base)>=0)return;
     double sn,cs;
-    sincos((double)p*pow(1.e7,-(double)lane/32.),&sn,&cs);
+    sincos((double)p*rope_frequency[lane],&sn,&cs);
     angles[32*t+lane]=make_float2((float)sn,(float)cs);
 }
 // Historical logits are dot products in code space. Exact sinks, suffix
@@ -191,7 +203,7 @@ extern "C" __global__ void shared_pool(const float *scores,const U *global,const
     }
     __syncthreads();
     float a[2]={},b[2]={},c[2]={},d[2]={},y[2]={},mass[2]={};
-    #pragma unroll 4
+    #pragma unroll 8
     for(int t=0;t<n;t++){
         int p=pos[t],r=exact_index(p,base);
         if(r>=0){
@@ -199,7 +211,11 @@ extern "C" __global__ void shared_pool(const float *scores,const U *global,const
             y[0]+=weight[0][t]*value;
             if(next)y[1]+=weight[1][t]*value;
         }else{
-            U l=code(global,local,p,i),u=code(global,local,p,256+i);
+            // Each warp stays in one band. The second byte always belongs
+            // to the local band, whose first 128 bytes follow the global band.
+            const U *src=i<128?global:local;
+            int width=i<128?128:384;
+            U l=src[(p-4)*width+(i&127)],u=local[(p-4)*384+128+i];
             #pragma unroll
             for(int j=0;j<2;j++)if(j==0 || next){
                 float w=weight[j][t];

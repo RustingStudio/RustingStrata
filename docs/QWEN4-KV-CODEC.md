@@ -11,7 +11,7 @@ both shards, the codec file, checksums and measurements.
 
 ## Start the server
 
-Download [RustingStrata v1.9.6](https://github.com/RustingStudio/RustingStrata/releases/tag/v1.9.6) or newer.
+Download [RustingStrata v1.9.7](https://github.com/RustingStudio/RustingStrata/releases/tag/v1.9.7) or newer.
 On Linux, run `chmod +x rustingstrata-linux-x86_64` and use `./rustingstrata-linux-x86_64`
 in place of `rustingstrata` below. On Windows, use `.\rustingstrata-windows-x86_64.exe`.
 
@@ -35,6 +35,31 @@ Open [the chat page](http://127.0.0.1:8080) or use the
 [server API](USAGE.md#server-api). Send a few pages of text. The server
 logs the number of packed historical tokens and the cache size when
 decode starts. Remove `--kv-codec` to return to regular serving.
+
+## Split a model across local GPUs
+
+With v1.9.7 or newer, add `--device 0,1` to split the model between two
+GPUs on the same backend. By default RustingStrata uses their free VRAM
+to choose the layer split. To give each GPU half the layers, run
+
+```bash
+rustingstrata serve --backend cuda --device 0,1 --split 50,50 \
+  --model Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --kv-codec qwen4-35b-a3b-ud-q4-k-m.kvb --ctx 32768 --parallel 1
+```
+
+For Vulkan use `--backend vulkan`. This experimental path uses the same
+codec on every device. Keep both shards together on the host. The server
+moves partial projections through host RAM during packing. Each GPU with
+attention layers keeps the shared 128-byte code per older token, its own
+decoder weights and any 384-byte bands its layers need. A band spanning
+a split lives on both GPUs. The server reports the combined allocation.
+Allow extra space on each GPU for packing. Expert cache expansion with
+`STRATA_CODEC_EXPERTS` currently applies only to single-device runs.
+
+The split was tested using two logical stages on one NVIDIA GPU.
+Performance and compatibility across physical GPUs still need testing.
+Remote RPC workers and mixed backends are unsupported for this codec.
 
 ## Choose a prefill cache
 
@@ -63,14 +88,14 @@ Prompts of 132 tokens or fewer use the selected cache without packing.
 - Small prompts can take more space because of the decoder weights.
   The measured memory savings apply to the KV cache during decode.
   Total VRAM also includes model weights, expert storage and recurrent state.
-- Use one CUDA or Vulkan device, one slot and text requests. Leave
+- Use local CUDA or Vulkan devices, one slot and text requests. Leave
   speculative decoding, LoRA and KV streaming off. Only CUDA supports
   placing some prefill layers in system RAM with `--kv-host`.
   A different quantization requires its own [matching codec](https://huggingface.co/collections/rusting-studio/specific-codecs-6b380a3299d3dc65db53730f).
 
 ## Trade some of the freed memory for faster decode
 
-For long replies on a GPU that only fits part of the model, try setting
+For long replies on a single GPU that only fits part of the model, try setting
 `STRATA_CODEC_EXPERTS=1` before starting the server. Use a fixed chunk size
 such as `--chunk 4096`. Look for the change in GPU expert slots in the log.
 
