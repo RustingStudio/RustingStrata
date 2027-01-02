@@ -214,7 +214,7 @@ fn heap_upload_keeps_host_bytes_when_the_model_exceeds_ram() {
     let mut d = Dev::default();
     d.parts.push(Part { index: 0, be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
         stage: empty(), bytes: 0, budget: 1 << 30, room: 1 << 30, device: 0, hits: 0, fills: 0,
-        scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
+        scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None, acct: PartAcct::default() });
     let heap: Vec<u8> = (0..4usize << 20).map(|i| (i % 251) as u8 + 1).collect();
     crate::weights::NO_FIT.set(true);
     let src = [0u8; 64];
@@ -230,7 +230,7 @@ fn a_second_model_of_the_file_shares_the_copy_of_a_repacked_matrix() {
     let mut d = Dev::default();
     d.parts.push(Part { index: 0, be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
         stage: empty(), bytes: 0, budget: 1 << 30, room: 1 << 30, device: 0, hits: 0, fills: 0,
-        scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
+        scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None, acct: PartAcct::default() });
     let (tensor, other) = ([0u8; 64], [0u8; 64]);
     let first: Vec<u8> = (0..4usize << 20).map(|i| (i % 251) as u8 + 1).collect();
     let id = d.upload_heap(&tensor, &first, GgmlType::F32, 1024, 1024, 1.0);
@@ -266,7 +266,7 @@ pub(in crate::deepseek) fn stub_gpus(gpus: usize, scratch: usize, free: usize, r
         gpu.asked.lock().unwrap().clear();
         (gpu.left.store(free, SeqCst), gpu.least.store(free, SeqCst));
         d.parts.push(Part { index, be, ts: vec![], x, y, stage, bytes: 0, budget: 0, room: 0, device: index, hits: 0, fills: 0,
-            scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None, acct: PartAcct::default() });
         seen.push(gpu);
     }
     let ids = resident.iter().map(|(g, m)| {
@@ -305,7 +305,7 @@ fn placed_lru_matches_scan() {
         }
         d.parts.push(Part { index: device, be, ts, x: empty(), y: empty(), stage: empty(), bytes: 1024,
             budget: 1024, room: 0, device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()),
-            free_ts: Default::default(), arena: vec![], dense: None });
+            free_ts: Default::default(), arena: vec![], dense: None, acct: PartAcct::default() });
     }
     let shape = |card| (card, GgmlType::F32 as u32, 1, 1);
     let mut rng = 9u32;
@@ -376,7 +376,7 @@ fn split_replay_restores_payloads_and_decode_uploads() {
             }
             let empty = || Buf::new(0, 0, ());
             d.parts.push(Part { index: device, be, ts, x: empty(), y: empty(), stage: empty(), bytes: 384, budget: 384, room: 0,
-                device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
+                device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None, acct: PartAcct::default() });
         }
         (d, mem, fail)
     };
@@ -507,7 +507,7 @@ fn grouped_gpu_cases_evict_and_need_the_visit_record() {
             let empty = || Buf::new(0, 0, ());
             d.parts.push(Part { index: device, be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(), stage: empty(),
                 bytes: 0, budget: EX * slots, room: 0, device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()),
-                free_ts: Default::default(), arena: vec![], dense: None });
+                free_ts: Default::default(), arena: vec![], dense: None, acct: PartAcct::default() });
         }
         for (il, l) in layers.iter().enumerate() { d.aff.insert(l[0].data.as_ptr() as usize, il); }
         for il in 0..2 { visit(&mut d, il, &ids(PRIME[il])); }
@@ -664,7 +664,7 @@ fn live_vram_skips_a_busy_or_closed_device() {
         let mut d = dev.lock().unwrap();
         d.parts.push(Part { index: 0, be: HipStub::new(), ts: vec![], x: empty(), y: empty(), stage: empty(),
             bytes: 0, budget: 0, room: 0, device: 0, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()),
-            free_ts: Default::default(), arena: vec![], dense: None });
+            free_ts: Default::default(), arena: vec![], dense: None, acct: PartAcct::default() });
         assert_eq!(sample_vram(&dev), None);
     }
     assert_eq!(sample_vram(&dev), Some((1 << 30, 2 << 30)));
@@ -678,7 +678,7 @@ fn snapshot_matches_hip_arena_capacity() {
         for device in 0..2 {
             d.parts.push(Part { index: device, be: HipStub::new(), ts: vec![], x: empty(), y: empty(), stage: empty(),
                 bytes: 0, budget, room: 0, device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()),
-                free_ts: Default::default(), arena: vec![], dense: None });
+                free_ts: Default::default(), arena: vec![], dense: None, acct: PartAcct::default() });
         }
         assert!(d.arena_on_part(0));
         assert!(d.parts[0].be.host_mailbox(1).is_err());
@@ -820,7 +820,7 @@ fn hip_arena_grouped_replay_restores_routed_payloads() {
                     index: device, be, ts: vec![], x: empty(), y: empty(), stage: empty(),
                     bytes: 0, budget: 5 * MIB, room: 0, device, hits: 0, fills: 0,
                     scr: Mutex::new(empty()), slots: Mutex::new(empty()),
-                    free_ts: Default::default(), arena: vec![], dense: None,
+                    free_ts: Default::default(), arena: vec![], dense: None, acct: PartAcct::default(),
                 });
             }
             // Populate the pool through real routed lookups, checking mid-fill (false-full guard) and post-fill
@@ -976,7 +976,7 @@ fn snapshot_reclaims_freed_bytes_and_checks_all_gates() {
     let part = |device: usize, bytes: usize, budget: usize| Part {
         index: device, be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
         stage: empty(), bytes, budget, room: 0, device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()),
-        free_ts: Default::default(), arena: vec![], dense: None,
+        free_ts: Default::default(), arena: vec![], dense: None, acct: PartAcct::default(),
     };
     // Single GPU always returns SingleCard (groups without split replay), even with free capacity.
     let mut one = Dev::default();
@@ -1126,7 +1126,7 @@ fn portions_dev(portion: usize, spare: usize, data: &[Vec<u8>]) -> (Dev, CardMem
 fn test_part(be: Box<dyn Backend>, budget: usize) -> Part {
     let empty = || Buf::new(0, 0, ());
     Part { index: 0, be, ts: vec![], x: empty(), y: empty(), stage: empty(), bytes: 0, budget, room: 0,
-        device: 0, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None }
+        device: 0, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None, acct: PartAcct::default() }
 }
 /// The expert matrices of `data` that are resident, by index, each checked: its slot lies in the arena, apart
 /// from every other and from `rows`, and holds the matrix's bytes.
@@ -1563,6 +1563,428 @@ fn uploaded_f16_batch_projects_the_first_column() -> anyhow::Result<()> {
     Ok(())
 }
 
+
+struct AcctStub {
+    name: &'static str,
+    uma: bool,
+    f16_native: bool,
+    free: usize,
+    total: usize,
+    next: std::sync::atomic::AtomicU64,
+    fail_alloc: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fail_htod: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fail_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl AcctStub {
+    fn new(name: &'static str, uma: bool, f16_native: bool, free: usize, total: usize) -> Self {
+        Self {
+            name,
+            uma,
+            f16_native,
+            free,
+            total,
+            next: std::sync::atomic::AtomicU64::new(0x1_0000_0000),
+            fail_alloc: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_htod: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_sync: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+}
+
+impl Backend for AcctStub {
+    fn name(&self) -> &'static str { self.name }
+    fn device(&self) -> String { format!("{} acct stub", self.name) }
+    fn is_uma(&self) -> bool { self.uma }
+    fn weight_storage_type(&self, ty: GgmlType, usage: crate::backend::WeightUse) -> GgmlType {
+        if self.f16_native && ty == GgmlType::F16 && matches!(usage, crate::backend::WeightUse::Matrix | crate::backend::WeightUse::Embedding) {
+            GgmlType::F16
+        } else {
+            crate::backend::upload_type(ty)
+        }
+    }
+    fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
+        anyhow::ensure!(!self.fail_alloc.load(std::sync::atomic::Ordering::Relaxed), "injected alloc failure");
+        let n = bytes.max(1);
+        let at = self.next.fetch_add(n.next_multiple_of(2 << 20) as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(Buf::new(at, n, ()))
+    }
+    fn htod(&self, _src: &[u8], _dst: &Buf, _off: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.fail_htod.load(std::sync::atomic::Ordering::Relaxed), "injected htod failure");
+        Ok(())
+    }
+    fn dtoh(&self, _src: &Buf, _off: usize, _dst: &mut [u8]) -> anyhow::Result<()> { Ok(()) }
+    fn dtod(&self, _a: &Buf, _b: usize, _c: &Buf, _d: usize, _e: usize) -> anyhow::Result<()> { Ok(()) }
+    fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }
+    fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok((self.free, self.total)) }
+    fn sync(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.fail_sync.load(std::sync::atomic::Ordering::Relaxed), "injected sync failure");
+        Ok(())
+    }
+    fn host_mailbox(&self, _words: usize) -> anyhow::Result<(Buf, *mut u32)> {
+        anyhow::bail!("host_mailbox unsupported in AcctStub")
+    }
+    fn kv_words(&self, n: usize, hd: usize) -> usize { n * hd }
+    fn kv_rows(&self) -> bool { true }
+    fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
+    fn graph(&self, _k: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+    fn gemm(&self, _ty: GgmlType, _r: usize, _c: usize, _t: u64, _nt: usize, _x: u64, _xs: usize, _nx: usize, _xr: u64, _y: u64, _ys: usize, _a: i32) -> anyhow::Result<()> { Ok(()) }
+    fn gemm_dense(&self, _w: &crate::backend::GpuTensor, _n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _a: i32) -> anyhow::Result<()> { Ok(()) }
+    fn gemv(&self, _w: &crate::backend::GpuTensor, _x: u64, _y: u64) -> anyhow::Result<()> { Ok(()) }
+    fn gemvn(&self, _w: &crate::backend::GpuTensor, _x: u64, _xs: usize, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
+    fn gemvq(&self, _w: &crate::backend::GpuTensor, _x: u64, _xs: usize, _xq: u64, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
+    fn moe_gemv(&self, _ty: GgmlType, _r: usize, _c: usize, _w: u64, _s: usize, _ids: u64, _k: usize, _x: u64, _xs: usize, _xg: usize, _y: u64, _pair: Option<(i64, i64)>, _xq: u64) -> anyhow::Result<()> { Ok(()) }
+    fn dequant(&self, _w: &crate::backend::GpuTensor, _r: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
+    fn quant_xq(&self, _x: u64, _xs: usize, _n: usize, _nt: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
+    fn rms_norm(&self, _x: u64, _xs: usize, _w: u64, _o: u64, _os: usize, _n: usize, _r: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+    fn rms_norm_q(&self, _x: u64, _xs: usize, _w: u64, _o: u64, _os: usize, _n: usize, _r: usize, _e: f32, _xq: u64, _res: u64) -> anyhow::Result<()> { Ok(()) }
+    fn argmax_rows(&self, _x: u64, _n: usize, _r: usize, _o: u64) -> anyhow::Result<()> { Ok(()) }
+    fn l2_norm(&self, _x: u64, _n: usize, _p: usize, _s: usize, _r: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+    fn rope_pairs(&self, _x: u64, _s: usize, _h: usize, _p: usize, _nr: usize, _st: u64, _b: f32, _lo: usize, _hi: usize) -> anyhow::Result<()> { Ok(()) }
+    fn rms_norm_rope_kv(&self, _x: u64, _xs: usize, _w: u64, _o: u64, _n: usize, _r: usize, _e: f32, _p: usize, _nr: usize, _st: u64, _b: f32, _v: u64, _kc: u64, _vc: u64) -> anyhow::Result<()> { Ok(()) }
+    fn add(&self, _x: u64, _y: u64, _n: usize) -> anyhow::Result<()> { Ok(()) }
+    fn swiglu(&self, _g: u64, _u: u64, _n: usize) -> anyhow::Result<()> { Ok(()) }
+    fn ssm_gates(&self, _b: u64, _g: u64, _d: u64, _a: u64, _n: usize, _nv: usize) -> anyhow::Result<()> { Ok(()) }
+    fn conv_silu(&self, _q: u64, _s: u64, _w: u64, _y: u64, _ch: usize, _kw: usize, _nn: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+    fn deltanet(&self, y: u64, s: u64, b: u64, g: u64, d: u64, a: u64, o: u64, nk: usize, nv: usize, i: bool, dk: usize, dv: usize, sc: f32, t: usize, ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
+        let _ = (y, s, b, g, d, a, o, nk, nv, i, dk, dv, sc, t, ych, snap, nsnap);
+        Ok(())
+    }
+    fn conv_seq(&self, _q: u64, _s: u64, _w: u64, _y: u64, _c: usize, _k: usize, _t: usize, _snap: u64, _ns: usize) -> anyhow::Result<()> { Ok(()) }
+    fn dflash2_conv(&self, _x: u64, _dw: u64, _b: u64, _o: u64, _h: usize, _gs: usize, _k: usize, _t: usize, _p: usize) -> anyhow::Result<()> { Ok(()) }
+    fn attn_prefill_m(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _o: u64, _st: u64, _t: usize, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _qm: u64, _mw: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { Ok(()) }
+    fn moe_combine_seq(&self, _x: u64, _ye: u64, _wt: u64, _inv: u64, _k: usize, _sh: u64, _sg: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
+    fn norm_gate(&self, _o: u64, _w: u64, _z: u64, _n: usize, _h: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+    fn kv_store(&self, _k: u64, _v: u64, _kc: u64, _vc: u64, _n: usize, _t: usize, _st: u64, _hd: usize) -> anyhow::Result<()> { Ok(()) }
+    fn attn_decode_gq(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _o: u64, _p: u64, _st: u64, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _gq: i32, _nt: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { Ok(()) }
+    fn router_topk(&self, _p: u64, _n: usize, _k: usize, _es: f32, _ids: u64, _wt: u64, _t: usize, _sig: bool) -> anyhow::Result<()> { Ok(()) }
+    fn moe_route(&self, _p: u64, _n: usize, _k: usize, _es: f32, _tbl: u64, _ids: u64, _wt: u64, _sl: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _ho: usize, _st: u64, _t: usize, _pid: u64, _sig: bool, _hid: u64, _hmin: i32) -> anyhow::Result<()> { Ok(()) }
+    fn moe_combine(&self, _x: u64, _ye: u64, _w: u64, _k: usize, _sh: u64, _sg: u64, _mb: u64, _yo: usize, _st: u64, _sl: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
+}
+
+fn acct_part(index: usize, be: Box<dyn Backend>, budget: usize, room: usize) -> Part {
+    let (free, total) = be.mem_info().unwrap_or((0, 0));
+    let mut acct = PartAcct::new(total, free, 0, be.is_uma(), crate::gpu_arena::StorageStrategy::Contiguous);
+    let x = be.alloc(4096).unwrap();
+    let y = be.alloc(8192).unwrap();
+    let stage = be.alloc(16384).unwrap();
+    acct.record_fixed_scratch(x.len(), y.len(), be.name());
+    acct.record_fixed_staging(stage.len(), be.name());
+    Part {
+        index, be, ts: vec![], x, y, stage, bytes: 0, budget, room, device: index, hits: 0, fills: 0,
+        scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())),
+        free_ts: Default::default(), arena: vec![], dense: None, acct,
+    }
+}
+
+#[test]
+fn arena_acct_f16_expansion_and_hip_rounding() {
+    const MIB: usize = 1 << 20;
+    // 1000-byte F16 matrix (25 x 20 x 2 B) expands to 2000-byte F32 on CUDA/Vulkan/HIP.
+    let f16_data = vec![0u8; 1000];
+    let f32_small = vec![0u8; 1000];
+
+    for (name, expect_f16, expect_f32, f16_native) in [
+        ("vulkan", 2048usize, 1024usize, false),
+        ("cuda", 2048usize, 1024usize, false),
+        ("hip", 2 * MIB, 2 * MIB, false),
+        ("metal", 1024usize, 1024usize, true),
+    ] {
+        let mut d = Dev { arena_override: Some(false), ..Dev::default() };
+        d.parts.push(acct_part(0, Box::new(AcctStub::new(name, name == "metal", f16_native, 1 << 30, 2 << 30)), 512 * MIB, 512 * MIB));
+        let id1 = d.upload(&f16_data, GgmlType::F16, 25, 20, 1.0).unwrap();
+        let snap1 = d.ledger_snapshots()[0].clone();
+        assert_eq!(d.parts[0].bytes, 1000, "{name}: legacy Part.bytes stays logical data.len()");
+        assert_eq!(snap1.budget.resident_dense_bytes, expect_f16, "{name}: F16 upload charge");
+        assert_eq!(d.tensor(id1).buf().len(), if f16_native { 1000 } else { 2000 });
+        assert_eq!(snap1.external_pressure_bytes, 0, "{name}: observational ledger never computes pressure");
+        assert_eq!(snap1.host_pinned_bytes, 0);
+        assert_eq!(snap1.host_mapped_bytes, 0);
+
+        let _id2 = d.upload(&f32_small, GgmlType::F32, 25, 10, 1.0).unwrap();
+        let snap2 = d.ledger_snapshots()[0].clone();
+        assert_eq!(d.parts[0].bytes, 2000);
+        assert_eq!(snap2.budget.resident_dense_bytes, expect_f16 + expect_f32, "{name}: F16 + F32 upload charge");
+    }
+}
+
+#[test]
+fn arena_acct_shared_chunk_views_and_dedup() {
+    const MIB: usize = 1 << 20;
+    let mut d = Dev { arena_override: Some(true), ..Dev::default() };
+    d.parts.push(acct_part(0, Box::new(AcctStub::new("hip", false, false, 1 << 30, 2 << 30)), 256 * MIB, 256 * MIB));
+
+    // Three dense tensors sharing one HIP 64 MiB chunk: chunk counted once, slices are views.
+    let m1 = vec![1u8; 3 * MIB];
+    let m2 = vec![2u8; 5 * MIB];
+    let m3 = vec![3u8; 2 * MIB];
+    let id1 = d.upload(&m1, GgmlType::F32, 1, 3 * MIB / 4, 1.0).unwrap();
+    let id2 = d.upload(&m2, GgmlType::F32, 1, 5 * MIB / 4, 1.0).unwrap();
+    let id3 = d.upload(&m3, GgmlType::F32, 1, 2 * MIB / 4, 1.0).unwrap();
+    let chunk_key = d.parts[0].dense.as_ref().unwrap().0.owner_key();
+    for id in [id1, id2, id3] {
+        let b = d.tensor(id).buf();
+        assert!(b.is_view(), "dense chunk slice must be a Buf::view");
+        assert_eq!(b.owner_key(), chunk_key, "dense slice must share chunk owner_key");
+    }
+    assert_eq!(d.parts[0].bytes, CHUNK);
+    assert_eq!(d.ledger_snapshots()[0].budget.resident_dense_bytes, CHUNK);
+
+    // Repeated upload of m1 deduplicates via Dev.uploaded without extra charge.
+    assert_eq!(d.upload(&m1, GgmlType::F32, 1, 3 * MIB / 4, 1.0), Some(id1));
+    assert_eq!(d.parts[0].bytes, CHUNK);
+    assert_eq!(d.ledger_snapshots()[0].budget.resident_dense_bytes, CHUNK);
+
+    // Expert tensors sharing one HIP 64 MiB chunk count the chunk once.
+    let e1 = vec![4u8; 4 * MIB];
+    let e2 = vec![5u8; 4 * MIB];
+    let eid1 = d.upload_expert(0, &e1, GgmlType::F32, 1, 4 * MIB / 4, 1.0).unwrap();
+    let eid2 = d.upload_expert(0, &e2, GgmlType::F32, 1, 4 * MIB / 4, 1.0).unwrap();
+    let arena_key = d.parts[0].arena[0].0.owner_key();
+    for id in [eid1, eid2] {
+        let b = d.tensor(id).buf();
+        assert!(b.is_view());
+        assert_eq!(b.owner_key(), arena_key);
+    }
+    assert_eq!(d.parts[0].bytes, 2 * CHUNK);
+    assert_eq!(d.ledger_snapshots()[0].budget.resident_dense_bytes, 2 * CHUNK);
+
+    // Static slab dedup via cache_key charges once.
+    let slab_data = vec![6u8; 1024];
+    let s1 = d.alloc_slab_on(0, &slab_data, Some((0x1234, 1024)), 0, 0).unwrap();
+    let s2 = d.alloc_slab_on(0, &slab_data, Some((0x1234, 1024)), 0, 0).unwrap();
+    assert_eq!(s1.addr(), s2.addr());
+    assert_eq!(d.ledger_snapshots()[0].budget.resident_dense_bytes, 2 * CHUNK + 2 * MIB);
+    drop(s1);
+    assert_eq!(d.ledger_snapshots()[0].budget.resident_dense_bytes, 2 * CHUNK + 2 * MIB);
+    drop(s2);
+    assert_eq!(d.ledger_snapshots()[0].budget.resident_dense_bytes, 2 * CHUNK);
+
+    // OwnedAllocTracker direct remove: rejects views, removes exact charged bytes.
+    let mut tracker = crate::gpu_arena::weights::OwnedAllocTracker::default();
+    let owned = Buf::new(0x5000, 4096, ());
+    let view = owned.view(128, 512).unwrap();
+    assert!(tracker.record(&owned, 8192));
+    assert!(!tracker.record(&owned.clone(), 8192));
+    assert!(!tracker.record(&view, 512));
+    assert_eq!(tracker.remove(&view), None);
+    assert_eq!(tracker.bytes(), 8192);
+    assert_eq!(tracker.remove(&owned), Some(8192));
+    assert_eq!(tracker.bytes(), 0);
+}
+
+#[test]
+fn arena_acct_failure_no_phantom_charge_and_confirmed_release() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const MIB: usize = 1 << 20;
+    let stub = AcctStub::new("hip", false, false, 1 << 30, 2 << 30);
+    let (fail_alloc, fail_htod, fail_sync) = (stub.fail_alloc.clone(), stub.fail_htod.clone(), stub.fail_sync.clone());
+    let mut d = Dev { arena_override: Some(true), ..Dev::default() };
+    d.parts.push(acct_part(0, Box::new(stub), 256 * MIB, 256 * MIB));
+    let base_scratch = d.ledger_snapshots()[0].budget.prefill_scratch_bytes;
+    let base_stage = d.ledger_snapshots()[0].budget.staging_bytes;
+    assert_eq!((base_scratch, base_stage), (4 * MIB, 2 * MIB)); // 4096+8192 and 16384 rounded to 2 MiB on HIP
+
+    // Failed upload_to (alloc error and htod error): zero phantom charge.
+    let big = vec![0u8; 20 * MIB];
+    fail_alloc.store(true, Relaxed);
+    assert!(d.upload(&big, GgmlType::F32, 1, 20 * MIB / 4, 1.0).is_none());
+    assert_eq!(d.ledger_snapshots()[0].budget.resident_dense_bytes, 0);
+    fail_alloc.store(false, Relaxed);
+    fail_htod.store(true, Relaxed);
+    assert!(d.upload(&big, GgmlType::F32, 1, 20 * MIB / 4, 1.0).is_none());
+    assert_eq!(d.ledger_snapshots()[0].budget.resident_dense_bytes, 0);
+    assert!(d.alloc_slab_on(0, &big[..4096], None, 0, 0).is_none());
+    assert_eq!(d.ledger_snapshots()[0].budget.resident_dense_bytes, 0);
+    fail_htod.store(false, Relaxed);
+
+    // Failed sections() resize: zero phantom scratch charge.
+    fail_alloc.store(true, Relaxed);
+    assert!(sections(&d.parts[0], &[8 * MIB]).is_none());
+    assert_eq!(d.ledger_snapshots()[0].budget.prefill_scratch_bytes, base_scratch);
+    fail_alloc.store(false, Relaxed);
+    assert!(sections(&d.parts[0], &[8 * MIB]).is_some());
+    assert_eq!(d.ledger_snapshots()[0].budget.prefill_scratch_bytes, base_scratch + 8 * MIB);
+    d.finish_nemo_chunk();
+    assert_eq!(d.ledger_snapshots()[0].budget.prefill_scratch_bytes, base_scratch);
+
+    // Expert release: arena chunk removed only when sync() confirms.
+    let e_arena = vec![1u8; 4 * MIB];
+    let id_arena = d.upload_expert(0, &e_arena, GgmlType::F32, 1, 4 * MIB / 4, 1.0).unwrap();
+    d.ex.insert(e_arena.as_ptr() as usize, 0);
+    d.exs.push((id_arena, e_arena.as_ptr() as usize, 1, 1.0));
+    assert_eq!(d.ledger_snapshots()[0].budget.resident_dense_bytes, CHUNK);
+
+    fail_sync.store(true, Relaxed);
+    assert_eq!(d.release(0, usize::MAX), 0);
+    assert_eq!(d.ledger_snapshots()[0].budget.resident_dense_bytes, CHUNK);
+    fail_sync.store(false, Relaxed);
+    assert!(d.release(0, usize::MAX) > 0);
+    assert_eq!(d.ledger_snapshots()[0].budget.resident_dense_bytes, 0);
+
+    // Standalone (non-arena) expert release removes its rounded charge only after confirmed sync().
+    let s_stub = AcctStub::new("hip", false, false, 1 << 30, 2 << 30);
+    let s_fail_sync = s_stub.fail_sync.clone();
+    let mut ds = Dev { arena_override: Some(false), ..Dev::default() };
+    ds.parts.push(acct_part(0, Box::new(s_stub), 64 * MIB, 64 * MIB));
+    let e_plain = vec![2u8; 1024]; // F32 standalone: 1024 B logical -> 2 MiB rounded on HIP
+    let id_plain = ds.upload_expert(0, &e_plain, GgmlType::F32, 16, 16, 1.0).unwrap();
+    ds.ex.insert(e_plain.as_ptr() as usize, 0);
+    ds.exs.push((id_plain, e_plain.as_ptr() as usize, 1, 1.0));
+    assert_eq!(ds.ledger_snapshots()[0].budget.resident_dense_bytes, 2 * MIB);
+    s_fail_sync.store(true, Relaxed);
+    assert_eq!(ds.release(0, usize::MAX), 0);
+    assert_eq!(ds.ledger_snapshots()[0].budget.resident_dense_bytes, 2 * MIB);
+    s_fail_sync.store(false, Relaxed);
+    assert_eq!(ds.release(0, usize::MAX), 1024);
+    assert_eq!(ds.ledger_snapshots()[0].budget.resident_dense_bytes, 0);
+
+    // Streaming slots release only clears staging charge after confirmed sync().
+    *d.parts[0].slots.lock().unwrap() = d.parts[0].be.alloc(3 * SLOT).unwrap();
+    d.parts[0].acct.record_slots(3 * SLOT, d.parts[0].be.name());
+    assert_eq!(d.ledger_snapshots()[0].budget.staging_bytes, base_stage + 3 * SLOT);
+    fail_sync.store(true, Relaxed);
+    d.free_stream_slots();
+    assert_eq!(d.ledger_snapshots()[0].budget.staging_bytes, base_stage + 3 * SLOT);
+    fail_sync.store(false, Relaxed);
+    d.free_stream_slots();
+    assert_eq!(d.ledger_snapshots()[0].budget.staging_bytes, base_stage);
+}
+
+#[test]
+fn arena_acct_multi_device_shared_target_drafter_and_uma() {
+    const MIB: usize = 1 << 20;
+    let mut d = Dev { arena_override: Some(false), ..Dev::default() };
+    d.parts.push(acct_part(0, Box::new(AcctStub::new("vulkan", false, false, 8 << 30, 8 << 30)), 16 * MIB, 16 * MIB));
+    d.parts.push(acct_part(1, Box::new(AcctStub::new("vulkan", true, false, 4 << 30, 16 << 30)), 64 * MIB, 64 * MIB));
+
+    // Target weights + shared output head + drafter weights on part 0 share one ledger.
+    let target_w = vec![0u8; 4 * MIB];
+    let shared_head = vec![1u8; 4 * MIB];
+    let drafter_w = vec![2u8; 2 * MIB];
+    let id_t = d.upload(&target_w, GgmlType::F32, 1, 4 * MIB / 4, 1.0).unwrap();
+    let id_h1 = d.upload(&shared_head, GgmlType::F32, 1, 4 * MIB / 4, 1.0).unwrap();
+    let id_h2 = d.upload(&shared_head, GgmlType::F32, 1, 4 * MIB / 4, 1.0).unwrap();
+    let id_d = d.upload(&drafter_w, GgmlType::F32, 1, 2 * MIB / 4, 1.0).unwrap();
+    assert_eq!(id_h1, id_h2);
+    for id in [id_t, id_h1, id_d] { assert_eq!(gpu_of(id), 0); }
+
+    // Overflow spills to part 1 (UMA) without mixing part 0 and part 1 ledgers.
+    let spill = vec![3u8; 8 * MIB];
+    let id_s = d.upload(&spill, GgmlType::F32, 1, 8 * MIB / 4, 1.0).unwrap();
+    assert_eq!(gpu_of(id_s), 1);
+
+    let slab1 = d.alloc_slab_on(1, &vec![4u8; 4096], None, 0, 0).unwrap();
+    let snaps = d.ledger_snapshots();
+    assert_eq!(snaps.len(), 2);
+    assert!(!snaps[0].uma && snaps[1].uma);
+    assert_eq!(snaps[0].budget.resident_dense_bytes, 10 * MIB);
+    assert_eq!(snaps[1].budget.resident_dense_bytes, 8 * MIB + 4096);
+    assert_eq!(snaps[0].external_pressure_bytes, 0);
+    assert_eq!(snaps[1].external_pressure_bytes, 0);
+    assert_eq!((snaps[1].host_pinned_bytes, snaps[1].host_mapped_bytes), (0, 0));
+    drop(slab1);
+    assert_eq!(d.ledger_snapshots()[1].budget.resident_dense_bytes, 8 * MIB);
+}
+
+#[test]
+fn arena_acct_lent_restore_and_multi_gpu_load_on() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const MIB: usize = 1 << 20;
+
+    // 1. Lent-slot lifecycle on standalone (non-tier) Dev: lend -> lent_free -> restore,
+    //    lend -> restore without lent_free (both success and htod failure), and forget_lent.
+    let stub = AcctStub::new("hip", false, false, 1 << 30, 2 << 30);
+    let fail_htod = stub.fail_htod.clone();
+    let mut d = Dev { arena_override: Some(false), ..Dev::default() };
+    d.parts.push(acct_part(0, Box::new(stub), 64 * MIB, 64 * MIB));
+    let ex_a = vec![1u8; 4096];
+    let id_a = d.upload_expert(0, &ex_a, GgmlType::F32, 1, 1024, 1.0).unwrap();
+    d.ex.insert(ex_a.as_ptr() as usize, 0);
+    d.exs.push((id_a, ex_a.as_ptr() as usize, 1, 1.0));
+    assert_eq!(d.parts[0].bytes, 4096);
+    assert_eq!(d.ledger_snapshots()[0].budget.resident_dense_bytes, 2 * MIB);
+
+    // lend keeps the Buf alive in `self.lent` (still charged); lent_free drops it (charge -> 0).
+    let lent = d.lend(&[ex_a.as_slice()]);
+    assert_eq!(lent.len(), 1);
+    assert_eq!(d.parts[0].bytes, 0);
+    assert_eq!(d.ledger_snapshots()[0].budget.resident_dense_bytes, 2 * MIB);
+    d.lent_free();
+    assert_eq!(d.ledger_snapshots()[0].budget.resident_dense_bytes, 0);
+
+    // restore re-allocates and records the new standalone Buf once.
+    let restored = unsafe { d.restore(&[]) };
+    assert_eq!(restored, 4096);
+    assert_eq!(d.parts[0].bytes, 4096);
+    assert_eq!(d.ledger_snapshots()[0].budget.resident_dense_bytes, 2 * MIB);
+
+    // lend -> restore without lent_free, when htod fails: old Buf drops, new Buf drops, zero phantom charge.
+    assert_eq!(d.lend(&[ex_a.as_slice()]).len(), 1);
+    fail_htod.store(true, Relaxed);
+    assert_eq!(unsafe { d.restore(&[]) }, 0);
+    assert_eq!(d.parts[0].bytes, 0);
+    assert_eq!(d.ledger_snapshots()[0].budget.resident_dense_bytes, 0);
+    fail_htod.store(false, Relaxed);
+
+    // lend -> forget_lent drops owned Buf and removes its charge.
+    let ex_b = vec![2u8; 4096];
+    let id_b = d.upload_expert(0, &ex_b, GgmlType::F32, 1, 1024, 1.0).unwrap();
+    d.ex.insert(ex_b.as_ptr() as usize, 0);
+    d.exs.push((id_b, ex_b.as_ptr() as usize, 2, 1.0));
+    assert_eq!(d.ledger_snapshots()[0].budget.resident_dense_bytes, 2 * MIB);
+    assert_eq!(d.lend(&[ex_b.as_slice()]).len(), 1);
+    d.forget_lent();
+    assert_eq!(d.ledger_snapshots()[0].budget.resident_dense_bytes, 0);
+
+    // 2. Multi-GPU #723 helpers: pick_group, upload_on_cached deduplication, reserve_scratch_on.
+    let mut mg = Dev { arena_override: Some(false), ..Dev::default() };
+    mg.parts.push(acct_part(0, Box::new(AcctStub::new("cuda", false, false, 8 << 30, 8 << 30)), 16 * MIB, 8 * MIB));
+    mg.parts.push(acct_part(1, Box::new(AcctStub::new("cuda", false, false, 8 << 30, 8 << 30)), 16 * MIB, 16 * MIB));
+    let w0 = vec![3u8; 4 * MIB];
+    let w1_f16 = vec![4u8; 2 * MIB]; // expands to 4 MiB F32 on CUDA
+    assert_eq!(mg.part_count(), 2);
+    assert_eq!(mg.pick_group(4 * MIB), 0);
+    let id0a = mg.upload_on_cached(0, &w0, GgmlType::F32, 1, MIB, 1.0).unwrap();
+    let id0b = mg.upload_on_cached(0, &w0, GgmlType::F32, 1, MIB, 1.0).unwrap();
+    assert_eq!(id0a, id0b);
+    assert_eq!(mg.pick_group(6 * MIB), 1); // 4 MiB + 6 MiB > 8 MiB room on part 0
+    let id1 = mg.upload_on_cached(1, &w1_f16, GgmlType::F16, 1, MIB, 1.0).unwrap();
+    assert_eq!((gpu_of(id0a), gpu_of(id1)), (0, 1));
+    let base_scr1 = mg.ledger_snapshots()[1].budget.prefill_scratch_bytes;
+    mg.reserve_scratch_on(1, 3 * MIB);
+    let snaps = mg.ledger_snapshots();
+    assert_eq!(snaps[0].budget.resident_dense_bytes, 4 * MIB);
+    assert_eq!(snaps[1].budget.resident_dense_bytes, 4 * MIB); // expanded F16 -> F32
+    assert_eq!(snaps[1].budget.prefill_scratch_bytes, base_scr1 + 3 * MIB);
+    assert_eq!((mg.parts[0].bytes, mg.parts[1].bytes), (4 * MIB, 2 * MIB));
+}
+
+#[test]
+fn arena_acct_preserves_placement_decisions() {
+    const MIB: usize = 1 << 20;
+    // HIP: small non-F16 tensors pack into dense chunk; F16 and > DENSE_MAX fall back to upload_to;
+    // Part.budget, Part.bytes, pick() and tensor IDs remain unchanged.
+    let mut d = Dev { arena_override: Some(true), ..Dev::default() };
+    d.parts.push(acct_part(0, Box::new(AcctStub::new("hip", false, false, 1 << 30, 2 << 30)), 64 * MIB, 64 * MIB));
+    let small = vec![0u8; 4 * MIB];
+    let f16 = vec![1u8; 2 * MIB];
+    let huge = vec![2u8; DENSE_MAX + 4096];
+    let id_small = d.upload(&small, GgmlType::F32, 1, 4 * MIB / 4, 1.0).unwrap();
+    let id_f16 = d.upload(&f16, GgmlType::F16, 1, 2 * MIB / 2, 1.0).unwrap();
+    let id_huge = d.upload(&huge, GgmlType::F32, 1, (DENSE_MAX + 4096) / 4, 1.0).unwrap();
+    assert_eq!((id_small, id_f16, id_huge), (0, 1, 2));
+    assert!(d.tensor(id_small).buf().is_view());
+    assert!(!d.tensor(id_f16).buf().is_view());
+    assert!(!d.tensor(id_huge).buf().is_view());
+    // Legacy Part.bytes still counts CHUNK + raw f16.len() + huge.len() (unchanged policy),
+    // even though budget (64 MiB) is already full before f16 and huge uploaded via upload_to.
+    assert_eq!(d.parts[0].bytes, CHUNK + f16.len() + huge.len());
+    assert_eq!(d.parts[0].budget, 64 * MIB);
+    // Observational ledger reports exact expanded + HIP-rounded owned allocation bytes:
+    // CHUNK (64 MiB) + 4 MiB (F16->F32) + 18 MiB (16 MiB + 4 KiB rounded up to 2 MiB).
+    assert_eq!(d.ledger_snapshots()[0].budget.resident_dense_bytes, CHUNK + 4 * MIB + 18 * MIB);
+}
 #[test]
 fn release_subtracts_exact_recorded_f16_charge_and_handles_mixed_and_arena() {
     const MIB: usize = 1 << 20;
@@ -1573,7 +1995,7 @@ fn release_subtracts_exact_recorded_f16_charge_and_handles_mixed_and_arena() {
             index: 0, be: HipStub::new(), ts: vec![], x: empty(), y: empty(), stage: empty(),
             bytes: 0, budget, room: 0, device: 0, hits: 0, fills: 0,
             scr: Mutex::new(empty()), slots: Mutex::new(empty()),
-            free_ts: Default::default(), arena: vec![], dense: None,
+            free_ts: Default::default(), arena: vec![], dense: None, acct: PartAcct::default(),
         });
         d
     };

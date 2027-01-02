@@ -488,7 +488,7 @@ mod tests {
             d.parts.push(Part {
                 index: 0, be, ts, x: empty(), y: empty(), stage: empty(),
                 bytes: n * 16, budget: n * 16, room: 0, device: 0, hits: 0, fills: 0,
-                scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None,
+                scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None, acct: PartAcct::default(),
             });
             (d, mem, ctl)
         };
@@ -571,7 +571,7 @@ mod tests {
             d.parts.push(Part {
                 index: g, be, ts, x: empty(), y: empty(), stage: empty(),
                 bytes: 32, budget: 32, room: 0, device: g, hits: 0, fills: 0,
-                scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None,
+                scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None, acct: PartAcct::default(),
             });
             ctls.push(ctl);
         }
@@ -629,7 +629,7 @@ mod tests {
             d.parts.push(Part {
                 index: 0, be, ts, x: empty(), y: empty(), stage: empty(),
                 bytes: 2 * SLOT_BYTES, budget: 2 * SLOT_BYTES, room: 0, device: 0, hits: 0, fills: 0,
-                scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None,
+                scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None, acct: PartAcct::default(),
             });
 
             // Evict oldest slot (slot 0, holding matrix 0) with matrix 2, injecting failure under `mode`.
@@ -701,7 +701,7 @@ mod tests {
                 d.parts.push(Part {
                     index: device, be, ts, x: empty(), y: empty(), stage: empty(),
                     bytes: 96 * SLOT_BYTES, budget: 96 * SLOT_BYTES, room: 0, device, hits: 0, fills: 0,
-                    scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None,
+                    scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None, acct: PartAcct::default(),
                 });
             }
             (d, mem, moved)
@@ -780,7 +780,7 @@ mod tests {
         d.parts.push(Part {
             index: 0, be, ts, x: empty(), y: empty(), stage: empty(),
             bytes: N * SLOT_BYTES, budget: N * SLOT_BYTES, room: 0, device: 0, hits: 0, fills: 0,
-            scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None,
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None, acct: PartAcct::default(),
         });
 
         let held = Held::of(&d);

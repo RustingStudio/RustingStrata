@@ -473,7 +473,7 @@ mod tests {
         let empty = || Buf::new(0, 0, ());
         Part { index, be, ts: vec![], x: empty(), y: empty(), stage: empty(), bytes: 0, budget: 0, room: 0, device: 0, hits: 0,
             fills: 0, scr: std::sync::Mutex::new(empty()), slots: std::sync::Mutex::new(empty()), free_ts: Default::default(),
-            arena: vec![], dense: None }
+            arena: vec![], dense: None, acct: PartAcct::default() }
     }
 
     /// Three GPUs whose buffers keep what is copied in and out (`mem_stub`), their memory, their controls (GPU 0
