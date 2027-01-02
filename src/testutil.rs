@@ -5,19 +5,22 @@ use std::path::Path;
 
 /// Write a tiny dense qwen3 (1 block, 64 wide, 1 head, vocab 8) to `path`: the smallest model that loads through
 /// `Model::load` and runs on a GPU backend. `seed_off` varies the weights, so two such files differ.
-pub(crate) fn make_qwen3(path: &Path, seed_off: usize) { qwen3_file(path, seed_off, None) }
+pub(crate) fn make_qwen3(path: &Path, seed_off: usize) { qwen3_file(path, 1, seed_off, None) }
+
+/// `make_qwen3` with `layers` dense transformer blocks.
+pub(crate) fn make_qwen3_layers(path: &Path, layers: usize, seed_off: usize) { qwen3_file(path, layers, seed_off, None) }
 
 /// `make_qwen3` with an all-zero Q8_0 `per_layer_token_embd.weight` of `rows` rows of 32 values: 34 bytes a row, so
 /// rows straddle 4096-byte pages. The file has no `ple` metadata; a test sets `Model::ple` itself.
-pub(crate) fn make_qwen3_ple_table(path: &Path, rows: u64) { qwen3_file(path, 0, Some(rows)) }
+pub(crate) fn make_qwen3_ple_table(path: &Path, rows: u64) { qwen3_file(path, 1, 0, Some(rows)) }
 
-fn qwen3_file(path: &Path, seed_off: usize, ple_rows: Option<u64>) {
+fn qwen3_file(path: &Path, layers: usize, seed_off: usize, ple_rows: Option<u64>) {
     let mut kvs = Vec::new();
     let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
     let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
     let s = |b: &mut Vec<u8>, k: &str, v: &str| { let mut p = Vec::new(); w_s(&mut p, v); w_kv(b, k, 8, &p); };
     s(&mut kvs, "general.architecture", "qwen3");
-    w_kv(&mut kvs, "qwen3.block_count", 4, &1u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen3.block_count", 4, &(layers as u32).to_le_bytes());
     w_kv(&mut kvs, "qwen3.embedding_length", 4, &64u32.to_le_bytes());
     w_kv(&mut kvs, "qwen3.feed_forward_length", 4, &64u32.to_le_bytes());
     w_kv(&mut kvs, "qwen3.attention.head_count", 4, &1u32.to_le_bytes());
@@ -45,17 +48,19 @@ fn qwen3_file(path: &Path, seed_off: usize, ple_rows: Option<u64>) {
     add_t("token_embd.weight", &[64, 8], 0.02);
     add_t("output_norm.weight", &[64], 0.0);
     add_t("output.weight", &[64, 8], 0.02);
-    add_t("blk.0.attn_norm.weight", &[64], 0.0);
-    add_t("blk.0.ffn_norm.weight", &[64], 0.0);
-    add_t("blk.0.attn_q_norm.weight", &[64], 0.0);
-    add_t("blk.0.attn_k_norm.weight", &[64], 0.0);
-    add_t("blk.0.attn_q.weight", &[64, 64], 0.01);
-    add_t("blk.0.attn_k.weight", &[64, 64], 0.01);
-    add_t("blk.0.attn_v.weight", &[64, 64], 0.01);
-    add_t("blk.0.attn_output.weight", &[64, 64], 0.01);
-    add_t("blk.0.ffn_gate.weight", &[64, 64], 0.01);
-    add_t("blk.0.ffn_up.weight", &[64, 64], 0.01);
-    add_t("blk.0.ffn_down.weight", &[64, 64], 0.01);
+    for l in 0..layers {
+        add_t(&format!("blk.{l}.attn_norm.weight"), &[64], 0.0);
+        add_t(&format!("blk.{l}.ffn_norm.weight"), &[64], 0.0);
+        add_t(&format!("blk.{l}.attn_q_norm.weight"), &[64], 0.0);
+        add_t(&format!("blk.{l}.attn_k_norm.weight"), &[64], 0.0);
+        add_t(&format!("blk.{l}.attn_q.weight"), &[64, 64], 0.01);
+        add_t(&format!("blk.{l}.attn_k.weight"), &[64, 64], 0.01);
+        add_t(&format!("blk.{l}.attn_v.weight"), &[64, 64], 0.01);
+        add_t(&format!("blk.{l}.attn_output.weight"), &[64, 64], 0.01);
+        add_t(&format!("blk.{l}.ffn_gate.weight"), &[64, 64], 0.01);
+        add_t(&format!("blk.{l}.ffn_up.weight"), &[64, 64], 0.01);
+        add_t(&format!("blk.{l}.ffn_down.weight"), &[64, 64], 0.01);
+    }
     if let Some(rows) = ple_rows {
         w_s(&mut hdr, "per_layer_token_embd.weight");
         hdr.extend(2u32.to_le_bytes());
@@ -68,7 +73,7 @@ fn qwen3_file(path: &Path, seed_off: usize, ple_rows: Option<u64>) {
     let mut gg = Vec::new();
     gg.extend(b"GGUF");
     gg.extend(3u32.to_le_bytes());
-    gg.extend((14 + ple_rows.is_some() as u64).to_le_bytes());
+    gg.extend(((3 + 11 * layers) as u64 + ple_rows.is_some() as u64).to_le_bytes());
     gg.extend(8u64.to_le_bytes());
     gg.extend(kvs);
     gg.extend(hdr);

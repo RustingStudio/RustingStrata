@@ -1462,6 +1462,39 @@ impl<'a> Model<'a> {
         self.mv(&head, &h)
     }
 
+    /// Execute one CPU tail decoder block `il` (`block` + runtime control vector) at `kv_pos`.
+    pub(crate) fn run_cpu_layer_step(
+        &self,
+        il: usize,
+        x: &mut [f32],
+        ls: &mut LayerState,
+        kv_pos: usize,
+        rope_pos: [i32; 4],
+    ) {
+        self.block(il, x, ls, kv_pos, rope_pos, None);
+        self.apply_cvec(x, il, 1);
+    }
+
+    /// Execute one CPU tail decoder block `il` over a chunk of rows `xs` starting at `pos`.
+    pub(crate) fn run_cpu_layer_batch(
+        &self,
+        il: usize,
+        xs: &mut [Vec<f32>],
+        ls: &mut LayerState,
+        pos: usize,
+        rope: &[[i32; 4]],
+    ) {
+        self.block_batch(il, xs, ls, pos, rope);
+        for x in xs {
+            self.apply_cvec(x, il, 1);
+        }
+    }
+
+    /// Compute vocabulary logits from the final post-layer hidden vector `x` on the CPU.
+    pub(crate) fn run_cpu_head(&self, x: &[f32]) -> Vec<f32> {
+        self.head(x, &self.w.get("output_norm.weight").unwrap().to_f32())
+    }
+
     /// The rotation (`config::Hadamard`) the matrices of block `il` read: none in the MTP draft block of a dense file,
     /// which is stored plain (see the check in `Hadamard::from_gguf`).
     fn rot(&self, il: usize) -> Option<&crate::config::Hadamard> {
