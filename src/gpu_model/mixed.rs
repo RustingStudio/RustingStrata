@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use anyhow::{bail, ensure, Context, Result};
 
-use crate::backend::{Backend, GpuTensor, WeightUse};
+use crate::backend::{Backend, Buf, GpuTensor, WeightUse};
 use crate::config::LayerKind;
 use crate::cpu_worker::TMAX;
 use crate::gpu_arena::weights::{standalone_alloc_bytes, WeightArena};
@@ -18,8 +18,8 @@ use crate::gpu_arena::{
     plan_layer_placement, select_adaptive_placement, sync_ledger_to_plan, DeviceCapabilityDesc,
     DeviceLedger, DeviceSupport, HeadResourceDesc, LayerOwnership, LayerPlacementPlan,
     LayerResourceDesc, LayerTensorSpec, MigrationError, MigrationHysteresis, MigrationRecord,
-    MigrationStep, MigrationTransaction, MigrationTrigger, ModelPlacementDesc, PlacementControls,
-    PlacementDiagnostics, PlacementRequest, PlacementStrategy,
+    MigrationStep, MigrationTransaction, MigrationTrigger, ModelPlacementDesc,
+    PlacementControls, PlacementDiagnostics, PlacementRequest, PlacementStrategy,
 };
 use crate::model::{CpuKvPrecision, KvBuf, LayerState, Model, State};
 
@@ -102,6 +102,15 @@ pub fn device_capability_from_backend(
             || crate::quant::GgmlType::from_u32(t.ty)
                 .is_ok_and(|ty| ty.gpu(&backend_name) || f32_up(&t.name, ty))
     });
+    let out_name = if m.w.get("output.weight").is_ok() {
+        "output.weight"
+    } else {
+        "token_embd.weight"
+    };
+    let supports_head_kernels = m.w.g.tensors.get(out_name).is_some_and(|t| {
+        crate::quant::GgmlType::from_u32(t.ty)
+            .is_ok_and(|ty| ty.gpu(&backend_name) || f32_up(&t.name, ty))
+    }) && m.cfg.hadamard.is_none();
     let supports_arch = m.cfg.arch != "minicpm5_moe" || backend_name == "cuda";
     Ok(DeviceCapabilityDesc {
         device_index,
@@ -114,6 +123,8 @@ pub fn device_capability_from_backend(
         vram_margin_bytes,
         uma: gpu.is_uma(),
         supports_layer_kernels: supports_quants && supports_arch,
+        supports_head_kernels,
+        supports_gpu_argmax: supports_head_kernels,
     })
 }
 
@@ -243,14 +254,28 @@ pub fn build_qwen3_placement_desc(
         ),
     };
     let out_norm_t = m.w.get("output_norm.weight")?;
+    let norm_device_bytes = standalone_alloc_bytes(
+        out_norm_t.rows * out_norm_t.cols * std::mem::size_of::<f32>(),
+        gpu_name,
+    );
+    let hidden_input_bytes = standalone_alloc_bytes(c.n_embd * 4, gpu_name)
+        .saturating_add(standalone_alloc_bytes(c.n_embd * 4, gpu_name));
+    let hq_aux_bytes = standalone_alloc_bytes(c.n_embd.div_ceil(32) * 36, gpu_name);
+    let argmax_bytes = standalone_alloc_bytes(4, gpu_name);
+    let logits_scratch_bytes = standalone_alloc_bytes(c.n_vocab * 4, gpu_name);
     let head = HeadResourceDesc {
         tensors: vec![tensor_spec_for(out_name, &out_t)],
-        aux_device_bytes: standalone_alloc_bytes(
-            out_norm_t.rows * out_norm_t.cols * std::mem::size_of::<f32>(),
-            gpu_name,
-        ),
-        logits_scratch_bytes: 0,
-        support: DeviceSupport::CpuAndGpu,
+        weight_quant: format!("{:?}", out_t.ty),
+        norm_device_bytes,
+        hidden_input_bytes,
+        argmax_bytes,
+        aux_device_bytes: hq_aux_bytes,
+        logits_scratch_bytes,
+        support: if m.cfg.hadamard.is_none() {
+            DeviceSupport::CpuAndGpu
+        } else {
+            DeviceSupport::CpuOnly
+        },
         ownership: head_ownership,
     };
 
@@ -313,10 +338,124 @@ pub fn build_qwen3_placement_desc(
     })
 }
 
+/// Independently resident GPU output head (`output_norm` + `output.weight` + 1-row workspace)
+/// used when `head_on_gpu == true` and `gpu_layers < n_layer` (including `gpu_layers == 0`).
+/// Allocates zero GPU transformer layers and zero GPU KV caches.
+struct StandaloneGpuHead {
+    output_norm: GpuTensor,
+    output: GpuTensor,
+    x_buf: Buf,
+    h_buf: Buf,
+    hq_buf: Option<Buf>,
+    logits: Buf,
+    amax: Buf,
+    allocated_bytes: usize,
+}
+
+impl StandaloneGpuHead {
+    fn load(m: &Model<'_>, gpu: &dyn Backend) -> Result<Self> {
+        let c = &m.cfg;
+        ensure!(
+            m.cfg.hadamard.is_none(),
+            "independent GPU output head does not yet support Hadamard-rotated heads"
+        );
+        ensure!(
+            m.loras.is_empty(),
+            "independent GPU output head does not yet support runtime output LoRA adapters"
+        );
+        let gpu_name = gpu.name();
+        let norm_t = m.w.get("output_norm.weight")?;
+        let arena = WeightArena::new(gpu);
+        let output_norm = upload_f32_operand(gpu, &arena, &norm_t)?;
+        let (out_name, out_t) = match m.w.get("output.weight") {
+            Ok(t) => ("output.weight", t),
+            Err(_) => ("token_embd.weight", m.w.get("token_embd.weight")?),
+        };
+        let output = gpu
+            .upload(&out_t)
+            .with_context(|| format!("failed uploading {out_name} for independent GPU output head"))?;
+
+        let x_buf = gpu.alloc(c.n_embd * 4)?;
+        let h_buf = gpu.alloc(c.n_embd * 4)?;
+        let use_xq = gpu.gemv_input(output.ty) == crate::backend::GemvInput::Q8_32;
+        let hq_buf = if use_xq {
+            Some(gpu.alloc(c.n_embd.div_ceil(32) * 36)?)
+        } else {
+            None
+        };
+        let logits = gpu.alloc(c.n_vocab * 4)?;
+        let amax = gpu.alloc(4)?;
+
+        let mut allocated_bytes = standalone_alloc_bytes(output_norm.bytes(), gpu_name)
+            .saturating_add(standalone_alloc_bytes(output.bytes(), gpu_name))
+            .saturating_add(standalone_alloc_bytes(x_buf.len(), gpu_name))
+            .saturating_add(standalone_alloc_bytes(h_buf.len(), gpu_name))
+            .saturating_add(standalone_alloc_bytes(logits.len(), gpu_name))
+            .saturating_add(standalone_alloc_bytes(amax.len(), gpu_name));
+        if let Some(ref hq) = hq_buf {
+            allocated_bytes = allocated_bytes.saturating_add(standalone_alloc_bytes(hq.len(), gpu_name));
+        }
+
+        Ok(Self {
+            output_norm,
+            output,
+            x_buf,
+            h_buf,
+            hq_buf,
+            logits,
+            amax,
+            allocated_bytes,
+        })
+    }
+
+    fn run_projection(&self, gpu: &dyn Backend, m: &Model<'_>, x: &[f32]) -> Result<()> {
+        let c = &m.cfg;
+        let ne = c.n_embd;
+        ensure!(x.len() == ne, "hidden width mismatch ({} != {ne})", x.len());
+        gpu.put(x, &self.x_buf, 0)?;
+        let hq = self.hq_buf.as_ref().map_or(0, Buf::addr);
+        gpu.rms_norm_q(
+            self.x_buf.addr(),
+            ne,
+            self.output_norm.ptr,
+            self.h_buf.addr(),
+            ne,
+            ne,
+            1,
+            c.eps,
+            hq,
+            0,
+        )?;
+        gpu.gemvq(
+            &self.output,
+            self.h_buf.addr(),
+            ne,
+            hq,
+            self.logits.addr(),
+            c.n_vocab,
+            1,
+        )?;
+        Ok(())
+    }
+
+    fn project_logits(&self, gpu: &dyn Backend, m: &Model<'_>, x: &[f32]) -> Result<Vec<f32>> {
+        self.run_projection(gpu, m, x)?;
+        gpu.get::<f32>(&self.logits, 0, m.cfg.n_vocab)
+    }
+
+    fn project_greedy(&self, gpu: &dyn Backend, m: &Model<'_>, x: &[f32]) -> Result<u32> {
+        self.run_projection(gpu, m, x)?;
+        gpu.argmax_rows(self.logits.addr(), m.cfg.n_vocab, 1, self.amax.addr())?;
+        let id = gpu.get::<u32>(&self.amax, 0, 1)?;
+        Ok(id[0])
+    }
+}
+
 /// Complete-layer mixed CPU/GPU execution and transactional migration engine for dense `Model`s.
 pub struct MixedGpuModel<'a> {
     m: &'a Model<'a>,
     gpu_part: Option<Box<GpuModel<'a>>>,
+    standalone_head: Option<StandaloneGpuHead>,
     idle_gpu: Option<Box<dyn Backend>>,
     reopen_spec: Option<(Option<String>, usize)>,
     cpu_state: State,
@@ -389,6 +528,7 @@ impl<'a> MixedGpuModel<'a> {
         sync_ledger_to_plan(&mut ledger, &plan);
 
         let mut tracked_allocated = None;
+        let mut standalone_head = None;
         let gpu_part = if plan.gpu_layers > 0 {
             let g = gpu
                 .take()
@@ -411,6 +551,8 @@ impl<'a> MixedGpuModel<'a> {
                 gp.output = None;
                 gp.output_norm = None;
                 gp.gpu.sync_freed()?;
+            } else if plan.gpu_layers < m.cfg.n_layer && plan.head_device.is_gpu() {
+                standalone_head = Some(StandaloneGpuHead::load(m, gp.gpu.as_ref())?);
             }
             gp.short = short;
             if let (Some(f0), Ok((f1, _))) = (free_before, gp.gpu.mem_info()) {
@@ -418,6 +560,14 @@ impl<'a> MixedGpuModel<'a> {
             }
             Some(Box::new(gp))
         } else {
+            if plan.head_device.is_gpu() {
+                let g = gpu
+                    .as_deref()
+                    .context("internal error: planner selected GPU output head without an open backend")?;
+                let sh = StandaloneGpuHead::load(m, g)?;
+                tracked_allocated = Some(sh.allocated_bytes);
+                standalone_head = Some(sh);
+            }
             None
         };
 
@@ -438,6 +588,7 @@ impl<'a> MixedGpuModel<'a> {
         Ok(Self {
             m,
             gpu_part,
+            standalone_head,
             idle_gpu: gpu,
             reopen_spec,
             cpu_state: State::new_with_kv(&m.cfg, cpu_kv),
@@ -570,6 +721,44 @@ impl<'a> MixedGpuModel<'a> {
         }
     }
 
+    fn project_head_logits(&mut self, x: &[f32]) -> Result<Vec<f32>> {
+        if let Some(ref sh) = self.standalone_head {
+            let gpu: &dyn Backend = if let Some(ref gp) = self.gpu_part {
+                gp.gpu.as_ref()
+            } else {
+                self.idle_gpu
+                    .as_deref()
+                    .context("missing GPU backend for standalone GPU output head")?
+            };
+            let logits = sh.project_logits(gpu, self.m, x)?;
+            self.diag
+                .record_head_hidden_transfer(x.len() * std::mem::size_of::<f32>());
+            self.diag
+                .record_logits_readback(logits.len() * std::mem::size_of::<f32>());
+            return Ok(logits);
+        }
+        Ok(self.m.run_cpu_head(x))
+    }
+
+    fn project_head_greedy(&mut self, x: &[f32]) -> Result<u32> {
+        if let Some(ref sh) = self.standalone_head {
+            let gpu: &dyn Backend = if let Some(ref gp) = self.gpu_part {
+                gp.gpu.as_ref()
+            } else {
+                self.idle_gpu
+                    .as_deref()
+                    .context("missing GPU backend for standalone GPU output head")?
+            };
+            let id = sh.project_greedy(gpu, self.m, x)?;
+            self.diag
+                .record_head_hidden_transfer(x.len() * std::mem::size_of::<f32>());
+            self.diag.record_argmax_readback(std::mem::size_of::<u32>());
+            return Ok(id);
+        }
+        let logits = self.m.run_cpu_head(x);
+        Ok(crate::ops::argmax(&logits) as u32)
+    }
+
     /// Prefill `tokens` across the active GPU prefix and CPU tail, returning last-token logits.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         self.ensure_usable()?;
@@ -582,7 +771,7 @@ impl<'a> MixedGpuModel<'a> {
 
         let n_layer = self.m.cfg.n_layer;
         let gpu_layers = self.plan.gpu_layers;
-        if gpu_layers == 0 {
+        if gpu_layers == 0 && !self.plan.head_device.is_gpu() {
             let logits = self
                 .m
                 .prefill(&mut self.cpu_state, tokens, &mut crate::term::prefilled);
@@ -596,6 +785,8 @@ impl<'a> MixedGpuModel<'a> {
                 .as_mut()
                 .context("missing GPU model in FullGpu mode")?;
             let logits = gp.prefill(tokens)?;
+            self.diag
+                .record_logits_readback(logits.len() * std::mem::size_of::<f32>());
             self.cpu_state.pos = gp.pos;
             self.cpu_state.rope_pos = [gp.pos as i32; 4];
             self.hysteresis.tick_step();
@@ -624,7 +815,9 @@ impl<'a> MixedGpuModel<'a> {
                 })
                 .collect();
 
-            let mut xs: Vec<Vec<f32>> = {
+            let mut xs: Vec<Vec<f32>> = if gpu_layers == 0 {
+                ts.iter().map(|&tk| self.m.embed(tk)).collect()
+            } else {
                 let gp = self
                     .gpu_part
                     .as_mut()
@@ -685,9 +878,10 @@ impl<'a> MixedGpuModel<'a> {
             crate::term::prefilled(ts.len());
         }
 
+        let logits = self.project_head_logits(&last_x)?;
         self.hysteresis.tick_step();
         self.maybe_rebalance_adaptive()?;
-        Ok(self.m.run_cpu_head(&last_x))
+        Ok(logits)
     }
 
     /// Decode a single token across the active GPU prefix and CPU tail, returning logits.
@@ -701,7 +895,7 @@ impl<'a> MixedGpuModel<'a> {
 
         let n_layer = self.m.cfg.n_layer;
         let gpu_layers = self.plan.gpu_layers;
-        if gpu_layers == 0 {
+        if gpu_layers == 0 && !self.plan.head_device.is_gpu() {
             let logits = self.m.step(&mut self.cpu_state, token);
             self.hysteresis.tick_step();
             self.maybe_rebalance_adaptive()?;
@@ -713,6 +907,8 @@ impl<'a> MixedGpuModel<'a> {
                 .as_mut()
                 .context("missing GPU model in FullGpu mode")?;
             let logits = gp.step(token)?;
+            self.diag
+                .record_logits_readback(logits.len() * std::mem::size_of::<f32>());
             self.cpu_state.pos = gp.pos;
             self.cpu_state.rope_pos = [gp.pos as i32; 4];
             self.hysteresis.tick_step();
@@ -723,13 +919,18 @@ impl<'a> MixedGpuModel<'a> {
         let pos0 = self.cpu_state.pos;
         let rope0 = self.cpu_state.rope_pos;
         let emb = self.m.embed(token);
-        let mut x = self
-            .gpu_part
-            .as_mut()
-            .context("missing GPU prefix model in mixed mode")?
-            .rpc_step(pos0, 1, &emb)?;
-        self.diag
-            .record_handoff(x.len() * std::mem::size_of::<f32>());
+        let mut x = if gpu_layers == 0 {
+            emb
+        } else {
+            let row = self
+                .gpu_part
+                .as_mut()
+                .context("missing GPU prefix model in mixed mode")?
+                .rpc_step(pos0, 1, &emb)?;
+            self.diag
+                .record_handoff(row.len() * std::mem::size_of::<f32>());
+            row
+        };
 
         for il in gpu_layers..n_layer {
             self.m
@@ -737,9 +938,69 @@ impl<'a> MixedGpuModel<'a> {
         }
         self.cpu_state.pos = pos0 + 1;
         self.cpu_state.rope_pos = [rope0[0] + 1; 4];
+        let logits = self.project_head_logits(&x)?;
         self.hysteresis.tick_step();
         self.maybe_rebalance_adaptive()?;
-        Ok(self.m.run_cpu_head(&x))
+        Ok(logits)
+    }
+
+    /// Eligible unconstrained greedy decode step returning only the argmax token ID.
+    /// Uses GPU `argmax_rows` (4 B D2H instead of full logits readback) whenever the output head is on GPU.
+    pub fn step_greedy(&mut self, token: u32) -> Result<u32> {
+        self.ensure_usable()?;
+        ensure!(
+            self.cpu_state.pos + 1 <= self.ctx,
+            "context full ({} tokens; raise --ctx)",
+            self.ctx
+        );
+        let n_layer = self.m.cfg.n_layer;
+        let gpu_layers = self.plan.gpu_layers;
+        if gpu_layers == 0 && !self.plan.head_device.is_gpu() {
+            let logits = self.m.step(&mut self.cpu_state, token);
+            self.hysteresis.tick_step();
+            self.maybe_rebalance_adaptive()?;
+            return Ok(crate::ops::argmax(&logits) as u32);
+        }
+        if gpu_layers == n_layer && self.plan.head_device.is_gpu() {
+            let gp = self
+                .gpu_part
+                .as_mut()
+                .context("missing GPU model in FullGpu mode")?;
+            let id = gp.step_greedy(token)?;
+            self.diag.record_argmax_readback(std::mem::size_of::<u32>());
+            self.cpu_state.pos = gp.pos;
+            self.cpu_state.rope_pos = [gp.pos as i32; 4];
+            self.hysteresis.tick_step();
+            self.maybe_rebalance_adaptive()?;
+            return Ok(id);
+        }
+
+        let pos0 = self.cpu_state.pos;
+        let rope0 = self.cpu_state.rope_pos;
+        let emb = self.m.embed(token);
+        let mut x = if gpu_layers == 0 {
+            emb
+        } else {
+            let row = self
+                .gpu_part
+                .as_mut()
+                .context("missing GPU prefix model in mixed mode")?
+                .rpc_step(pos0, 1, &emb)?;
+            self.diag
+                .record_handoff(row.len() * std::mem::size_of::<f32>());
+            row
+        };
+
+        for il in gpu_layers..n_layer {
+            self.m
+                .run_cpu_layer_step(il, &mut x, &mut self.cpu_state.layers[il], pos0, rope0);
+        }
+        self.cpu_state.pos = pos0 + 1;
+        self.cpu_state.rope_pos = [rope0[0] + 1; 4];
+        let id = self.project_head_greedy(&x)?;
+        self.hysteresis.tick_step();
+        self.maybe_rebalance_adaptive()?;
+        Ok(id)
     }
 
     /// Explicitly promote or demote complete layers to `target_gpu_layers` at a safe step boundary.
@@ -747,7 +1008,33 @@ impl<'a> MixedGpuModel<'a> {
         &mut self,
         target_gpu_layers: usize,
     ) -> std::result::Result<MigrationRecord, MigrationError> {
-        self.execute_migration(Some(target_gpu_layers), MigrationTrigger::ExplicitRequest)
+        self.execute_migration(Some(target_gpu_layers), None, MigrationTrigger::ExplicitRequest)
+    }
+
+    /// Explicitly migrate the output projection (`lm_head`) between CPU and GPU without changing
+    /// the number of GPU-resident transformer layers.
+    pub fn migrate_output_head(
+        &mut self,
+        head_on_gpu: bool,
+    ) -> std::result::Result<MigrationRecord, MigrationError> {
+        self.execute_migration(
+            Some(self.plan.gpu_layers),
+            Some(head_on_gpu),
+            MigrationTrigger::ExplicitRequest,
+        )
+    }
+
+    /// Explicitly migrate both transformer layer boundary and output head residency transactionally.
+    pub fn migrate_placement(
+        &mut self,
+        target_gpu_layers: Option<usize>,
+        target_head_on_gpu: Option<bool>,
+    ) -> std::result::Result<MigrationRecord, MigrationError> {
+        self.execute_migration(
+            target_gpu_layers,
+            target_head_on_gpu,
+            MigrationTrigger::ExplicitRequest,
+        )
     }
 
     /// Update the artificial/available GPU memory budget and rebalance layer placement if hysteresis permits.
@@ -793,8 +1080,12 @@ impl<'a> MixedGpuModel<'a> {
             self.diag.hysteresis_suppressed = self.hysteresis.suppressed_promotions;
             return Ok(None);
         }
-        self.execute_migration(Some(candidate.gpu_layers), trigger)
-            .map(Some)
+        self.execute_migration(
+            Some(candidate.gpu_layers),
+            Some(candidate.head_device.is_gpu()),
+            trigger,
+        )
+        .map(Some)
     }
 
     fn take_or_reopen_idle_gpu(&mut self) -> Result<Box<dyn Backend>> {
@@ -932,6 +1223,7 @@ impl<'a> MixedGpuModel<'a> {
     fn execute_migration(
         &mut self,
         target_gpu_layers: Option<usize>,
+        target_head_on_gpu: Option<bool>,
         trigger: MigrationTrigger,
     ) -> std::result::Result<MigrationRecord, MigrationError> {
         if self.poisoned {
@@ -949,13 +1241,14 @@ impl<'a> MixedGpuModel<'a> {
         };
 
         // Steps 1–3: Calculate replacement placement, validate peak memory, and reserve in DeviceLedger.
-        let tx = MigrationTransaction::begin(
+        let tx = MigrationTransaction::begin_with_head(
             &self.desc,
             &dev,
             &self.req,
             &self.plan,
             &mut self.ledger,
             target_gpu_layers,
+            target_head_on_gpu,
             trigger,
         )?;
 
@@ -972,6 +1265,148 @@ impl<'a> MixedGpuModel<'a> {
             self.diag
                 .update_from_plan(&self.plan, self.diag.tracked_allocated_bytes);
             return Ok(rec);
+        }
+
+        // === Head-only migration (no transformer layer count change, `old_k == new_k`, `old_k < n_layer`) ===
+        if old_k == new_k && old_k < self.m.cfg.n_layer {
+            if new_head_gpu && !old_head_gpu {
+                // Promote CPU head -> standalone GPU head (works for both `old_k == 0` and `0 < old_k < n_layer`).
+                if self.gpu_part.is_none() && self.idle_gpu.is_none() {
+                    match self.take_or_reopen_idle_gpu() {
+                        Ok(b) => self.idle_gpu = Some(b),
+                        Err(e) => {
+                            self.diag.record_rollback();
+                            return Err(tx.rollback(
+                                &mut self.ledger,
+                                MigrationStep::PrepareAllocations,
+                                format!("failed opening GPU for standalone head: {e:#}"),
+                                true,
+                            ));
+                        }
+                    }
+                }
+                let sh_res = {
+                    let gpu: &dyn Backend = if let Some(ref gp) = self.gpu_part {
+                        gp.gpu.as_ref()
+                    } else {
+                        self.idle_gpu.as_deref().unwrap()
+                    };
+                    StandaloneGpuHead::load(self.m, gpu)
+                };
+                let sh = match sh_res {
+                    Ok(sh) => sh,
+                    Err(e) => {
+                        self.diag.record_rollback();
+                        return Err(tx.rollback(
+                            &mut self.ledger,
+                            MigrationStep::PrepareAllocations,
+                            format!("failed loading standalone GPU head: {e:#}"),
+                            true,
+                        ));
+                    }
+                };
+                if let Err(e) = tx.record_alloc(&mut self.ledger, sh.allocated_bytes) {
+                    let sync_ok = self
+                        .gpu_part
+                        .as_ref()
+                        .map(|gp| gp.gpu.sync().is_ok())
+                        .or_else(|| self.idle_gpu.as_ref().map(|g| g.sync().is_ok()))
+                        .unwrap_or(true);
+                    if !sync_ok {
+                        std::mem::forget(sh);
+                        self.poisoned = true;
+                    }
+                    self.diag.record_rollback();
+                    return Err(tx.rollback(
+                        &mut self.ledger,
+                        MigrationStep::PrepareAllocations,
+                        e.to_string(),
+                        sync_ok,
+                    ));
+                }
+                let sync_res = if let Some(ref gp) = self.gpu_part {
+                    gp.gpu.sync()
+                } else {
+                    self.idle_gpu.as_ref().unwrap().sync()
+                };
+                if let Err(e) = sync_res {
+                    std::mem::forget(sh);
+                    self.poisoned = true;
+                    self.diag.record_rollback();
+                    return Err(tx.rollback(
+                        &mut self.ledger,
+                        MigrationStep::Synchronize,
+                        e.to_string(),
+                        false,
+                    ));
+                }
+                let tracked = Some(
+                    self.diag
+                        .tracked_allocated_bytes
+                        .unwrap_or(0)
+                        .saturating_add(sh.allocated_bytes),
+                );
+                self.standalone_head = Some(sh);
+                let (new_plan, rec) = tx.commit(&mut self.ledger, old_k, 0, pos);
+                self.plan = new_plan;
+                self.hysteresis.note_migrated();
+                self.diag.update_from_plan(&self.plan, tracked);
+                self.diag.record_migration(&rec);
+                if self.controls.diagnostics {
+                    crate::say!("{}", self.diag.summary_line());
+                } else {
+                    crate::detail!("{}", self.diag.summary_line());
+                }
+                self.history.push(rec.clone());
+                return Ok(rec);
+            } else {
+                // Demote standalone GPU head -> CPU head (preserve all transformer layers & KV).
+                let sync_res = if let Some(ref gp) = self.gpu_part {
+                    gp.gpu.sync()
+                } else if let Some(ref g) = self.idle_gpu {
+                    g.sync()
+                } else {
+                    Ok(())
+                };
+                if let Err(e) = sync_res {
+                    self.poisoned = true;
+                    self.diag.record_rollback();
+                    return Err(tx.rollback(
+                        &mut self.ledger,
+                        MigrationStep::Synchronize,
+                        e.to_string(),
+                        false,
+                    ));
+                }
+                let freed = self
+                    .standalone_head
+                    .take()
+                    .map_or(0, |sh| sh.allocated_bytes);
+                if let Some(ref gp) = self.gpu_part {
+                    let _ = gp.gpu.sync_freed();
+                } else if let Some(ref g) = self.idle_gpu {
+                    let _ = g.sync_freed();
+                }
+                let tracked = if old_k == 0 {
+                    Some(0)
+                } else {
+                    self.diag
+                        .tracked_allocated_bytes
+                        .map(|t| t.saturating_sub(freed))
+                };
+                let (new_plan, rec) = tx.commit(&mut self.ledger, old_k, 0, pos);
+                self.plan = new_plan;
+                self.hysteresis.note_migrated();
+                self.diag.update_from_plan(&self.plan, tracked);
+                self.diag.record_migration(&rec);
+                if self.controls.diagnostics {
+                    crate::say!("{}", self.diag.summary_line());
+                } else {
+                    crate::detail!("{}", self.diag.summary_line());
+                }
+                self.history.push(rec.clone());
+                return Ok(rec);
+            }
         }
 
         if new_k < old_k || (new_k == old_k && old_head_gpu && !new_head_gpu) {
@@ -1098,14 +1533,43 @@ impl<'a> MixedGpuModel<'a> {
             // Step 8: Release demoted GPU layer/head buffers safely.
             let mut tracked = None;
             if new_k == 0 {
+                self.standalone_head = None;
                 drop(self.gpu_part.take());
                 self.restore_idle_gpu_best_effort();
-                tracked = Some(0);
+                if new_head_gpu {
+                    if let Some(g) = self.idle_gpu.as_deref() {
+                        match StandaloneGpuHead::load(self.m, g) {
+                            Ok(sh) => {
+                                tracked = Some(sh.allocated_bytes);
+                                self.standalone_head = Some(sh);
+                            }
+                            Err(e) => {
+                                self.poisoned = true;
+                                self.diag.record_rollback();
+                                return Err(tx.rollback(
+                                    &mut self.ledger,
+                                    MigrationStep::CommitState,
+                                    format!("failed retaining GPU output head at 0 GPU layers: {e:#}"),
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    tracked = Some(0);
+                }
             } else if let Some(gp) = self.gpu_part.as_mut() {
                 gp.layers.truncate(new_k);
                 if !new_head_gpu {
                     gp.output = None;
                     gp.output_norm = None;
+                    self.standalone_head = None;
+                } else if new_k < self.m.cfg.n_layer && self.standalone_head.is_none() {
+                    gp.output = None;
+                    gp.output_norm = None;
+                    if let Ok(sh) = StandaloneGpuHead::load(self.m, gp.gpu.as_ref()) {
+                        self.standalone_head = Some(sh);
+                    }
                 }
                 if let Err(e) = gp.gpu.sync_freed() {
                     self.diag.record_rollback();
@@ -1161,6 +1625,16 @@ impl<'a> MixedGpuModel<'a> {
                 }
             }
 
+            let had_standalone_head = self.standalone_head.is_some();
+            if had_standalone_head {
+                if let Some(ref g) = self.idle_gpu {
+                    let _ = g.sync();
+                }
+                self.standalone_head = None;
+                if let Some(ref g) = self.idle_gpu {
+                    let _ = g.sync_freed();
+                }
+            }
             let gpu = match self.take_or_reopen_idle_gpu() {
                 Ok(g) => g,
                 Err(e) => {
@@ -1212,6 +1686,34 @@ impl<'a> MixedGpuModel<'a> {
                 gp.output = None;
                 gp.output_norm = None;
             }
+            let staged_sh = if new_k < self.m.cfg.n_layer && new_head_gpu {
+                match StandaloneGpuHead::load(self.m, gp.gpu.as_ref()) {
+                    Ok(sh) => Some(sh),
+                    Err(e) => {
+                        let sync_ok = gp.gpu.sync().is_ok();
+                        if sync_ok {
+                            drop(gp);
+                            self.restore_idle_gpu_best_effort();
+                            if had_standalone_head
+                                && let Some(g) = self.idle_gpu.as_deref()
+                            {
+                                self.standalone_head = StandaloneGpuHead::load(self.m, g).ok();
+                            }
+                        } else {
+                            self.poisoned = true;
+                        }
+                        self.diag.record_rollback();
+                        return Err(tx.rollback(
+                            &mut self.ledger,
+                            MigrationStep::PrepareAllocations,
+                            format!("failed loading standalone GPU head after 0->N promotion: {e:#}"),
+                            sync_ok,
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
             gp.short = self.short;
 
             // Step 5: Upload active CPU KV rows `0..pos` into `gp.layers[0..new_k]`.
@@ -1308,6 +1810,7 @@ impl<'a> MixedGpuModel<'a> {
             };
 
             // Steps 7–8: Commit `gpu_part` and release promoted CPU KV buffers.
+            self.standalone_head = staged_sh;
             self.gpu_part = Some(Box::new(gp));
             let prec = self.cpu_state.kv_precision;
             for il in 0..new_k {
@@ -1587,6 +2090,17 @@ impl<'a> MixedGpuModel<'a> {
             ));
         }
 
+        // If promoting from 0 GPU layers while holding a standalone GPU head, release the
+        // standalone head first so `idle_gpu` can transfer cleanly into `GpuModel::load_part_snap`.
+        if old_k == 0 && self.standalone_head.is_some() {
+            if let Some(ref g) = self.idle_gpu {
+                let _ = g.sync();
+            }
+            self.standalone_head = None;
+            if let Some(ref g) = self.idle_gpu {
+                let _ = g.sync_freed();
+            }
+        }
         // Step 7: Commit newly promoted layers and optional head onto `gp`.
         gp.layers.extend(staged_layers);
         if let Some(on) = staged_norm {
@@ -1594,6 +2108,13 @@ impl<'a> MixedGpuModel<'a> {
         }
         if let Some(out) = staged_out {
             gp.output = Some(out);
+        }
+        if new_k == self.m.cfg.n_layer && new_head_gpu {
+            self.standalone_head = None;
+        } else if new_k < self.m.cfg.n_layer && new_head_gpu && self.standalone_head.is_none() {
+            if let Ok(sh) = StandaloneGpuHead::load(self.m, gp.gpu.as_ref()) {
+                self.standalone_head = Some(sh);
+            }
         }
         gp.pos = pos;
 
@@ -1624,7 +2145,7 @@ impl<'a> MixedGpuModel<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu_arena::ExecutionMode;
+    use crate::gpu_arena::{ExecutionMode, OutputHeadPolicy};
     use crate::gguf::Gguf;
     use crate::gpu_arena::MigrationDirection;
     use crate::ops::argmax;
@@ -1685,6 +2206,7 @@ mod tests {
             strategy: Some(PlacementStrategy::Cpu),
             gpu_layers: Some(0),
             gpu_budget_bytes: None,
+            output_head: None,
             diagnostics: true,
         };
         let mut mixed =
@@ -1759,6 +2281,7 @@ mod tests {
                 }),
                 gpu_layers: Some(gpu_layers),
                 gpu_budget_bytes: None,
+                output_head: None,
                 diagnostics: true,
             };
             let mut mixed = MixedGpuModel::new(
@@ -1810,6 +2333,7 @@ mod tests {
                 strategy: Some(PlacementStrategy::Mixed),
                 gpu_layers: Some(0),
                 gpu_budget_bytes: None,
+                output_head: None,
                 diagnostics: true,
             },
         )
@@ -1885,6 +2409,7 @@ mod tests {
                 strategy: Some(PlacementStrategy::Mixed),
                 gpu_layers: Some(1),
                 gpu_budget_bytes: None,
+                output_head: None,
                 diagnostics: false,
             },
         )
@@ -1909,5 +2434,206 @@ mod tests {
         drop(m);
         drop(g);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn qwen3_independent_gpu_head_migration_and_greedy_argmax_on_physical_gpu() {
+        if crate::cuda::kv_k_mode() != 0 || crate::cuda::kv_v_mode() != 0 {
+            return;
+        }
+        let Some(probe_gpu) = selected_gpu_backend() else {
+            return;
+        };
+        let backend_kind = probe_gpu.name().to_string();
+        drop(probe_gpu);
+
+        let path = std::env::temp_dir().join(format!(
+            "strata_qwen3_indep_head_{}.gguf",
+            std::process::id()
+        ));
+        make_qwen3_layers(&path, 2, 11);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+
+        let mut ref_st = State::new_with_kv(&m.cfg, CpuKvPrecision::F16);
+        let prompt = [1u32, 3, 2, 5];
+        let ref_pf = m.prefill(&mut ref_st, &prompt, &mut |_| {});
+        let mut ref_steps = Vec::new();
+        for &t in &[4u32, 1, 6, 2] {
+            ref_steps.push(m.step(&mut ref_st, t));
+        }
+
+        // 1. Validate (0, GPU), (1, GPU), (2, CPU), (2, GPU) + GPU greedy argmax.
+        for (gpu_layers, head_policy) in [
+            (0usize, OutputHeadPolicy::Gpu),
+            (1, OutputHeadPolicy::Gpu),
+            (2, OutputHeadPolicy::Cpu),
+            (2, OutputHeadPolicy::Gpu),
+        ] {
+            let bk = crate::backend::open(Some(&backend_kind), 0).unwrap();
+            let controls = PlacementControls {
+                strategy: Some(PlacementStrategy::Mixed),
+                gpu_layers: Some(gpu_layers),
+                gpu_budget_bytes: None,
+                output_head: Some(head_policy),
+                diagnostics: true,
+            };
+            let mut mixed = MixedGpuModel::new(
+                &m,
+                Some(bk),
+                Some((Some(backend_kind.clone()), 0)),
+                64,
+                4,
+                2,
+                0,
+                CpuKvPrecision::F16,
+                controls,
+            )
+            .unwrap();
+            assert_eq!(mixed.gpu_layers(), gpu_layers);
+            assert_eq!(mixed.head_on_gpu(), head_policy == OutputHeadPolicy::Gpu);
+            if gpu_layers == 0 {
+                assert_eq!(mixed.placement_plan().planned_kv_device_bytes, 0);
+            }
+            let pf = mixed.prefill(&prompt).unwrap();
+            assert!(max_abs_diff(&ref_pf, &pf) < 2e-2 && argmax(&ref_pf) == argmax(&pf));
+            let s0 = mixed.step(4).unwrap();
+            assert!(max_abs_diff(&ref_steps[0], &s0) < 2e-2 && argmax(&ref_steps[0]) == argmax(&s0));
+            let g1 = mixed.step_greedy(1).unwrap();
+            assert_eq!(g1 as usize, argmax(&ref_steps[1]));
+            if head_policy == OutputHeadPolicy::Gpu {
+                assert!(mixed.placement_diagnostics().argmax_readback_bytes >= 4);
+            }
+        }
+
+        // 2. Independent head migration: (0, CPU) -> (0, GPU) -> (1, GPU) -> (0, GPU) -> (0, CPU).
+        let bk = crate::backend::open(Some(&backend_kind), 0).unwrap();
+        let mut mixed = MixedGpuModel::new(
+            &m,
+            Some(bk),
+            Some((Some(backend_kind.clone()), 0)),
+            64,
+            4,
+            2,
+            0,
+            CpuKvPrecision::F16,
+            PlacementControls {
+                strategy: Some(PlacementStrategy::Mixed),
+                gpu_layers: Some(0),
+                gpu_budget_bytes: None,
+                output_head: Some(OutputHeadPolicy::Cpu),
+                diagnostics: true,
+            },
+        )
+        .unwrap();
+        let pf = mixed.prefill(&prompt).unwrap();
+        assert!(max_abs_diff(&ref_pf, &pf) < 2e-2);
+
+        let r1 = mixed.migrate_output_head(true).unwrap();
+        assert!(r1.head_changed && mixed.gpu_layers() == 0 && mixed.head_on_gpu());
+        let s0 = mixed.step(4).unwrap();
+        assert!(max_abs_diff(&ref_steps[0], &s0) < 2e-2);
+
+        let _ = mixed.migrate_placement(Some(1), Some(true)).unwrap();
+        assert!(mixed.gpu_layers() == 1 && mixed.head_on_gpu());
+        let s1 = mixed.step(1).unwrap();
+        assert!(max_abs_diff(&ref_steps[1], &s1) < 2e-2);
+
+        let _ = mixed.migrate_placement(Some(0), Some(true)).unwrap();
+        assert!(mixed.gpu_layers() == 0 && mixed.head_on_gpu());
+        let s2 = mixed.step(6).unwrap();
+        assert!(max_abs_diff(&ref_steps[2], &s2) < 2e-2);
+
+        let r4 = mixed.migrate_output_head(false).unwrap();
+        assert!(r4.head_changed && mixed.gpu_layers() == 0 && !mixed.head_on_gpu());
+        let s3 = mixed.step(2).unwrap();
+        assert!(max_abs_diff(&ref_steps[3], &s3) < 2e-2);
+
+        drop(mixed);
+        drop(m);
+        drop(g);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    #[ignore = "requires local /opt/models/Qwen3-0.6B-IQ3_XXS.gguf and physical Vulkan GPU"]
+    fn qwen3_iq3_xxs_teacher_forced_parity_diagnostic() {
+        let model_path = std::path::Path::new("/opt/models/Qwen3-0.6B-IQ3_XXS.gguf");
+        let g = Gguf::open(model_path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let tok = crate::tokenizer::Tokenizer::from_gguf(&g).unwrap();
+        let prompt_text = "The quick brown fox jumps over the lazy dog. In computer architecture, memory hierarchy balances latency and bandwidth across caches, main memory, and accelerators. ".repeat(4);
+        let mut ids = tok.encode(&prompt_text).unwrap();
+        ids.truncate(32);
+
+        // CPU 0/28 reference: prefill 32 tokens + greedy generate 8 tokens.
+        let mut cpu_st = State::new_with_kv(&m.cfg, CpuKvPrecision::F16);
+        let mut ref_logits = Vec::new();
+        let mut ref_toks = Vec::new();
+        let l0 = m.prefill(&mut cpu_st, &ids, &mut |_| {});
+        let mut next = argmax(&l0) as u32;
+        ref_logits.push(l0);
+        ref_toks.push(next);
+        for _ in 1..8 {
+            let l = m.step(&mut cpu_st, next);
+            next = argmax(&l) as u32;
+            ref_logits.push(l);
+            ref_toks.push(next);
+        }
+
+        let top2 = |v: &[f32]| -> (usize, f32, usize, f32) {
+            let mut b1 = (0usize, f32::NEG_INFINITY);
+            let mut b2 = (0usize, f32::NEG_INFINITY);
+            for (i, &x) in v.iter().enumerate() {
+                if x > b1.1 { b2 = b1; b1 = (i, x); } else if x > b2.1 { b2 = (i, x); }
+            }
+            (b1.0, b1.1, b2.0, b2.1)
+        };
+
+        for (label, gpu_layers, head_policy) in [
+            ("0/28_gpu_head", 0usize, OutputHeadPolicy::Gpu),
+            ("7/28_cpu_head", 7, OutputHeadPolicy::Cpu),
+            ("7/28_gpu_head", 7, OutputHeadPolicy::Gpu),
+            ("28/28_cpu_head", 28, OutputHeadPolicy::Cpu),
+            ("28/28_gpu_head", 28, OutputHeadPolicy::Gpu),
+        ] {
+            let bk = crate::backend::open(Some("vulkan"), 0).unwrap();
+            let mut mixed = MixedGpuModel::new(
+                &m,
+                Some(bk),
+                Some((Some("vulkan".into()), 0)),
+                256,
+                32,
+                0,
+                0,
+                CpuKvPrecision::F16,
+                PlacementControls {
+                    strategy: Some(PlacementStrategy::Mixed),
+                    gpu_layers: Some(gpu_layers),
+                    gpu_budget_bytes: None,
+                    output_head: Some(head_policy),
+                    diagnostics: false,
+                },
+            )
+            .unwrap();
+            // Teacher-forced comparison on exact CPU reference tokens.
+            let mut first_div = None;
+            let mut max_diff_all = 0.0f32;
+            for step_i in 0..8 {
+                let got = if step_i == 0 {
+                    mixed.prefill(&ids).unwrap()
+                } else {
+                    mixed.step(ref_toks[step_i - 1]).unwrap()
+                };
+                let diff = max_abs_diff(&ref_logits[step_i], &got);
+                max_diff_all = max_diff_all.max(diff);
+                let (c1, cv1, c2, cv2) = top2(&ref_logits[step_i]);
+                let (g1, gv1, g2, gv2) = top2(&got);
+                if c1 != g1 && first_div.is_none() {
+                    first_div = Some((step_i, c1, cv1 - cv2, g1, gv1 - gv2, diff, c2, g2));
+                }
+            }
+            eprintln!("PARITY[{label}]: max_abs_diff={max_diff_all:.6} first_div={first_div:?}");
+        }
     }
 }
