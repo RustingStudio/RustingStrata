@@ -7,6 +7,7 @@ both shards, the codec file, checksums and measurements.
 |---|---|
 | UD-Q4_K_M | [qwen4-35b-a3b-ud-q4-k-m.kvb](https://huggingface.co/rusting-studio/Qwen4-35B-A3B-UD-Q4-K-M-codec) |
 | UD-Q5_K_M | [qwen4-35b-a3b-ud-q5-k-m.kvb](https://huggingface.co/rusting-studio/Qwen4-35B-A3B-UD-Q5-K-M-codec) |
+| UD-Q6_K | [qwen4-35b-a3b-ud-q6-k.kvb](https://huggingface.co/rusting-studio/Qwen4-35B-A3B-UD-Q6-K-codec) |
 
 ## Start the server
 
@@ -16,8 +17,9 @@ in place of `rustingstrata` below. On Windows, use `.\rustingstrata-windows-x86_
 
 For AMD, pass
 `--backend vulkan`. This path is experimental and needs testing on AMD hardware.
-For NVIDIA, use `--backend cuda`. The example uses Q4. For Q5, change
-`Q4` to `Q5` and `q4` to `q5` in the filenames.
+For NVIDIA, use `--backend cuda`. The example uses Q4. For Q5 or Q6, use the
+first GGUF shard and matching codec from the table above. Q6 uses
+`UD-Q6_K` in the shard name and `ud-q6-k` in the codec name.
 
 If you already have this exact model, you only need the codec.
 Keep both shards together and pass the first one to `--model`.
