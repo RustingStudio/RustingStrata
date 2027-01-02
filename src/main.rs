@@ -397,6 +397,9 @@ struct Engine {
     /// Opt-in artificial GPU memory budget in MiB for deterministic placement testing.
     #[arg(long, value_name = "MB")]
     gpu_budget_mb: Option<usize>,
+    /// Opt-in independent output projection (`lm_head`) placement (`auto`, `cpu`, `gpu`).
+    #[arg(long, value_name = "auto|cpu|gpu", value_parser = parse_output_head_arg)]
+    output_head: Option<rusting_strata::gpu_arena::OutputHeadPolicy>,
     /// Print complete-layer placement and migration diagnostics.
     #[arg(long)]
     placement_diag: bool,
@@ -944,6 +947,10 @@ fn parse_layer_placement_arg(value: &str) -> Result<rusting_strata::gpu_arena::P
     rusting_strata::gpu_arena::PlacementStrategy::parse(value).map_err(|e| e.to_string())
 }
 
+fn parse_output_head_arg(value: &str) -> Result<rusting_strata::gpu_arena::OutputHeadPolicy, String> {
+    rusting_strata::gpu_arena::OutputHeadPolicy::parse(value).map_err(|e| e.to_string())
+}
+
 impl Engine {
     fn status_options(&self) -> anyhow::Result<(Duration, bool, bool)> {
         let interval = configured_status_interval(self.status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref(), self.pretty)?;
@@ -992,6 +999,7 @@ impl Engine {
             strategy: self.layer_placement,
             gpu_layers: self.gpu_layers,
             gpu_budget_bytes,
+            output_head: self.output_head,
             diagnostics: self.placement_diag,
         };
         if cli_controls.is_active() || cli_controls.diagnostics {
@@ -1003,7 +1011,12 @@ impl Engine {
         if eff.is_active() {
             anyhow::ensure!(
                 self.resident_layers.is_none() && self.weight_stream.is_none(),
-                "--layer-placement / --gpu-layers / --gpu-budget-mb cannot be combined with --resident-layers or --weight-stream (Dense Streaming)"
+                "--layer-placement / --gpu-layers / --gpu-budget-mb / --output-head cannot be combined with --resident-layers or --weight-stream (Dense Streaming)"
+            );
+            anyhow::ensure!(
+                !(eff.strategy == Some(rusting_strata::gpu_arena::PlacementStrategy::Cpu)
+                    && eff.resolved_output_head() == rusting_strata::gpu_arena::OutputHeadPolicy::Gpu),
+                "conflicting placement flags: --layer-placement cpu cannot be combined with --output-head gpu (use --layer-placement mixed --gpu-layers 0 --output-head gpu)"
             );
         }
         Ok(eff)
@@ -1514,14 +1527,22 @@ impl Engine {
                 "--layer-placement / --gpu-layers does not support --kv-host or --kv-stream"
             );
             let strat = placement_controls.resolved_strategy();
+            let head_policy = placement_controls.resolved_output_head();
             let bk_one: Option<Box<dyn backend::Backend>> = match strat {
-                rusting_strata::gpu_arena::PlacementStrategy::Cpu => None,
+                rusting_strata::gpu_arena::PlacementStrategy::Cpu => {
+                    anyhow::ensure!(
+                        head_policy != rusting_strata::gpu_arena::OutputHeadPolicy::Gpu,
+                        "conflicting placement flags: --layer-placement cpu cannot be combined with --output-head gpu"
+                    );
+                    None
+                }
                 rusting_strata::gpu_arena::PlacementStrategy::Gpu
                 | rusting_strata::gpu_arena::PlacementStrategy::Mixed => {
                     let mut bks = bk.ok_or_else(|| {
                         anyhow::anyhow!(
-                            "--layer-placement {} requires an available GPU backend",
-                            strat.as_str()
+                            "--layer-placement {} (output_head={}) requires an available GPU backend (pass --gpu)",
+                            strat.as_str(),
+                            head_policy.as_str()
                         )
                     })?;
                     let b = bks.remove(0);
@@ -1536,6 +1557,10 @@ impl Engine {
                         b.preflight(&types, false)?;
                         Some(b)
                     } else {
+                        anyhow::ensure!(
+                            head_policy != rusting_strata::gpu_arena::OutputHeadPolicy::Gpu,
+                            "--output-head gpu requires an available GPU backend (pass --gpu)"
+                        );
                         None
                     }
                 }
@@ -5344,14 +5369,27 @@ fn bench_muse(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json
             let logits = m.prefill(&ids);
             p.push(n as f64 / t.elapsed().as_secs_f64());
             let t = Instant::now();
-            let mut cur = logits;
             let mut out_ids = Vec::with_capacity(tg);
-            for _ in 0..tg {
-                let id = ops::argmax(&cur) as u32;
-                anyhow::ensure!(cur[id as usize].is_finite(), "non-finite Muse Glimmer logit during bench");
-                out_ids.push(id);
-                if eos.contains(&id) { break; }
-                cur = m.try_step(id)?;
+            if tg > 0 {
+                let first_id = ops::argmax(&logits) as u32;
+                anyhow::ensure!(logits[first_id as usize].is_finite(), "non-finite Muse Glimmer logit during bench");
+                out_ids.push(first_id);
+                if !eos.contains(&first_id) {
+                    let mut cur_id = first_id;
+                    for _ in 1..tg {
+                        let next_id = if m.head_on_gpu() {
+                            m.try_step_greedy(cur_id)?
+                        } else {
+                            let cur = m.try_step(cur_id)?;
+                            let id = ops::argmax(&cur) as u32;
+                            anyhow::ensure!(cur[id as usize].is_finite(), "non-finite Muse Glimmer logit during bench");
+                            id
+                        };
+                        out_ids.push(next_id);
+                        if eos.contains(&next_id) { break; }
+                        cur_id = next_id;
+                    }
+                }
             }
             d.push(out_ids.len() as f64 / t.elapsed().as_secs_f64());
             if json_out.is_some() {
@@ -6709,6 +6747,7 @@ fn decode_from(r: &mut Decode, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mu
             }
             // Pure greedy without MTP or active penalties: GPU argmax avoids copying full logits.
             Decode::Regular(Runner::Gpu(g)) if free && smp.is_raw_greedy() => { ahead = Some(g.step_greedy(next)?); vec![next] }
+            Decode::Regular(Runner::Mixed(g)) if free && smp.is_raw_greedy() && g.head_on_gpu() => { ahead = Some(g.step_greedy(next)?); vec![next] }
             // `--parallel`: a slot's step waits for the scheduler, which may prefill other prompts first, so the token
             // is emitted before it is fed (else every request's first token waits for all queued prefills).
             Decode::Regular(Runner::Slot(_)) => { feed = true; vec![next] }
