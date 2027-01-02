@@ -201,7 +201,7 @@ pub struct NemoModel<'a> {
     pins: Vec<HostPins<'a>>,
     /// What the prompt chunks measured of the two ways to the experts off the card, and the chunk being read.
     ways: std::sync::Mutex<Pace>,
-    /// For tests: the hidden rows of the chunks of a `prefill_all`.
+    /// The normed trunk row of every token of a `prefill_hidden`.
     all: Option<Vec<Vec<f32>>>,
     /// Heap bytes of the MXFP8 matrices (`repack_fp8`) the `Mat`s point into: read through those `Mat`s only, never
     /// through this field. Declared last, so it drops after them; a `Mat` copied out of the model must not outlive it.
@@ -1817,8 +1817,8 @@ impl<'a> NemoModel<'a> {
             if self.force_host { self.chk.push(xs[0].clone()); }
         }
         let mut logits = vec![];
-        // A head reads the normed trunk row of every token; else only the last one is needed, and only when `want`.
-        let all = self.mtp.is_some();
+        // A head and `prefill_hidden` read the normed trunk row of every token; else only the last one is needed, and only when `want`.
+        let all = self.mtp.is_some() || self.all.is_some();
         let hs = if all || want { self.read(if all { &xs[..] } else { &xs[nt - 1..] }, &self.head_read, &self.out_norm) } else { vec![] };
         if want {
             let from = if self.all_logits { 0 } else { hs.len() - 1 };
@@ -1829,6 +1829,7 @@ impl<'a> NemoModel<'a> {
                 self.out_w.matvec(cur, &mut logits[at..]);
             }
         }
+        if let Some(a) = &mut self.all { a.extend_from_slice(&hs); }
         self.rows = if all { hs } else { vec![] };
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
@@ -2033,14 +2034,23 @@ impl<'a> NemoModel<'a> {
     /// For tests: how the last on-card chunk ran.
     #[doc(hidden)]
     pub fn chunk_ran(&self) -> ChunkRan { self.ways.lock().unwrap().last }
-    /// For tests: `prefill` that also returns the logits after every token of its on-card chunks.
+    /// For tests: `prefill` that returns the logits after every token.
     #[doc(hidden)]
     pub fn prefill_all(&mut self, toks: &[u32]) -> Result<Vec<Vec<f32>>> {
+        Ok(self.prefill_hidden(toks)?.iter().map(|h| self.head_logits(h)).collect())
+    }
+    /// `prefill` that returns the normed hidden row after every token, which `logits_of` turns into logits: the logits of a long
+    /// prompt's every token would not fit in memory.
+    pub fn prefill_hidden(&mut self, toks: &[u32]) -> Result<Vec<Vec<f32>>> {
         self.all = Some(vec![]);
         let last = self.prefill(toks);
         let hidden = self.all.take().unwrap_or_default();
-        last.map(|_| hidden.iter().map(|h| self.head_logits(h)).collect())
+        last?;
+        anyhow::ensure!(hidden.len() == toks.len(), "{} hidden rows for {} tokens", hidden.len(), toks.len());
+        Ok(hidden)
     }
+    /// The logits of rows of `prefill_hidden`, one row of the vocabulary after another.
+    pub fn logits_of(&self, hidden: &[&[f32]]) -> Vec<f32> { matvec_rows(&self.out_w, hidden) }
 
     /// The counts of the chunk that starts, for `way_end`.
     fn way_begin(&self, nt: usize, p0: usize) {
@@ -2512,9 +2522,10 @@ impl<'a> NemoModel<'a> {
         }
         if card { (self.kv_card, self.card_rows) = (true, p0 + 1); } else if self.kv_dev { self.dev_rows = p0 + nt; }
         let from = if !want { nt } else if self.all_logits { 0 } else { nt - 1 };
-        // An MTP head reads the normed trunk row of every token.
-        let all = self.mtp.is_some();
+        // An MTP head and `prefill_hidden` read the normed trunk row of every token.
+        let all = self.mtp.is_some() || self.all.is_some();
         let (logits, hs) = if want || all { nd.head(&lock(), &self.out_w, nt, from, all, cfg.eps).expect("nemochonk: head") } else { (vec![], vec![]) };
+        if let Some(a) = &mut self.all { a.extend_from_slice(&hs); }
         self.rows = hs;
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;

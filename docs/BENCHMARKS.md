@@ -4,7 +4,7 @@ Compare decode speed on the same weights. Open a row for the command, hardware,
 prefill results and caveats. The reference PC has an RTX 3060 12 GB, Ryzen 5 7600X
 and 32 GB RAM. Results vary with prompt length and available memory.
 
-[Quality checks](results/comparisons.md#quality-vs-llamacpp-qwen36-35b-a3b-ud-q3_k_m) · [More measurements](results/README.md) · [Run your own comparison](dev/compare-engines.md)
+[Quality checks](results/comparisons.md#quality-vs-llamacpp-qwen36-35b-a3b-ud-q3_k_m) · [NemoChonk vs the original model](results/comparisons.md#quality-vs-the-original-model-nemochonk-nano) · [More measurements](results/README.md) · [Run your own comparison](dev/compare-engines.md)
 
 | Model (file) | Decode, RustingStrata | Decode, llama.cpp | Other engine | Entry |
 |---|---|---|---|---|

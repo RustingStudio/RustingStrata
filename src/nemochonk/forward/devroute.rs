@@ -136,8 +136,8 @@ impl NemoModel<'_> {
             }
             self.route.as_ref().unwrap().copy_miss(&d).expect("nemochonk: miss counters to the host");
             let first = if !want { nt } else if self.all_logits { 0 } else { nt - 1 };
-            // An MTP head reads the normed trunk row of every token.
-            let all = self.mtp.is_some();
+            // An MTP head and `prefill_hidden` read the normed trunk row of every token.
+            let all = self.mtp.is_some() || self.all.is_some();
             let out = if want || all { nd.head(&d, &self.out_w, nt, first, all, cfg.eps).expect("nemochonk: head") } else {
                 d.parts[0].be.sync().expect("nemochonk: token sync");
                 (vec![], vec![])
@@ -152,6 +152,7 @@ impl NemoModel<'_> {
         };
         drop(d);
         if card { (self.kv_card, self.card_rows) = (true, p0 + nt); } else { self.dev_rows = p0 + nt; }
+        if let Some(a) = &mut self.all { a.extend_from_slice(&hs); }
         self.rows = hs;
         self.route_end();
         if std::env::var_os("STRATA_DS_PROF").is_some() {
