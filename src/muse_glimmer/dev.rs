@@ -38,21 +38,22 @@ fn global_vram(kv: &[Kv]) -> usize {
     kv.iter().filter(|c| !c.host && !c.window).map(Kv::bytes).sum()
 }
 
-/// Optional GPU output head (`out_part`, `out_norm`, `logits`).
+/// Optional GPU output head (`out_part`, `out_norm`, `logits`, `amax`).
 struct GpuOutHead {
     out_part: usize,
     out_norm: Buf,
     logits: Buf,
+    amax: Buf,
 }
 
-/// Staged GPU buffers prepared during Steps 4–5 of a CPU->GPU layer promotion before Step 7 commit.
+/// Staged GPU buffers prepared during Steps 4–5 of a CPU->GPU layer or head promotion before Step 7 commit.
 pub(super) struct PreparedMusePromotion {
     pub target_gpu_layers: usize,
     pub target_base: usize,
     pub new_layer_parts: Vec<usize>,
     pub new_norms: Vec<[Buf; 6]>,
     pub new_kv: Vec<Kv>,
-    pub new_head: Option<(usize, Buf, Buf)>,
+    pub new_head: Option<(usize, Buf, Buf, Buf)>,
     pub steps: Option<Vec<Option<Buf>>>,
     pub part: Option<Vec<Option<Buf>>>,
     pub row: (usize, usize),
@@ -151,8 +152,8 @@ impl MuseDev {
         Self::new_prefix(d, cfg, layers, layers.len(), Some((out_w, out_norm)), chunk)
     }
 
-    /// Prefix or full-GPU constructor: layers `0..gpu_layers` (`1 <= gpu_layers <= layers.len()`) on GPU,
-    /// with optional GPU output head `out_head_spec` when `gpu_layers == layers.len()`.
+    /// Prefix, head-only, or full-GPU constructor: layers `0..gpu_layers` (`0 <= gpu_layers <= layers.len()`)
+    /// on GPU, with independent optional GPU output head `out_head_spec`.
     pub fn new_prefix(
         d: &Dev,
         cfg: &MuseConfig,
@@ -164,10 +165,10 @@ impl MuseDev {
         if std::env::var("STRATA_MUSE_DEV").is_ok_and(|v| v == "0") {
             return None;
         }
-        if gpu_layers == 0 || gpu_layers > layers.len() {
+        if (gpu_layers == 0 && out_head_spec.is_none()) || gpu_layers > layers.len() {
             return None;
         }
-        if cfg.head_dim != 128 {
+        if gpu_layers > 0 && cfg.head_dim != 128 {
             crate::say!("Muse Glimmer GPU attention disabled: head_dim {} != 128", cfg.head_dim);
             return None;
         }
@@ -266,6 +267,7 @@ impl MuseDev {
                     out_part: op,
                     out_norm: d.small_f32_on(op, out_norm)?,
                     logits: out_be.zeros::<f32>(4 * out_w.rows).ok()?,
+                    amax: out_be.zeros::<u32>(4).ok()?,
                 })
             }
             _ => None,
@@ -315,20 +317,30 @@ impl MuseDev {
             }
         }
         // Warm up backend GEMM and GEMV scratch on first load before any tokens are stored.
-        for nt in [chunk, 1] {
-            let x = vec![0f32; nt * cfg.n_embd];
-            let res = match (out_head_spec, me.out_head.is_some()) {
-                (Some((out_w, _)), true) => {
-                    me.forward(d, cfg, layers, out_w, &x, 0, nt, false, nt - 1..nt, &[], |_| {})
-                        .map(|_| ())
+        if gpu_layers == 0 {
+            if let Some((out_w, _)) = out_head_spec {
+                let x = vec![0f32; cfg.n_embd];
+                if let Err(e) = me.project_host_hidden(d, cfg, out_w, &x, &[0]) {
+                    crate::say!("Muse Glimmer GPU head warmup failed: {e:#}");
+                    return None;
                 }
-                _ => me
-                    .forward_prefix(d, cfg, layers, &x, 0, nt, false, &[], |_, _| {})
-                    .map(|_| ()),
-            };
-            if let Err(e) = res {
-                crate::say!("Muse Glimmer on the GPU: {e:#}");
-                return None;
+            }
+        } else {
+            for nt in [chunk, 1] {
+                let x = vec![0f32; nt * cfg.n_embd];
+                let res = match (out_head_spec, me.out_head.is_some()) {
+                    (Some((out_w, _)), true) => {
+                        me.forward(d, cfg, layers, out_w, &x, 0, nt, false, nt - 1..nt, &[], |_| {})
+                            .map(|_| ())
+                    }
+                    _ => me
+                        .forward_prefix(d, cfg, layers, &x, 0, nt, false, &[], |_, _| {})
+                        .map(|_| ()),
+                };
+                if let Err(e) = res {
+                    crate::say!("Muse Glimmer on the GPU: {e:#}");
+                    return None;
+                }
             }
         }
         me.base = 0;
@@ -360,9 +372,13 @@ impl MuseDev {
             Some(h) => format!("out part {}", h.out_part),
             None => "out CPU".to_string(),
         };
-        format!(
-            "{}, {head_desc}, KV {vram_mb} MiB VRAM / {host_mb} MiB host",
+        let layer_summary = if parts.is_empty() {
+            "0 layers".to_string()
+        } else {
             parts.join(", ")
+        };
+        format!(
+            "{layer_summary}, {head_desc}, KV {vram_mb} MiB VRAM / {host_mb} MiB host"
         )
     }
 
@@ -707,6 +723,132 @@ impl MuseDev {
         Ok(out)
     }
 
+    /// Independent GPU output projection from host-resident hidden states `x` (`rows` selects which
+    /// token rows to project, avoiding full-prompt transfers when only the final token needs logits).
+    /// Returns raw (unscaled, uncapped) logits in row-major `[rows.len(), out_w.rows]`.
+    pub fn project_host_hidden(
+        &self,
+        d: &Dev,
+        cfg: &MuseConfig,
+        out_w: &Mat,
+        x: &[f32],
+        rows: &[usize],
+    ) -> anyhow::Result<Vec<f32>> {
+        use anyhow::Context;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let head = self
+            .out_head
+            .as_ref()
+            .context("MuseDev has no GPU output head")?;
+        let op = head.out_part;
+        let n = cfg.n_embd;
+        let mut h_in = Vec::with_capacity(rows.len() * n);
+        for &r in rows {
+            h_in.extend_from_slice(&x[r * n..(r + 1) * n]);
+        }
+        let bytes = 4 * h_in.len();
+        let (nb, no) = d
+            .scratch_on(op, &[bytes, bytes])
+            .context("no VRAM for independent GPU head scratch")?;
+        let xa = nb.addr() + no[0] as u64;
+        let na = nb.addr() + no[1] as u64;
+        let out_be = &*d.parts[op].be;
+        out_be.put(&h_in, &nb, no[0] / 4)?;
+        out_be.rms_norm(xa, n, head.out_norm.addr(), na, n, n, rows.len(), cfg.eps)?;
+        let mut out = Vec::with_capacity(rows.len() * out_w.rows);
+        let out_t = d.tensor(out_w.gpu.context("output.weight is not on GPU")?);
+        for t in (0..rows.len()).step_by(4) {
+            let k = (rows.len() - t).min(4);
+            out_be.gemvn(out_t, na + (4 * t * n) as u64, n, head.logits.addr(), out_w.rows, k)?;
+            out.extend(out_be.get::<f32>(&head.logits, 0, k * out_w.rows)?);
+        }
+        Ok(out)
+    }
+
+    /// Reduced-readback GPU greedy argmax from a single host hidden state (`n_embd` floats).
+    /// Transfers `4 * n_embd` bytes H2D and reads back only `4` bytes (`u32` token ID) D2H.
+    /// Mathematically equivalent to argmax after positive `logit_scale` + strictly monotonic `tanh` softcap.
+    pub fn project_host_hidden_greedy(
+        &self,
+        d: &Dev,
+        cfg: &MuseConfig,
+        out_w: &Mat,
+        x: &[f32],
+    ) -> anyhow::Result<u32> {
+        use anyhow::Context;
+        anyhow::ensure!(
+            cfg.logit_scale > 0.0,
+            "GPU greedy argmax requires positive logit_scale (got {})",
+            cfg.logit_scale
+        );
+        let head = self
+            .out_head
+            .as_ref()
+            .context("MuseDev has no GPU output head")?;
+        let op = head.out_part;
+        let n = cfg.n_embd;
+        anyhow::ensure!(x.len() == n, "hidden width mismatch ({} != {n})", x.len());
+        let bytes = 4 * n;
+        let (nb, no) = d
+            .scratch_on(op, &[bytes, bytes])
+            .context("no VRAM for independent GPU head scratch")?;
+        let xa = nb.addr() + no[0] as u64;
+        let na = nb.addr() + no[1] as u64;
+        let out_be = &*d.parts[op].be;
+        out_be.put(x, &nb, no[0] / 4)?;
+        out_be.rms_norm(xa, n, head.out_norm.addr(), na, n, n, 1, cfg.eps)?;
+        let out_t = d.tensor(out_w.gpu.context("output.weight is not on GPU")?);
+        out_be.gemvn(out_t, na, n, head.logits.addr(), out_w.rows, 1)?;
+        out_be.argmax_rows(head.logits.addr(), out_w.rows, 1, head.amax.addr())?;
+        let id = out_be.get::<u32>(&head.amax, 0, 1)?;
+        Ok(id[0])
+    }
+
+    /// Full-GPU single-token greedy pass (`0..n_layer` + GPU `out_w` + GPU `argmax_rows`, 4 B D2H).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_greedy(
+        &mut self,
+        d: &Dev,
+        cfg: &MuseConfig,
+        layers: &[LayerRef],
+        out_w: &Mat,
+        x: &[f32],
+        p0: usize,
+    ) -> anyhow::Result<u32> {
+        use anyhow::Context;
+        anyhow::ensure!(
+            cfg.logit_scale > 0.0,
+            "GPU greedy argmax requires positive logit_scale (got {})",
+            cfg.logit_scale
+        );
+        let (cur_p, cur_b, cur_addrs, sizes) =
+            self.run_gpu_layers(d, cfg, layers, x, p0, 1, false, &[], |_, _| {})?;
+        let head = self
+            .out_head
+            .as_ref()
+            .context("MuseDev has no GPU output head")?;
+        let op = head.out_part;
+        let n = cfg.n_embd;
+        let (_scr_b, [xa, na, ..]) = if cur_p != op {
+            let (nb, no) = d.scratch_on(op, &sizes).context("no VRAM for the head scratch")?;
+            let addrs: [u64; 9] = std::array::from_fn(|i| nb.addr() + no[i] as u64);
+            let h: Vec<f32> = d.parts[cur_p].be.get(&cur_b, 0, n)?;
+            d.parts[op].be.put(&h, &nb, 0)?;
+            (nb, addrs)
+        } else {
+            (cur_b, cur_addrs)
+        };
+        let out_be = &*d.parts[op].be;
+        out_be.rms_norm(xa, n, head.out_norm.addr(), na, n, n, 1, cfg.eps)?;
+        let out_t = d.tensor(out_w.gpu.context("the head left the GPU")?);
+        out_be.gemvn(out_t, na, n, head.logits.addr(), out_w.rows, 1)?;
+        out_be.argmax_rows(head.logits.addr(), out_w.rows, 1, head.amax.addr())?;
+        let id = out_be.get::<u32>(&head.amax, 0, 1)?;
+        Ok(id[0])
+    }
+
     /// Export active KV rows of GPU layer `il` (`il < self.gpu_layers`) to F32 host vectors for
     /// GPU->CPU demotion at token count `total_toks`. Returns `(cache_base, k_f32, v_f32)`.
     pub fn export_layer_kv_f32(
@@ -967,10 +1109,12 @@ impl MuseDev {
                     .small_f32_on(op, out_norm)
                     .context("failed uploading output_norm")?;
                 let lg_buf = out_be.zeros::<f32>(4 * out_w.rows)?;
+                let amax_buf = out_be.zeros::<u32>(4)?;
                 allocated_gpu_bytes = allocated_gpu_bytes
                     .saturating_add(on_buf.len())
-                    .saturating_add(lg_buf.len());
-                Some((op, on_buf, lg_buf))
+                    .saturating_add(lg_buf.len())
+                    .saturating_add(amax_buf.len());
+                Some((op, on_buf, lg_buf, amax_buf))
             }
             _ => None,
         };
@@ -1037,21 +1181,23 @@ impl MuseDev {
                 ex.layer_part.extend(prep.new_layer_parts);
                 ex.norms.extend(prep.new_norms);
                 ex.kv.extend(prep.new_kv);
-                if let Some((op, on, lg)) = prep.new_head {
+                if let Some((op, on, lg, amax)) = prep.new_head {
                     ex.out_head = Some(GpuOutHead {
                         out_part: op,
                         out_norm: on,
                         logits: lg,
+                        amax,
                     });
                 }
                 ex.gpu_layers = prep.target_gpu_layers;
                 Ok(None)
             }
             None => {
-                let out_head = prep.new_head.map(|(op, on, lg)| GpuOutHead {
+                let out_head = prep.new_head.map(|(op, on, lg, amax)| GpuOutHead {
                     out_part: op,
                     out_norm: on,
                     logits: lg,
+                    amax,
                 });
                 Ok(Some(Self {
                     gpu_layers: prep.target_gpu_layers,

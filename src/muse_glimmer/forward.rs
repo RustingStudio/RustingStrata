@@ -13,7 +13,7 @@ use crate::gpu_arena::{
     DeviceCapabilityDesc, DeviceLedger, DeviceSupport, ExecutionMode,
     HeadResourceDesc, LayerOwnership, LayerPlacementPlan, LayerResourceDesc, LayerTensorSpec,
     MigrationDirection, MigrationError, MigrationHysteresis, MigrationRecord, MigrationStep,
-    MigrationTransaction, MigrationTrigger, ModelPlacementDesc, PlacementControls,
+    MigrationTransaction, MigrationTrigger, ModelPlacementDesc, OutputHeadPolicy, PlacementControls,
     PlacementDiagnostics, PlacementRequest, PlacementStrategy, StorageStrategy,
     effective_placement_controls, select_adaptive_placement, sync_ledger_to_plan,
 };
@@ -336,13 +336,13 @@ fn build_muse_placement_desc_from_gguf(
     let out_ty = GgmlType::from_u32(out_t.ty)?;
     let head = HeadResourceDesc {
         tensors: vec![tensor_spec_from_bytes(g.bytes(out_t), out_ty)],
-        aux_device_bytes: standalone_alloc_bytes(4 * cfg.n_embd, gpu_name),
+        weight_quant: format!("{out_ty:?}"),
+        norm_device_bytes: standalone_alloc_bytes(4 * cfg.n_embd, gpu_name),
+        hidden_input_bytes: standalone_alloc_bytes(2 * 4 * cfg.n_embd, gpu_name),
+        argmax_bytes: standalone_alloc_bytes(4, gpu_name),
+        aux_device_bytes: 0,
         logits_scratch_bytes: standalone_alloc_bytes(4 * 4 * cfg.n_vocab, gpu_name),
-        support: if cfg.head_dim == 128 {
-            DeviceSupport::CpuAndGpu
-        } else {
-            DeviceSupport::CpuOnly
-        },
+        support: DeviceSupport::CpuAndGpu,
         ownership: LayerOwnership::ExclusiveModel,
     };
 
@@ -427,13 +427,13 @@ fn build_muse_placement_desc_from_loaded(
 
     let head = HeadResourceDesc {
         tensors: vec![tensor_spec_from_bytes(out_w.data, out_w.ty)],
-        aux_device_bytes: standalone_alloc_bytes(4 * cfg.n_embd, gpu_name),
+        weight_quant: format!("{:?}", out_w.ty),
+        norm_device_bytes: standalone_alloc_bytes(4 * cfg.n_embd, gpu_name),
+        hidden_input_bytes: standalone_alloc_bytes(2 * 4 * cfg.n_embd, gpu_name),
+        argmax_bytes: standalone_alloc_bytes(4, gpu_name),
+        aux_device_bytes: 0,
         logits_scratch_bytes: standalone_alloc_bytes(4 * 4 * cfg.n_vocab, gpu_name),
-        support: if cfg.head_dim == 128 {
-            DeviceSupport::CpuAndGpu
-        } else {
-            DeviceSupport::CpuOnly
-        },
+        support: DeviceSupport::CpuAndGpu,
         ownership: LayerOwnership::ExclusiveModel,
     };
 
@@ -620,15 +620,17 @@ impl<'a> MuseModel<'a> {
         let scr_bytes = super::dev::scratch_bytes(&cfg, chunk);
         let resolved_strat = controls.resolved_strategy();
 
-        // Probe GPU device 0 only when not explicitly forced to CPU-only.
-        let dev_cap = if resolved_strat == PlacementStrategy::Cpu {
+        // Probe GPU device 0 whenever GPU layers or GPU output head may be used.
+        let need_gpu_probe = resolved_strat != PlacementStrategy::Cpu
+            || controls.resolved_output_head() == OutputHeadPolicy::Gpu;
+        let dev_cap = if !need_gpu_probe {
             None
         } else if let Some(dev_mtx) = crate::deepseek::mat::dev::get() {
             let d = dev_mtx.lock().unwrap();
             let supports = cfg.head_dim == 128
                 && d.parts.first().is_some_and(|p| p.be.has_rope_pairs())
                 && !std::env::var("STRATA_MUSE_DEV").is_ok_and(|v| v == "0");
-            if supports {
+            if supports && controls.gpu_layers != Some(0) {
                 d.reserve_scratch_on(0, scr_bytes);
             }
             d.part_capability(0, supports)
@@ -708,13 +710,13 @@ impl<'a> MuseModel<'a> {
             });
         }
 
-        let want_gpu_head = actual_gpu_layers == cfg.n_layer && plan.head_device.is_gpu();
+        let want_gpu_head = plan.head_device.is_gpu();
         let mut out_w = if want_gpu_head {
             let loaded = Mat::load_on(g, "output.weight", 0)?;
             if loaded.host_only() {
                 ensure!(
-                    !req.require_full_gpu,
-                    "Muse Glimmer output.weight failed to upload for required FullGpu placement"
+                    !req.require_full_gpu && req.output_head_policy != OutputHeadPolicy::Gpu,
+                    "Muse Glimmer output.weight failed to upload for required GPU head placement"
                 );
                 Mat::load_host(g, "output.weight")?
             } else {
@@ -725,14 +727,13 @@ impl<'a> MuseModel<'a> {
         };
         let out_norm = vec_f32(g, "output_norm.weight")?;
 
-        // Build `MuseDev` for `0..actual_gpu_layers` when `actual_gpu_layers > 0`.
+        // Build `MuseDev` whenever GPU transformer layers OR GPU output head are active.
         let mut dev_engine = None;
-        if actual_gpu_layers > 0
+        if (actual_gpu_layers > 0 || !out_w.host_only())
             && let Some(dev_mtx) = crate::deepseek::mat::dev::get()
         {
             let d = dev_mtx.lock().unwrap();
-            let head_spec = (!out_w.host_only() && actual_gpu_layers == cfg.n_layer)
-                .then_some((&out_w, out_norm.as_slice()));
+            let head_spec = (!out_w.host_only()).then_some((&out_w, out_norm.as_slice()));
             dev_engine = MuseDev::new_prefix(
                 &d,
                 &cfg,
@@ -743,8 +744,8 @@ impl<'a> MuseModel<'a> {
             );
         }
 
-        if actual_gpu_layers > 0 && dev_engine.is_none() {
-            // Cleanly unload any uploaded matrices and fall back to CPU-only (unless strict/FullGpu).
+        if (actual_gpu_layers > 0 || !out_w.host_only()) && dev_engine.is_none() {
+            // Cleanly unload any uploaded matrices and fall back to CPU-only (unless strict/FullGpu/mandatory GPU head).
             if let Some(dev_mtx) = crate::deepseek::mat::dev::get() {
                 let mut d = dev_mtx.lock().unwrap();
                 if let Some(id) = out_w.gpu.take() {
@@ -759,8 +760,10 @@ impl<'a> MuseModel<'a> {
                 }
             }
             ensure!(
-                !req.require_full_gpu && !req.strict_manual,
-                "MuseDev initialization failed for required GPU placement ({actual_gpu_layers} GPU layers)"
+                !req.require_full_gpu
+                    && !req.strict_manual
+                    && req.output_head_policy != OutputHeadPolicy::Gpu,
+                "MuseDev initialization failed for required GPU placement ({actual_gpu_layers} GPU layers, head_gpu={want_gpu_head})"
             );
             actual_gpu_layers = 0;
         }
@@ -799,7 +802,7 @@ impl<'a> MuseModel<'a> {
         sync_ledger_to_plan(&mut ledger, &plan);
         let tracked_bytes = crate::deepseek::mat::dev::opened()
             .map(|dm| dm.lock().unwrap().bytes())
-            .filter(|_| actual_gpu_layers > 0);
+            .filter(|_| actual_gpu_layers > 0 || actual_gpu_head);
         let diag = PlacementDiagnostics::from_plan(
             ARCH,
             resolved_strat,
@@ -813,16 +816,17 @@ impl<'a> MuseModel<'a> {
                 crate::say!("Muse Glimmer GPU attention enabled: {}", md.summary());
             } else {
                 crate::say!(
-                    "Muse Glimmer mixed GPU/CPU execution enabled: {}/{} layers on GPU ({}), {} layers + head on CPU",
+                    "Muse Glimmer mixed GPU/CPU execution enabled: {}/{} layers on GPU ({}), {} layers on CPU, output_head={}",
                     actual_gpu_layers,
                     cfg.n_layer,
                     md.summary(),
-                    cfg.n_layer - actual_gpu_layers
+                    cfg.n_layer - actual_gpu_layers,
+                    if md.has_gpu_head() { "gpu" } else { "cpu" }
                 );
             }
         } else {
             crate::say!(
-                "Muse Glimmer CPU-only execution enabled: 0/{} layers on GPU",
+                "Muse Glimmer CPU-only execution enabled: 0/{} layers on GPU, output_head=cpu",
                 cfg.n_layer
             );
         }
@@ -873,12 +877,15 @@ impl<'a> MuseModel<'a> {
         self.cfg.n_layer.saturating_sub(self.gpu_layers)
     }
 
+    pub fn head_on_gpu(&self) -> bool {
+        self.dev.as_ref().is_some_and(MuseDev::has_gpu_head)
+    }
+
     pub fn execution_mode(&self) -> ExecutionMode {
-        if self.gpu_layers == 0 {
+        let head_gpu = self.head_on_gpu();
+        if self.gpu_layers == 0 && !head_gpu {
             ExecutionMode::CpuOnly
-        } else if self.gpu_layers == self.cfg.n_layer
-            && self.dev.as_ref().is_some_and(MuseDev::has_gpu_head)
-        {
+        } else if self.gpu_layers == self.cfg.n_layer && head_gpu {
             ExecutionMode::FullGpu
         } else {
             ExecutionMode::MixedCpuGpu
@@ -934,6 +941,7 @@ impl<'a> MuseModel<'a> {
             strategy: Some(PlacementStrategy::Mixed),
             gpu_layers: Some(self.gpu_layers),
             gpu_budget_bytes: None,
+            output_head: None,
             diagnostics: false,
         };
         let req = PlacementRequest::adaptive_default();
@@ -948,6 +956,8 @@ impl<'a> MuseModel<'a> {
             uma: true,
             arena_packing: false,
             supports_layer_kernels: false,
+            supports_head_kernels: false,
+            supports_gpu_argmax: false,
         };
         let d_ref = dev_cap.as_ref().unwrap_or(&dummy_cpu);
         let head_gpu = self.dev.as_ref().is_some_and(MuseDev::has_gpu_head);
@@ -1003,22 +1013,47 @@ impl<'a> MuseModel<'a> {
         &mut self,
         target_gpu_layers: usize,
     ) -> std::result::Result<MigrationRecord, MigrationError> {
+        self.migrate_placement(Some(target_gpu_layers), None)
+    }
+
+    /// Explicitly migrate the output projection (`lm_head`) between CPU and GPU without changing
+    /// the number of GPU-resident transformer layers.
+    pub fn migrate_output_head(
+        &mut self,
+        head_on_gpu: bool,
+    ) -> std::result::Result<MigrationRecord, MigrationError> {
+        self.migrate_placement(Some(self.gpu_layers), Some(head_on_gpu))
+    }
+
+    /// Explicitly migrate both transformer layer boundary and output head residency transactionally.
+    pub fn migrate_placement(
+        &mut self,
+        target_gpu_layers: Option<usize>,
+        target_head_on_gpu: Option<bool>,
+    ) -> std::result::Result<MigrationRecord, MigrationError> {
         self.ensure_placement_rt()?;
-        self.execute_migration(Some(target_gpu_layers), MigrationTrigger::ExplicitRequest)
-            .map(|opt| {
-                opt.unwrap_or(MigrationRecord {
-                    trigger: MigrationTrigger::ExplicitRequest,
-                    direction: MigrationDirection::NoChange {
-                        gpu_layers: self.gpu_layers,
-                    },
-                    from_gpu_layers: self.gpu_layers,
-                    to_gpu_layers: self.gpu_layers,
-                    head_on_gpu: self.dev.as_ref().is_some_and(MuseDev::has_gpu_head),
-                    peak_reserved_bytes: 0,
-                    kv_transferred_bytes: 0,
-                    token_pos: self.toks.len(),
-                })
+        let cur_head = self.head_on_gpu();
+        self.execute_migration(
+            target_gpu_layers,
+            target_head_on_gpu,
+            MigrationTrigger::ExplicitRequest,
+        )
+        .map(|opt| {
+            opt.unwrap_or(MigrationRecord {
+                trigger: MigrationTrigger::ExplicitRequest,
+                direction: MigrationDirection::NoChange {
+                    gpu_layers: self.gpu_layers,
+                },
+                from_gpu_layers: self.gpu_layers,
+                to_gpu_layers: self.gpu_layers,
+                from_head_on_gpu: cur_head,
+                head_on_gpu: cur_head,
+                head_changed: false,
+                peak_reserved_bytes: 0,
+                kv_transferred_bytes: 0,
+                token_pos: self.toks.len(),
             })
+        })
     }
 
     /// Update the artificial/effective GPU memory budget and rebalance layer residency when allowed
@@ -1036,12 +1071,13 @@ impl<'a> MuseModel<'a> {
             rt.req.manual_gpu_layers = None;
             rt.req.strict_manual = false;
         }
-        self.execute_migration(None, trigger)
+        self.execute_migration(None, None, trigger)
     }
 
     fn execute_migration(
         &mut self,
         target_gpu_layers: Option<usize>,
+        target_head_on_gpu: Option<bool>,
         trigger: MigrationTrigger,
     ) -> std::result::Result<Option<MigrationRecord>, MigrationError> {
         let chunk = self.placement_rt.as_ref().unwrap().chunk;
@@ -1061,16 +1097,16 @@ impl<'a> MuseModel<'a> {
             });
         }
 
-        // Refresh device capability if we are promoting from 0 GPU layers where `Dev` was not yet probed.
+        // Refresh device capability if we are promoting from 0 GPU layers/CPU head where `Dev` was not yet probed.
         if self.placement_rt.as_ref().unwrap().dev_cap.is_none()
-            && target_gpu_layers != Some(0)
+            && (target_gpu_layers != Some(0) || target_head_on_gpu == Some(true))
             && let Some(dev_mtx) = crate::deepseek::mat::dev::get()
         {
             let d = dev_mtx.lock().unwrap();
             let supports = self.cfg.head_dim == 128
                 && d.parts.first().is_some_and(|p| p.be.has_rope_pairs())
                 && !std::env::var("STRATA_MUSE_DEV").is_ok_and(|v| v == "0");
-            if supports {
+            if supports && target_gpu_layers != Some(0) {
                 d.reserve_scratch_on(0, scr_bytes);
             }
             let cap = d.part_capability(0, supports);
@@ -1102,10 +1138,12 @@ impl<'a> MuseModel<'a> {
             uma: true,
             arena_packing: false,
             supports_layer_kernels: false,
+            supports_head_kernels: false,
+            supports_gpu_argmax: false,
         };
 
         // Check hysteresis before reserving if automatic/budget trigger.
-        if target_gpu_layers.is_none() {
+        if target_gpu_layers.is_none() && target_head_on_gpu.is_none() {
             let rt = self.placement_rt.as_mut().unwrap();
             let d_ref = rt.dev_cap.as_ref().unwrap_or(&dummy_cpu);
             let candidate = crate::gpu_arena::plan_layer_placement(&rt.desc, Some(d_ref), &rt.req)
@@ -1124,13 +1162,14 @@ impl<'a> MuseModel<'a> {
         let tx = {
             let rt = self.placement_rt.as_mut().unwrap();
             let d_ref = rt.dev_cap.as_ref().unwrap_or(&dummy_cpu);
-            MigrationTransaction::begin(
+            MigrationTransaction::begin_with_head(
                 &rt.desc,
                 d_ref,
                 &rt.req,
                 &rt.plan,
                 &mut rt.ledger,
                 target_gpu_layers,
+                target_head_on_gpu,
                 trigger,
             )?
         };
@@ -1145,7 +1184,7 @@ impl<'a> MuseModel<'a> {
             let (new_plan, _) = tx.commit(&mut rt.ledger, old_k, 0, self.toks.len());
             let tracked = crate::deepseek::mat::dev::opened()
                 .map(|dm| dm.lock().unwrap().bytes())
-                .filter(|_| new_k > 0);
+                .filter(|_| new_k > 0 || new_head_gpu);
             rt.diag.update_from_plan(&new_plan, tracked);
             rt.plan = new_plan;
             return Ok(None);
@@ -1505,7 +1544,7 @@ impl<'a> MuseModel<'a> {
                 self.k_cache[il] = k_vec;
                 self.v_cache[il] = v_vec;
             }
-            if new_k == 0 {
+            if new_k == 0 && !new_head_gpu {
                 self.dev = None;
             } else if let Some(md) = &mut self.dev {
                 md.demote_to(new_k, new_head_gpu);
@@ -1693,9 +1732,22 @@ impl<'a> MuseModel<'a> {
         o
     }
 
-    fn logits_for(&self, x: &[f32], rows: &[usize]) -> Vec<Vec<f32>> {
+    fn logits_for(&mut self, x: &[f32], rows: &[usize]) -> Vec<Vec<f32>> {
         let cfg = &self.cfg;
         let n = cfg.n_embd;
+        if let (Some(md), Some(dev_mtx)) = (&self.dev, crate::deepseek::mat::dev::get())
+            && md.has_gpu_head()
+        {
+            let d = dev_mtx.lock().unwrap();
+            let raw = md
+                .project_host_hidden(&d, cfg, &self.out_w, x, rows)
+                .unwrap_or_else(|e| panic!("Muse Glimmer GPU output head projection failed: {e:#}"));
+            if let Some(rt) = &mut self.placement_rt {
+                rt.diag.record_head_hidden_transfer(rows.len() * n * std::mem::size_of::<f32>());
+                rt.diag.record_logits_readback(raw.len() * std::mem::size_of::<f32>());
+            }
+            return self.cap_logits(&raw);
+        }
         let mut h = vec![0f32; rows.len() * n];
         let mut tmp = vec![0f32; n];
         for (i, &t) in rows.iter().enumerate() {
@@ -1717,12 +1769,133 @@ impl<'a> MuseModel<'a> {
     }
 
     /// Controlled error check for callers wanting a non-panicking `Result` step interface.
+    /// Propagates unrecoverable `RetainedPoisoned` errors from adaptive rebalancing while allowing
+    /// recoverable migration rejections/rollbacks to continue inference on the valid prior state.
     pub fn try_step(&mut self, tok: u32) -> Result<Vec<f32>> {
         ensure!(
             !self.is_poisoned(),
             "MuseModel execution halted after unrecoverable device synchronization failure during layer migration"
         );
-        Ok(self.step(tok))
+        let out = self.forward_seq(&[(tok, None)], Want::Last);
+        self.finish_adaptive_boundary()?;
+        Ok(out.into_iter().next().unwrap_or_default())
+    }
+
+    /// Eligible unconstrained greedy decode step using reduced-readback GPU argmax (4 B D2H)
+    /// when a GPU output head is active, `capture_layers` is empty, and `logit_scale > 0`.
+    /// Falls back automatically to `try_step` + CPU argmax otherwise.
+    pub fn try_step_greedy(&mut self, tok: u32) -> Result<u32> {
+        ensure!(
+            !self.is_poisoned(),
+            "MuseModel execution halted after unrecoverable device synchronization failure during layer migration"
+        );
+        let can_gpu_argmax = self.head_on_gpu()
+            && self.capture_layers.is_empty()
+            && self.cfg.logit_scale > 0.0;
+        if !can_gpu_argmax {
+            let logits = self.try_step(tok)?;
+            return Ok(crate::ops::argmax(&logits) as u32);
+        }
+        let n = self.cfg.n_embd;
+        let eps = self.cfg.eps;
+        let post_eps = self.cfg.post_eps;
+        let n_layer = self.cfg.n_layer;
+        let p0 = self.toks.len();
+        self.toks.push(tok);
+        let mut raw = vec![0f32; n];
+        let mut x = vec![0f32; n];
+        self.tok_embd.row_into(tok as usize, &mut raw);
+        rms_norm(&raw, eps, &mut x);
+
+        let token_id = if self.gpu_layers == n_layer {
+            let dev_mtx = crate::deepseek::mat::dev::get()
+                .context("Dev unavailable for full-GPU greedy step")?;
+            let d = dev_mtx.lock().unwrap();
+            let refs = layer_refs(&self.layers);
+            let md = self.dev.as_mut().context("MuseDev missing in FullGpu greedy step")?;
+            let id = md.forward_greedy(&d, &self.cfg, &refs, &self.out_w, &x, p0)?;
+            if let Some(rt) = &mut self.placement_rt {
+                rt.diag.record_argmax_readback(std::mem::size_of::<u32>());
+            }
+            id
+        } else {
+            let cpu_start = self.gpu_layers;
+            if cpu_start > 0 {
+                let dev_mtx = crate::deepseek::mat::dev::get()
+                    .context("Dev unavailable for mixed GPU prefix greedy step")?;
+                let d = dev_mtx.lock().unwrap();
+                let refs = layer_refs(&self.layers);
+                let md = self.dev.as_mut().context("MuseDev missing in mixed greedy step")?;
+                x = md.forward_prefix(&d, &self.cfg, &refs, &x, p0, 1, false, &[], |_, _| {})?;
+                if let Some(rt) = &mut self.placement_rt {
+                    rt.diag.record_handoff(n * std::mem::size_of::<f32>());
+                }
+            }
+            let (nh, nkv, hd) = (self.cfg.n_head, self.cfg.n_head_kv, self.cfg.head_dim);
+            let (qw, kvw) = (nh * hd, nkv * hd);
+            let angles = rope_table(p0, 1, hd, self.cfg.rope_base);
+            let mut tmp_n = vec![0f32; n];
+            let mut tmp = vec![0f32; hd];
+            for il in cpu_start..n_layer {
+                let l = &self.layers[il];
+                let mut nrm = vec![0f32; n];
+                rms_norm_w(&x, &l.attn_norm, eps, &mut nrm);
+                let [mut q, mut k, v, mut gate] = project([l.wq, l.wk, l.wv, l.wgate], &nrm, 1, false);
+                let roped = self.cfg.rope[il];
+                for h in q[..qw].chunks_exact_mut(hd) {
+                    rms_norm_w(h, &l.q_norm, eps, &mut tmp);
+                    h.copy_from_slice(&tmp);
+                    if roped { rotate(h, &angles); }
+                }
+                for h in k[..kvw].chunks_exact_mut(hd) {
+                    rms_norm_w(h, &l.k_norm, eps, &mut tmp);
+                    h.copy_from_slice(&tmp);
+                    if roped { rotate(h, &angles); }
+                }
+                self.k_cache[il].extend_from_slice(&k);
+                self.v_cache[il].extend_from_slice(&v);
+                let mut att = self.attention(il, &q, p0, 1);
+                for (a, g) in att.iter_mut().zip(&mut gate) { *a *= sigmoid(*g); }
+                let [ao] = project([l.wo], &att, 1, false);
+                let mut an = vec![0f32; n];
+                rms_norm_w(&ao, &l.post_attn_norm, post_eps, &mut tmp_n);
+                for j in 0..n { an[j] = tmp_n[j] + x[j]; }
+                let mut fnrm = vec![0f32; n];
+                rms_norm_w(&an, &l.ffn_norm, eps, &mut fnrm);
+                let fd = ffn(l.ffn_gate, l.ffn_up, l.ffn_down, &fnrm, 1, false);
+                let mut xn = vec![0f32; n];
+                rms_norm_w(&fd, &l.post_ffw_norm, post_eps, &mut tmp_n);
+                for j in 0..n { xn[j] = tmp_n[j] + an[j]; }
+                x = xn;
+            }
+            self.trim_cache();
+            let dev_mtx = crate::deepseek::mat::dev::get()
+                .context("Dev unavailable for independent GPU head greedy step")?;
+            let d = dev_mtx.lock().unwrap();
+            let md = self.dev.as_ref().context("MuseDev missing for GPU head greedy step")?;
+            let id = md.project_host_hidden_greedy(&d, &self.cfg, &self.out_w, &x)?;
+            if let Some(rt) = &mut self.placement_rt {
+                rt.diag.record_head_hidden_transfer(n * std::mem::size_of::<f32>());
+                rt.diag.record_argmax_readback(std::mem::size_of::<u32>());
+            }
+            id
+        };
+        if let Some(rt) = &mut self.placement_rt {
+            rt.hysteresis.tick_step();
+        }
+        self.finish_adaptive_boundary()?;
+        Ok(token_id)
+    }
+
+    fn finish_adaptive_boundary(&mut self) -> Result<()> {
+        match self.maybe_rebalance_adaptive() {
+            Ok(_) => Ok(()),
+            Err(err @ MigrationError::RetainedPoisoned { .. }) => Err(anyhow::Error::new(err)),
+            Err(err) => {
+                crate::detail!("Muse Glimmer adaptive rebalance skipped/rolled back: {err}");
+                Ok(())
+            }
+        }
     }
 
     /// Forward `seq` tokens, appending their K/V rows (and captured layer features).
@@ -1908,7 +2081,7 @@ impl<'a> MuseModel<'a> {
         if !should_check {
             return Ok(None);
         }
-        self.execute_migration(None, MigrationTrigger::BudgetUpdate)
+        self.execute_migration(None, None, MigrationTrigger::BudgetUpdate)
     }
 
     pub fn step_opt(&mut self, tok: u32, want: bool) -> Vec<f32> {
@@ -1916,7 +2089,9 @@ impl<'a> MuseModel<'a> {
         if let Some(rt) = self.placement_rt.as_mut() {
             rt.hysteresis.tick_step();
         }
-        let _ = self.maybe_rebalance_adaptive();
+        if let Err(err @ MigrationError::RetainedPoisoned { .. }) = self.maybe_rebalance_adaptive() {
+            panic!("MuseModel halted after unrecoverable adaptive migration failure: {err}");
+        }
         out.into_iter().next().unwrap_or_default()
     }
 
@@ -1941,7 +2116,9 @@ impl<'a> MuseModel<'a> {
         if let Some(rt) = self.placement_rt.as_mut() {
             rt.hysteresis.tick_step();
         }
-        let _ = self.maybe_rebalance_adaptive();
+        if let Err(err @ MigrationError::RetainedPoisoned { .. }) = self.maybe_rebalance_adaptive() {
+            panic!("MuseModel halted after unrecoverable adaptive migration failure: {err}");
+        }
         logits
     }
 
