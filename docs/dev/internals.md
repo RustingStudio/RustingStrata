@@ -94,7 +94,7 @@ and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention
 ## NemoChonk Nano GPU paths
 
 `STRATA_NEMO_FAST=1` and its neighbours, as they run. The user-facing summary is in
-[MODELS.md](../MODELS.md#gpu-paths-fast-mode).
+[nemochonk.md](nemochonk.md#gpu-paths-fast-mode).
 
 ### Prompt and decode
 
