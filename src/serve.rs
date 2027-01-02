@@ -670,6 +670,8 @@ pub fn send(c: &mut std::net::TcpStream, status: &str, ty: &str, b: &str) {
 /// writes the whole reply to a POST /v1/chat/completions and returns what it did. An error is returned before
 /// anything is written.
 pub type Own<'a> = Box<dyn FnMut(&mut std::net::TcpStream, &ChatRequest) -> anyhow::Result<Done> + 'a>;
+/// An `Own` that answers several requests at once, each on a thread of its own.
+pub type Shared<'a> = std::sync::Arc<dyn Fn(&mut std::net::TcpStream, &ChatRequest) -> anyhow::Result<Done> + Send + Sync + 'a>;
 
 pub fn key_ok(auth: &str, key: &str) -> bool {
     if key.is_empty() { return false; }
@@ -1018,6 +1020,8 @@ pub struct ChatRequest {
     pub owner: u64,
     /// The handler wrote the stream's head itself: an error it returns then goes out as a line of the stream.
     pub head_out: std::cell::Cell<bool>,
+    /// When a `Shared` model took the request, after the wait for its turn.
+    pub taken: std::cell::Cell<Option<std::time::Instant>>,
 }
 
 pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
@@ -1122,7 +1126,7 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         dry_multiplier: num("dry_multiplier", |f| (0.0..=5.0).contains(&f), "a number in [0, 5]")?,
         dry_base: num("dry_base", |f| f > 1.0 && f <= 4.0, "a number in (1, 4]")?,
         dry_allowed_length: int("dry_allowed_length", 1)?.map(|n| n as usize), seed: int("seed", 0)?, stop,
-        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, #[cfg(feature = "cvec")] cvec, head_sent: false, owner: 0, head_out: Default::default() })
+        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, #[cfg(feature = "cvec")] cvec, head_sent: false, owner: 0, head_out: Default::default(), taken: Default::default() })
 }
 
 impl ChatRequest {

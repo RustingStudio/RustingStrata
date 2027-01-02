@@ -5,6 +5,7 @@
 mod dev;
 pub mod dflash;
 pub mod forward;
+mod room;
 #[cfg(test)]
 mod tiny;
 
@@ -577,8 +578,7 @@ fn next_block(block: usize, accepted: usize, max: usize) -> (usize, usize) {
 }
 
 fn decode_tokens(
-    m: &mut forward::MuseModel,
-    mut df: Option<&mut dflash::MuseDFlash>,
+    v: &mut impl room::Feed,
     tok: &Tokenizer,
     lim: &mut Option<crate::grammar::Constraint>,
     mut logits: Vec<f32>,
@@ -588,13 +588,12 @@ fn decode_tokens(
 ) -> (Vec<u32>, bool) {
     let eos = tok.eos_ids();
     let spec_on = lim.is_none() && std::env::var("STRATA_MUSE_SPEC").or_else(|_| std::env::var("STRATA_SPEC")).ok().as_deref() != Some("0");
-    if lim.is_some() { df = None; }
     let fixed = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|v| v.parse::<usize>().ok());
-    let max_block = df.as_ref().map_or(2, |d| d.block_size.max(2));
+    let max_block = v.block().map_or(2, |b| b.max(2));
     let mut block = fixed.unwrap_or(4).clamp(2, max_block);
-    let mut pause = 0;
-    let has_drafter = df.is_some() && spec_on;
-    if !has_drafter { m.take_pending_feats(); }
+    let mut pause = 0usize;
+    let has_drafter = v.block().is_some() && spec_on;
+    v.start(has_drafter);
     let (mut out, mut shown) = (Vec::new(), 0usize);
     let mut emit = |out: &[u32], shown: &mut usize| -> bool {
         tok.next_piece(out, shown).unwrap_or_default().is_none_or(|s| piece(&s))
@@ -606,32 +605,22 @@ fn decode_tokens(
         if !emit(&out, &mut shown) { break; }
         if out.len() >= n { break; }
         let rem = n - out.len();
-        if pause > 0 {
-            // Keep the target features. The next draft commits them in a single batch.
-            pause -= 1;
-        } else if let Some(dflash) = df.as_deref_mut() && spec_on && rem >= 2 {
-            let feats = m.take_pending_feats();
-            dflash.commit_ctx(&feats);
-            let k_eff = rem.min(block - 1);
-            let draft = dflash.draft_block(next, m, k_eff);
-            if !draft.is_empty() {
-                let (accepted, next_logits) = m.verify_greedy(next, &draft, &eos);
-                if fixed.is_none() && draft.len() == block - 1 {
-                    (block, pause) = next_block(block, accepted.len(), max_block);
-                }
-                drafts.0 += draft.len();
-                drafts.1 += accepted.len();
-                logits = next_logits;
-                for t in accepted {
-                    out.push(t);
-                    if !emit(&out, &mut shown) { return (out, false); }
-                    if out.len() >= n { return (out, false); }
-                }
-                continue;
-            }
+        // While it pauses the target features are kept. The next draft commits them in a single batch.
+        let k = if !has_drafter || pause > 0 { 0 } else { rem.min(block - 1) };
+        pause = pause.saturating_sub(1);
+        let (drafted, accepted, next_logits) = v.feed(next, if rem >= 2 { k } else { 0 }, &eos);
+        logits = next_logits;
+        if drafted == 0 { continue; }
+        if fixed.is_none() && drafted == block - 1 {
+            (block, pause) = next_block(block, accepted.len(), max_block);
         }
-        logits = m.step(next);
-        if !has_drafter { m.take_pending_feats(); }
+        drafts.0 += drafted;
+        drafts.1 += accepted.len();
+        for t in accepted {
+            out.push(t);
+            if !emit(&out, &mut shown) { return (out, false); }
+            if out.len() >= n { return (out, false); }
+        }
     }
     (out, false)
 }
@@ -667,7 +656,7 @@ pub fn generate(
     });
     let mut drafts = (0, 0);
     let mut no_lim = None;
-    decode_tokens(&mut m, df.as_mut(), &tok, &mut no_lim, logits, n.min(max_ctx - seq.len()), &mut drafts, show);
+    decode_tokens(&mut room::Alone { m: &mut m, df: df.as_mut() }, &tok, &mut no_lim, logits, n.min(max_ctx - seq.len()), &mut drafts, show);
     println!();
     Ok(())
 }
@@ -728,7 +717,7 @@ pub fn chat(
         });
         let mut drafts = (0, 0);
         let mut no_lim = None;
-        let (out, _) = decode_tokens(&mut m, df.as_mut(), &tok, &mut no_lim, logits, n.min(max_ctx - seq.len()), &mut drafts, |_| true);
+        let (out, _) = decode_tokens(&mut room::Alone { m: &mut m, df: df.as_mut() }, &tok, &mut no_lim, logits, n.min(max_ctx - seq.len()), &mut drafts, |_| true);
         let raw = tok.decode(&out).unwrap_or_default();
         let parsed = parse_reply(&raw, false);
         let shown = if parsed.content.is_empty() { parsed.reasoning.trim() } else { parsed.content.trim() };
@@ -740,6 +729,9 @@ pub fn chat(
     Ok(())
 }
 
+/// The chat of `rustingstrata serve`, and how many requests it answers at once (`parallel`, at most two). Earlier conversations wait in up
+/// to `cache_ram` bytes of host memory.
+#[allow(clippy::too_many_arguments)]
 pub fn serve<'a>(
     g: &'a Gguf,
     tok: &'a Tokenizer,
@@ -748,29 +740,36 @@ pub fn serve<'a>(
     draft_model: Option<std::path::PathBuf>,
     think_default: bool,
     cache_ram: usize,
-) -> Result<crate::serve::Own<'a>> {
+    parallel: usize,
+) -> Result<(crate::serve::Shared<'a>, usize)> {
     use serde_json::json;
     gpu_defaults();
     let mut m = forward::MuseModel::new(g)?;
     let mut df = draft_model.as_deref().map(dflash::MuseDFlash::open).transpose()?;
     if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); }
+    let seats = if parallel > 1 && m.open_second() { 2 } else { 1 };
+    if parallel > seats {
+        if seats == 2 { crate::say!("muse-glimmer answers at most two requests at once: --parallel counts as 2"); }
+        else { crate::say!("warning: muse-glimmer answers two requests at once only with the whole model on the GPU and VRAM for a second K/V cache: --parallel is ignored"); }
+    }
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); if let Some(d) = df.as_mut() { d.reset(); } })?;
     let projector = mmproj.as_deref().map(crate::vision::VisionProjector::open).transpose()?;
     if let Some(p) = &projector { crate::vision::validate_projection(p.cfg(), m.cfg.n_embd)?; }
     let max_ctx = m.cfg.n_ctx;
-    let mut lot = forward::talk::Lot::new(cache_ram);
     let user = tok.encode(&format!("{START}user{MESSAGE}")).unwrap_or_default();
-    let mut req_n = 0u64;
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
-        req_n += 1;
+    let has_projector = projector.is_some();
+    let count = std::sync::atomic::AtomicU64::new(0);
+    let room = room::Room::new(m, df, projector, seats, cache_ram);
+    Ok((std::sync::Arc::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+        let req_n = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let id = format!("chatcmpl-{req_n}");
         let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let (mut grids, mut embs) = (vec![], vec![]);
         for msg in &q.messages {
             for src in &msg.images {
-                let p = projector.as_ref().context("this server has no --mmproj")?;
+                ensure!(has_projector, "this server has no --mmproj");
                 let img = crate::vision::load_image(src)?;
-                let (feats, nx, ny) = crate::vision::encode_image(p, &img)?;
+                let (feats, nx, ny) = crate::vision::encode_image(room.lock().projector.as_ref().unwrap(), &img)?;
                 grids.push((nx, ny));
                 embs.push(feats);
             }
@@ -783,19 +782,32 @@ pub fn serve<'a>(
         ensure!(!ids.is_empty(), "cannot encode prompt");
         ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
-        let t = std::time::Instant::now();
-        let keep_seq = if has_images { m.leave(&mut lot, &mut df); 0 } else { m.turn_to(&mut lot, &ids, q.owner, &mut df) };
-        let start = ids.windows(user.len().max(1)).rposition(|w| w == user);
-        let mark = if lot.room > 0 && !has_images { m.mark_at(keep_seq, start, ids.len()) } else { None };
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::read_prompt(c, q, name, ids.len(), || {
-            crate::term::reused(keep_seq);
-            Ok(m.prefill_marked(&seq[keep_seq..], mark, |m| {
-                if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats); }
-            }))
+        let (mut chair, keep_seq, logits, t, prefill_s) = crate::serve::read_prompt(c, q, name, ids.len(), || -> Result<_> {
+            let (chair, mut f) = room.take_seat(&ids, q.owner)?;
+            let t = std::time::Instant::now();
+            q.taken.set(Some(t));
+            let keep = if has_images { f.begin_bare(chair.i); 0 } else { f.begin(chair.i, &ids, q.owner) };
+            crate::term::reused(keep);
+            let keeps = f.lot.room > 0 && !has_images;
+            let start = ids.windows(user.len().max(1)).rposition(|w| w == user);
+            let mark = if keeps { f.m.mark_at(keep, start, ids.len()) } else { None };
+            let mut at = keep;
+            let logits = loop {
+                let n = f.piece(chair.i, ids.len() - at);
+                let g = &mut *f;
+                let flush = |m: &mut forward::MuseModel<'a>| m.feed_drafter(&mut g.df);
+                if at + n == ids.len() { break g.m.prefill_marked(&seq[at..], mark, flush); }
+                g.m.read_on(&seq[at..at + n], mark, flush);
+                crate::serve::check_prefill()?;
+                at += n;
+                f = room.pause(f, chair.i);
+            };
+            if keeps { f.m.prompt_read(); }
+            f.reply(chair.i);
+            drop(f);
+            Ok((chair, keep, logits, t, t.elapsed().as_secs_f64()))
         })?;
-        if lot.room > 0 && !has_images { m.prompt_read(); }
-        let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let mut drafts = (0, 0);
         let mut alive = std::time::Instant::now();
@@ -805,7 +817,7 @@ pub fn serve<'a>(
             let _ = write!(c, "data: {}\n\n", chunk(json!({"role": "assistant", "content": ""}), None));
         }
         let mut stream = StreamReply::default();
-        let (out, stopped) = decode_tokens(&mut m, df.as_mut(), tok, &mut lim, logits, n, &mut drafts, |piece| {
+        let (out, stopped) = decode_tokens(&mut chair, tok, &mut lim, logits, n, &mut drafts, |piece| {
             if !q.stream { return true; }
             stream.push(piece, tools_allowed, &q.stop, |reasoning, delta| {
                 let body = if reasoning { json!({"reasoning_content": delta}) } else { json!({"content": delta}) };
@@ -813,6 +825,8 @@ pub fn serve<'a>(
                 write!(c, "data: {}\n\n", chunk(body, None)).is_ok()
             }) && crate::serve::held(c, &mut alive)
         });
+        // The next request can have the seat while this one writes the rest.
+        drop(chair);
         let raw = tok.decode(&out).unwrap_or_default();
         let mut parsed = parse_reply(&raw, tools_allowed);
         let mut stop_hit = stopped;
@@ -859,7 +873,7 @@ pub fn serve<'a>(
             crate::serve::send(c, "200 OK", "application/json", &b.to_string());
         }
         Ok(d)
-    }))
+    }), seats))
 }
 
 #[cfg(test)]

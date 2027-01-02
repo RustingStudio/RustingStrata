@@ -187,7 +187,15 @@ pub struct MuseModel<'a> {
     marks: Vec<talk::Mark>,
     owner: u64,
     keeps: bool,
+    /// No features for a drafter: none drafts in this reply.
+    pub mute: bool,
+    /// The second conversation (`open_second`).
+    side: Option<Side>,
 }
+
+/// What `MuseModel` holds of a conversation beside its K/V rows on the GPU.
+#[derive(Default)]
+struct Side { toks: Vec<u32>, pending_feats: Vec<Vec<f32>>, end: usize, marks: Vec<talk::Mark>, owner: u64, keeps: bool, mute: bool }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Want { None, Last, All }
@@ -249,7 +257,7 @@ fn layer_refs<'m, 'a>(layers: &'m [Layer<'a>]) -> Vec<LayerRef<'m, 'a>> {
 }
 
 /// Prompt tokens a forward pass takes.
-fn prompt_chunk() -> usize {
+pub(super) fn prompt_chunk() -> usize {
     std::env::var("STRATA_MUSE_CHUNK").ok().or_else(|| std::env::var("STRATA_DS_CHUNK").ok())
         .and_then(|v| v.parse::<usize>().ok()).unwrap_or(256).max(1)
 }
@@ -325,6 +333,8 @@ impl<'a> MuseModel<'a> {
             marks: Vec::new(),
             owner: 0,
             keeps: false,
+            mute: false,
+            side: None,
             cfg,
         };
         if let Some(d) = crate::deepseek::mat::dev::get() {
@@ -346,6 +356,9 @@ impl<'a> MuseModel<'a> {
 
     pub fn take_pending_feats(&mut self) -> Vec<Vec<f32>> { std::mem::take(&mut self.pending_feats) }
 
+    /// The captured positions that no one has taken.
+    pub fn feats(&self) -> usize { self.pending_feats.len() }
+
     /// Raw token embedding (DFlash's anchor token; the target's embedding norm is not applied here).
     pub fn embed_tok(&self, tok: u32, out: &mut [f32]) {
         self.tok_embd.row_into(tok as usize, out);
@@ -362,6 +375,7 @@ impl<'a> MuseModel<'a> {
         self.pending_feats.clear();
         self.marks.clear();
         self.end = 0;
+        self.mute = false;
         if let (Some(m), Some(d)) = (&mut self.dev, crate::deepseek::mat::dev::get()) { m.reset(&d.lock().unwrap(), &self.cfg); }
     }
 
@@ -398,6 +412,7 @@ impl<'a> MuseModel<'a> {
     /// Reuse as much of the cached token prefix as safely possible for `ids`, returning the number of cached tokens kept.
     /// Always leaves at least 1 token in `ids[keep..]` so the caller can compute next-token logits.
     pub fn reuse_prefix(&mut self, ids: &[u32], allow_rewind: bool) -> usize {
+        self.mute = false;
         if !self.toks.is_empty() && self.toks.len() < ids.len() && ids.starts_with(&self.toks) {
             return self.toks.len();
         }
@@ -482,6 +497,66 @@ impl<'a> MuseModel<'a> {
         }).collect()
     }
 
+    fn embed(&self, seq: &[(u32, Option<&[f32]>)]) -> Vec<f32> {
+        let (n, eps) = (self.cfg.n_embd, self.cfg.eps);
+        let mut x = vec![0f32; seq.len() * n];
+        let mut raw = vec![0f32; n];
+        for ((id, emb), normed) in seq.iter().zip(x.chunks_exact_mut(n)) {
+            if let Some(e) = emb {
+                assert_eq!(e.len(), n, "embedding width mismatch");
+                rms_norm(e, eps, normed);
+            } else {
+                self.tok_embd.row_into(*id as usize, &mut raw);
+                rms_norm(&raw, eps, normed);
+            }
+        }
+        x
+    }
+
+    /// Room for a second conversation beside the first, which `swap_seats` changes with it. False: not every layer is on the GPU, or no VRAM.
+    pub fn open_second(&mut self) -> bool {
+        let (Some(m), Some(d)) = (&mut self.dev, crate::deepseek::mat::dev::get()) else { return false };
+        let open = m.open_second(&d.lock().unwrap(), &self.cfg);
+        if open { self.side = Some(Side::default()); }
+        open
+    }
+
+    pub fn swap_seats(&mut self) {
+        let (Some(m), Some(s)) = (&mut self.dev, &mut self.side) else { return };
+        m.swap();
+        std::mem::swap(&mut self.toks, &mut s.toks);
+        std::mem::swap(&mut self.pending_feats, &mut s.pending_feats);
+        std::mem::swap(&mut self.end, &mut s.end);
+        std::mem::swap(&mut self.marks, &mut s.marks);
+        std::mem::swap(&mut self.owner, &mut s.owner);
+        std::mem::swap(&mut self.keeps, &mut s.keeps);
+        std::mem::swap(&mut self.mute, &mut s.mute);
+    }
+
+    /// One step for both conversations: the token `mine` of the one at work and `other` of the second. Their logits.
+    pub fn step_both(&mut self, mine: u32, other: u32) -> [Vec<f32>; 2] {
+        for _ in 0..2 {
+            if self.dev.as_ref().is_some_and(|d| d.shifts(self.toks.len(), 1)) { self.mark_end(); }
+            self.swap_seats();
+        }
+        let x = self.embed(&[(mine, None), (other, None)]);
+        let (Some(m), Some(s)) = (&mut self.dev, &mut self.side) else { unreachable!("step_both without open_second") };
+        let (n, p) = (self.cfg.n_embd, [self.toks.len(), s.toks.len()]);
+        self.toks.push(mine);
+        s.toks.push(other);
+        let mut feats = [vec![], vec![]];
+        let layers: &[usize] = if self.mute && s.mute { &[] } else { &self.capture_layers };
+        let d = crate::deepseek::mat::dev::get().expect("the device forward was built on it").lock().unwrap();
+        let raw = m.forward(&d, &self.cfg, &layer_refs(&self.layers), &self.out_w, &x, p[0], Some(p[1]), 2, true, 0..2, layers, |f| {
+            for (o, row) in feats.iter_mut().zip(f.chunks_exact(n)) { o.extend_from_slice(row); }
+        }).unwrap_or_else(|e| panic!("Muse Glimmer on the GPU, two conversations at {p:?}: {e:#}"));
+        drop(d);
+        let [a, b] = feats;
+        if !layers.is_empty() && !self.mute { self.pending_feats.push(a); }
+        if !layers.is_empty() && !s.mute { s.pending_feats.push(b); }
+        self.cap_logits(&raw).try_into().expect("two rows of logits")
+    }
+
     /// Forward `seq` tokens, appending their K/V rows (and captured layer features).
     fn forward_seq(&mut self, seq: &[(u32, Option<&[f32]>)], want: Want) -> Vec<Vec<f32>> {
         let nt = seq.len();
@@ -494,33 +569,19 @@ impl<'a> MuseModel<'a> {
         let post_eps = cfg.post_eps;
         let p0 = self.toks.len();
         for (id, _) in seq { self.toks.push(*id); }
-        let capture = !self.capture_layers.is_empty();
+        let capture = !self.capture_layers.is_empty() && !self.mute;
         if capture { self.pending_feats.reserve(nt); }
         let mut chunk_feats: Vec<Vec<f32>> = if capture {
             (0..nt).map(|_| Vec::with_capacity(self.capture_layers.len() * n)).collect()
         } else { Vec::new() };
 
         // Input embeddings, then the norm over them (weightless RMS norm in the graph's `embd_norm`).
-        let mut x = vec![0f32; nt * n];
-        {
-            let mut raw = vec![0f32; n];
-            let mut normed = vec![0f32; n];
-            for (t, (id, emb)) in seq.iter().enumerate() {
-                if let Some(e) = emb {
-                    assert_eq!(e.len(), n, "embedding width mismatch");
-                    rms_norm(e, eps, &mut normed);
-                } else {
-                    self.tok_embd.row_into(*id as usize, &mut raw);
-                    rms_norm(&raw, eps, &mut normed);
-                }
-                x[t * n..(t + 1) * n].copy_from_slice(&normed);
-            }
-        }
+        let mut x = self.embed(seq);
 
         if let Some(m) = &mut self.dev {
             let d = crate::deepseek::mat::dev::get().expect("the device forward was built on it").lock().unwrap();
             let rows = match want { Want::None => 0..0, Want::Last => nt - 1..nt, Want::All => 0..nt };
-            let raw = m.forward(&d, cfg, &layer_refs(&self.layers), &self.out_w, &x, p0, nt, verify, rows, &self.capture_layers, |f| {
+            let raw = m.forward(&d, cfg, &layer_refs(&self.layers), &self.out_w, &x, p0, None, nt, verify, rows, if capture { &self.capture_layers } else { &[] }, |f| {
                 for (t, row) in f.chunks_exact(n).enumerate() { chunk_feats[t].extend_from_slice(row); }
             }).unwrap_or_else(|e| panic!("Muse Glimmer on the GPU, {nt} tokens at {p0}: {e:#}"));
             if capture { self.pending_feats.extend(chunk_feats); }
@@ -639,17 +700,22 @@ impl<'a> MuseModel<'a> {
         self.prefill_marked(seq, None, flush)
     }
 
-    /// `prefill_seq_with` that keeps the sliding-window layers' rows at position `mark`, when a chunk ends there.
-    pub fn prefill_marked(&mut self, seq: &[(u32, Option<&[f32]>)], mark: Option<usize>, mut flush: impl FnMut(&mut Self)) -> Vec<f32> {
-        let Some((last, head)) = seq.split_last() else { return Vec::new() };
-        let chunk = prompt_chunk();
-        for c in head.chunks(chunk) {
-            if crate::serve::prefill_cancelled() { return vec![]; }
+    /// A part of a prompt that goes on after it: `prefill_marked` without logits. False: the client is gone.
+    pub fn read_on(&mut self, seq: &[(u32, Option<&[f32]>)], mark: Option<usize>, mut flush: impl FnMut(&mut Self)) -> bool {
+        for c in seq.chunks(prompt_chunk()) {
+            if crate::serve::prefill_cancelled() { return false; }
             self.forward_seq(c, Want::None);
             crate::term::prefilled(c.len());
             if mark == Some(self.toks.len()) { self.mark(self.toks.len()); }
             if !self.capture_layers.is_empty() { flush(self); }
         }
+        true
+    }
+
+    /// `prefill_seq_with` that keeps the sliding-window layers' rows at position `mark`, when a chunk ends there.
+    pub fn prefill_marked(&mut self, seq: &[(u32, Option<&[f32]>)], mark: Option<usize>, mut flush: impl FnMut(&mut Self)) -> Vec<f32> {
+        let Some((last, head)) = seq.split_last() else { return Vec::new() };
+        if !self.read_on(head, mark, &mut flush) { return vec![]; }
         let logits = self.forward_seq(std::slice::from_ref(last), Want::Last).into_iter().next().unwrap_or_default();
         if !self.capture_layers.is_empty() { flush(self); }
         logits
@@ -782,6 +848,8 @@ mod tests {
             marks: vec![],
             owner: 0,
             keeps: false,
+            mute: false,
+            side: None,
         }
     }
 

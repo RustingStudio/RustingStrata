@@ -346,7 +346,7 @@ rustingstrata serve --backend vulkan --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
 ```
 
 On HIP, when every layer fits in VRAM, the whole model runs on the GPU. UD-Q3_K_XL (14.1 GB) does on a 16 GB card with
-`--vram-margin 2000`: on an RX 9070 XT it reads a prompt at about 800 tok/s and decodes at 34 tok/s, up to 8192 tokens.
+`--vram-margin 2000`, or a lower margin where a desktop uses the card too (600 with 1.6 GB taken): on an RX 9070 XT it reads a prompt at about 800 tok/s and decodes at 34 tok/s, up to 8192 tokens.
 Otherwise, and on CUDA and Vulkan, the attention and its K/V cache stay on the CPU, and the log says so.
 
 The K/V cache takes about 170 MB for the sliding-window layers plus 13 KB a token for the 13 global ones, half of that
@@ -354,12 +354,18 @@ with `--kv q8`. The global part grows with the conversation. Layers that no long
 which the GPU reads over PCIe: at 65000 tokens, with 4 of the 13 moved, decode is 21 tok/s.
 `STRATA_MUSE_KV_MB=<MiB>` caps the VRAM the global layers take, and `STRATA_MUSE_DEV=0` goes back to CPU attention.
 
-`serve` answers one request at a time and keeps earlier conversations in RAM, up to `--cache-ram` MB (on the GPU 13 KB a token and up
+`serve` keeps earlier conversations in RAM, up to `--cache-ram` MB (on the GPU 13 KB a token and up
 to 350 MB for the sliding-window layers of a long one; twice that with CPU attention). Clients that take turns go on where they
 were, also when they leave the thinking out of the history, and a new conversation starts behind a system prompt that another one
 has read. The ones unused the longest go first, also when less than 2 GiB of RAM is available. `--cache-ram 0` keeps only the
 last conversation. Requests with images are read from the start. With two conversations of 10,000-12,000 tokens that take turns, the
 first token of a follow-up comes after 0.5-0.65 s instead of 14-16 s (HIP, RX 9070 XT, UD-Q3_K_XL).
+
+`serve --parallel 2` answers two requests at once when the whole model runs on the GPU (HIP); a higher number counts as 2. It takes
+another 170 MB of VRAM and the second conversation's 13 KB a token. Each step feeds one token of both replies, without a drafter; a reply
+that is alone drafts as usual. Two replies together come to 53-57 tok/s against 34, so each one alone is slower: 26-29 tok/s. A prompt that
+comes while a reply is being written is read in pieces of 2048 tokens, and the reply goes on for a second between them: its stream is
+silent for just under 3 s at a time, and a prompt of 12,000 tokens takes about 5 s longer.
 
 Text generation was tested on CUDA and Vulkan with the INT4-Q4_K GGUF. Image input is experimental and needs a matching `--mmproj`.
 Use the chat completions endpoint for serving.

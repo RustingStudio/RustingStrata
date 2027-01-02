@@ -6688,7 +6688,8 @@ fn finish_openai_text(
 fn answer(s: &str) -> String { s.rsplit_once("</think>").map_or(s, |x| x.1).trim().to_string() }
 
 /// A model `serve` has loaded.
-struct Loaded<'a> { r: Runner<'a>, tok: &'a Tokenizer, tpl: Template, jinja: Option<&'a Jinja>, name: String, target: ModelTarget }
+/// `shared`: the chat of a model outside the main engine that answers several requests at once (`serve_shared`).
+struct Loaded<'a> { r: Runner<'a>, shared: Option<serve::Shared<'a>>, tok: &'a Tokenizer, tpl: Template, jinja: Option<&'a Jinja>, name: String, target: ModelTarget }
 
 /// A model of `serve --router`, its file found (`resolve_model`).
 struct Routed { alias: String, path: PathBuf, engine: Engine, ctx_given: bool, device_given: bool, forced: Vec<String> }
@@ -6801,6 +6802,7 @@ impl Serving {
     fn serve(&self, mut l: Option<&mut Loaded>, e: &Engine) -> Next {
         if l.is_some() { *self.asleep.lock().unwrap() = None; }
         if let Some(l) = l.as_deref_mut() && matches!(&l.r, Runner::Gpu(g) if g.slots() > 1) { return self.serve_slots(l, e); }
+        if let Some(l) = l.as_deref_mut() && l.shared.is_some() { return self.serve_shared(l, e); }
         let rx = self.rx.lock().unwrap();
         let mut last = Instant::now();
         loop {
@@ -7206,7 +7208,7 @@ impl Serving {
     /// up to `TMAX` slots share a forward.
     fn serve_slots(&self, l: &mut Loaded, e: &Engine) -> Next {
         use std::sync::mpsc::{TryRecvError, channel};
-        let Loaded { r, tok, tpl, jinja, name, target } = l;
+        let Loaded { r, tok, tpl, jinja, name, target, .. } = l;
         let Runner::Gpu(g) = r else { unreachable!() };
         let (tx, jobs) = channel::<Job>();
         let (next, live) = (std::sync::Mutex::new(None), std::sync::atomic::AtomicUsize::new(0));
@@ -7232,7 +7234,7 @@ impl Serving {
                             let (tx, lost, failing, tok, tpl, jinja, name, target, next, live, last) = (tx.clone(), lost.clone(), failing.clone(), &**tok, *tpl, *jinja, name.clone(), target.clone(), &next, &live, &last);
                             sc.spawn(move || {
                                 let chat = self.wants_model(&q);
-                                let mut l = Loaded { r: Runner::Slot(Client { tx, lost, failing, slot: None, owner: 0, #[cfg(feature = "cvec")] cvec: self.cvec_on.load(Relaxed), conn: None, started: None }), tok, tpl, jinja, name, target };
+                                let mut l = Loaded { r: Runner::Slot(Client { tx, lost, failing, slot: None, owner: 0, #[cfg(feature = "cvec")] cvec: self.cvec_on.load(Relaxed), conn: None, started: None }), shared: None, tok, tpl, jinja, name, target };
                                 let mut nx = None;
                                 // A panic still gives back the counts below, so the model thread can switch models.
                                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(c, q, Some(&mut l), e, self, i, &mut nx)))
@@ -7411,6 +7413,55 @@ impl Serving {
                 }
                 s.dispatch(g, &jobs, &tx, &self.stats, None, &mut || intake(&mut open, &mut wake));
             }
+        });
+        match (next.into_inner().unwrap(), wake) { (Some(Action::Load(p, w)), _) => Next::Load(p, w), (Some(Action::Unload(w)), _) => Next::Unload(w), (None, Some(p)) => Next::Wake(p), (None, None) if idle => Next::Idle, _ => Next::Stop }
+    }
+}
+
+impl Serving {
+    /// `serve` with a model outside the main engine that answers several requests at once (`Loaded::shared`): `handle` runs on a thread for
+    /// each request, and the model makes the ones wait that it has no room for.
+    fn serve_shared(&self, l: &Loaded, e: &Engine) -> Next {
+        use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+        let Loaded { shared, tok, tpl, jinja, name, target, .. } = l;
+        let chat = shared.as_ref().unwrap();
+        let (next, live, last) = (std::sync::Mutex::new(None), std::sync::atomic::AtomicUsize::new(0), std::sync::Mutex::new(Instant::now()));
+        let (mut idle, mut wake, mut open) = (false, None, true);
+        let rx = self.rx.lock().unwrap();
+        std::thread::scope(|sc| loop {
+            if open && self.stopped() { say!("stopped"); open = false; }
+            let quiet = live.load(Relaxed) == 0;
+            // A load or unload waits for the replies in progress, and no request starts any more.
+            if !open || wake.is_some() || next.lock().unwrap().is_some() {
+                if quiet { break; }
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            if quiet && self.idle.lock().unwrap().is_some_and(|d| last.lock().unwrap().elapsed() >= d) { idle = true; break; }
+            let parked = self.parked.lock().unwrap().take();
+            let (c, q, i, hold) = match parked.map_or_else(|| rx.recv_timeout(Duration::from_millis(50)), Ok) {
+                Ok(x) => x,
+                Err(Timeout) => continue,
+                Err(Disconnected) => { open = false; continue; }
+            };
+            // It names another model.
+            if let Some(p) = self.other(&q, Some(target)) { *self.parked.lock().unwrap() = Some((c, q, i, hold)); wake = Some(p); continue; }
+            live.fetch_add(1, Relaxed);
+            let (next, live, last) = (&next, &live, &last);
+            sc.spawn(move || {
+                let asks = self.wants_model(&q);
+                let mut l = Loaded { r: Runner::Own(Box::new(|c, q| chat(c, q))), shared: Some(chat.clone()), tok, tpl: *tpl, jinja: *jinja, name: name.clone(), target: target.clone() };
+                let mut nx = None;
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(c, q, Some(&mut l), e, self, i, &mut nx)));
+                // As where the model answers on the main thread: a panic leaves it in an unknown state and ends the process.
+                let Ok(res) = res else { say!("request {i}: panicked, the server ends"); std::process::exit(101) };
+                drop((l, hold));
+                self.waiting.fetch_sub(1, Relaxed);
+                if let Err(e) = res { say!("request {i}: {e:#}"); serve::exit_if_gpu_dead(&e); }
+                if let Some(action) = nx { queue_action(next, action); }
+                if asks { *last.lock().unwrap() = Instant::now(); }
+                live.fetch_sub(1, Relaxed);
+            });
         });
         match (next.into_inner().unwrap(), wake) { (Some(Action::Load(p, w)), _) => Next::Load(p, w), (Some(Action::Unload(w)), _) => Next::Unload(w), (None, Some(p)) => Next::Wake(p), (None, None) if idle => Next::Idle, _ => Next::Stop }
     }
@@ -7622,6 +7673,8 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     #[cfg(feature = "cvec")]
     let _cvec_own = engine.install_own_cvec(arch)?;
     let (aux_g, m);
+    let mut slots = 1;
+    let mut shared = None;
     let mut r = if _own.is_some() {
         aux_g = match arch {
             rusting_strata::nemochonk::ARCH => open_mtp_gguf(engine.nemo_head_path())?,
@@ -7639,7 +7692,12 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
             rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
             rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,
             rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default, engine.nemo_head(&g, &aux_g), mmproj.as_deref())?,
-            rusting_strata::muse_glimmer::ARCH => rusting_strata::muse_glimmer::serve(&g, &tok, &name, mmproj, engine.draft_model.clone(), engine.think_default, engine.cache_ram << 20)?,
+            rusting_strata::muse_glimmer::ARCH => {
+                let (chat, n) = rusting_strata::muse_glimmer::serve(&g, &tok, &name, mmproj, engine.draft_model.clone(), engine.think_default, engine.cache_ram << 20, engine.parallel)?;
+                slots = n;
+                if n > 1 { shared = Some(chat.clone()); }
+                Box::new(move |c, q| chat(c, q))
+            }
             _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
                 max_ctx: 0, sampler: engine.sampler(), seed: engine.seed, thinking_budget: engine.thinking_budget, think_default: engine.think_default,
                 mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()? }, Some(s.stats.clone()))?,
@@ -7712,13 +7770,13 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         st.finish_request();
         (st.backend, st.device, st.ctx, st.slots) = match &r {
             Runner::Gpu(g) => (g.gpu.name().into(), g.parts().map(|p| p.gpu.device()).collect::<Vec<_>>().join(" + "), engine.ctx, g.slots()),
-            Runner::Own(_) => { let d = rusting_strata::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), rusting_strata::ctx_limit(st.ctx_train.unwrap_or(0) as usize), 1) }
+            Runner::Own(_) => { let d = rusting_strata::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), rusting_strata::ctx_limit(st.ctx_train.unwrap_or(0) as usize), slots) }
             _ => (r.backend_name().into(), String::new(), engine.ctx, 1),
         };
         st.own = matches!(r, Runner::Own(_));
         gpu_stats(&r, &mut st);
     }
-    let mut l = Loaded { r, tok: &tok, tpl: if _own.is_some() { Template::Xml } else { tpl }, jinja: jinja.as_ref(), name: name.clone(), target: target.clone() };
+    let mut l = Loaded { r, shared, tok: &tok, tpl: if _own.is_some() { Template::Xml } else { tpl }, jinja: jinja.as_ref(), name: name.clone(), target: target.clone() };
     // The Raon GGUF's steering levels, with the default RaonConfig uses when it names none (src/raon/mod.rs:115).
     let raon_names: Option<Vec<String>> = (arch == rusting_strata::raon::ARCH && g.meta.contains_key("raon1.reasoning_effort.alpha")).then(|| {
         g.meta.get("raon1.reasoning_effort.names")
@@ -8387,13 +8445,15 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             if let Runner::Own(chat) = r {
                 req.head_sent = head_sent;
                 req.owner = who.id;
+                // The progress counters are server-wide.
+                if l.shared.is_some() { req.return_progress = false; }
                 if s.max_tokens < usize::MAX { req.max_tokens = Some(req.max_tokens.unwrap_or(s.max_tokens).min(s.max_tokens)); }
                 say!("request {i}: {method} {p} key={key_name} model={name} messages={} stream={} tools={}", req.messages.len(), req.stream, req.tools.len());
                 s.stats.lock().unwrap().busy += 1;
                 let t = Instant::now();
                 let hits0 = rusting_strata::nemochonk::forward::expert_hits();
                 let res = chat(&mut w, &req);
-                let total_ms = t.elapsed().as_secs_f64() * 1e3;
+                let total_ms = req.taken.get().unwrap_or(t).elapsed().as_secs_f64() * 1e3;
                 let mut st = s.stats.lock().unwrap();
                 st.busy -= 1;
                 if res.as_ref().is_err_and(vram_short) { st.last_error = Some("out of memory"); }

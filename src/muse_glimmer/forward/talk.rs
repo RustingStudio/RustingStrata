@@ -73,6 +73,13 @@ impl Lot {
         self.parked.push(s);
         while !self.parked.is_empty() && (self.parked.iter().map(Session::bytes).sum::<usize>() > self.room || crate::memory::available_ram().is_some_and(|r| r < SPARE)) { self.parked.remove(0); }
     }
+    /// Where the parked conversation that has the most of `ids` for `owner` goes on, and its index. `window`, `swa`: as for `goes_on`.
+    fn best(&self, ids: &[u32], owner: u64, window: usize, swa: usize) -> Option<((usize, Option<usize>), usize)> {
+        self.parked.iter().enumerate().filter(|x| x.1.owner == owner).map(|(i, s)| {
+            (goes_on(s.at, window, &s.marks, swa, shared(&s.toks, ids).min(s.df.as_ref().map_or(usize::MAX, |d| d.rows()))), i)
+        }).max_by_key(|x| x.0.0).filter(|x| x.0.0 > 0)
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize { self.parked.len() }
 }
@@ -154,10 +161,37 @@ impl MuseModel<'_> {
         }
     }
 
-    fn park(&mut self, df: &Option<MuseDFlash>) -> Session {
+    /// Where this conversation goes on for the prompt `ids` of `owner`: as `goes_on`.
+    fn held(&self, ids: &[u32], owner: u64, df: &Option<MuseDFlash>) -> (usize, Option<usize>) {
+        if !self.keeps || self.owner != owner { return (0, None); }
+        // The drafter lacks the rows of a reply that was written without it.
+        let rows = df.as_ref().map_or(usize::MAX, |d| d.rows() + self.pending_feats.len());
+        goes_on(self.swa_at(), self.cfg.window, &self.marks, self.swa_layer(), shared(&self.toks, &ids[..ids.len().saturating_sub(1)]).min(rows))
+    }
+
+    /// How many tokens of `ids` this conversation saves `owner`, and how many a parked one does.
+    pub fn saves(&self, lot: &Lot, ids: &[u32], owner: u64, df: &Option<MuseDFlash>) -> (usize, usize) {
+        let parked = lot.best(&ids[..ids.len().saturating_sub(1)], owner, self.cfg.window, self.swa_layer());
+        (self.held(ids, owner, df).0, parked.map_or(0, |x| x.0.0))
+    }
+
+    /// The features not seen yet go to the drafter.
+    pub fn feed_drafter(&mut self, df: &mut Option<MuseDFlash>) {
+        let feats = self.take_pending_feats();
+        if let Some(d) = df { d.commit_ctx(&feats); }
+    }
+
+    /// A copy of this conversation waits in `lot`, for another one with the same beginning.
+    pub fn lend(&mut self, lot: &mut Lot, df: &mut Option<MuseDFlash>) {
+        self.feed_drafter(df);
+        let s = self.park(df);
+        lot.push(s);
+    }
+
+    fn park(&self, df: &Option<MuseDFlash>) -> Session {
         let n = self.toks.len();
         let rows = self.rows(0, n, |_| true);
-        Session { toks: self.toks.clone(), end: self.end, owner: self.owner, at: self.swa_at(), rows, marks: std::mem::take(&mut self.marks), df: df.as_ref().map(|d| d.state()) }
+        Session { toks: self.toks.clone(), end: self.end, owner: self.owner, at: self.swa_at(), rows, marks: self.marks.clone(), df: df.as_ref().map(|d| d.state()) }
     }
 
     /// The first `n` tokens of `s` in place of the conversation the model holds.
@@ -179,14 +213,10 @@ impl MuseModel<'_> {
             self.reset();
             if let Some(d) = df { d.reset(); }
         }
-        let feats = self.take_pending_feats();
-        if let Some(d) = df { d.commit_ctx(&feats); }
-        let (window, swa, limit) = (self.cfg.window, self.swa_layer(), ids.len().saturating_sub(1));
-        // The drafter lacks the rows of a reply that was written without it.
-        let held = if self.owner != owner { (0, None) } else { goes_on(self.swa_at(), window, &self.marks, swa, shared(&self.toks, &ids[..limit]).min(df.as_ref().map_or(usize::MAX, |d| d.rows()))) };
-        let best = lot.parked.iter().enumerate().filter(|x| x.1.owner == owner).map(|(i, s)| {
-            (goes_on(s.at, window, &s.marks, swa, shared(&s.toks, &ids[..limit]).min(s.df.as_ref().map_or(usize::MAX, |d| d.rows()))), i)
-        }).max_by_key(|x| x.0.0).filter(|x| x.0.0 > held.0);
+        self.feed_drafter(df);
+        self.mute = false;
+        let held = self.held(ids, owner, df);
+        let best = lot.best(&ids[..ids.len().saturating_sub(1)], owner, self.cfg.window, self.swa_layer()).filter(|x| x.0.0 > held.0);
         // A turn of the same conversation goes on near the end of its last prompt, or repeats it.
         let same = |n: usize, end: usize| n + SLACK >= end;
         let keep = match best {
@@ -217,8 +247,7 @@ impl MuseModel<'_> {
 
     /// The model's conversation waits in `lot`, and the model is empty: what comes cannot be kept (images).
     pub fn leave(&mut self, lot: &mut Lot, df: &mut Option<MuseDFlash>) {
-        let feats = self.take_pending_feats();
-        if let Some(d) = df { d.commit_ctx(&feats); }
+        self.feed_drafter(df);
         if lot.room > 0 && self.keeps && self.toks.len() >= LOT_MIN { let s = self.park(df); lot.push(s); }
         self.reset();
         self.keeps = false;

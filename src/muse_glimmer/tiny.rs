@@ -978,5 +978,111 @@ fn conversations_take_turns() {
     let mut m = MuseModel::new(&g).unwrap();
     assert!(m.has_dev(), "the whole model on the GPU");
     take_turns("hip", &mut m, 16, GPU_LOGIT_TOL);
+    // The same beside a second conversation, which stays as it is.
+    assert!(m.open_second());
+    let (ids, reply) = (text(300, 20), text(3, 21));
+    m.reset();
+    m.prefill(&ids);
+    let want = m.prefill(&reply);
+    m.reset();
+    m.swap_seats();
+    m.prefill(&ids);
+    m.swap_seats();
+    take_turns("hip, second seat", &mut m, 16, GPU_LOGIT_TOL);
+    m.swap_seats();
+    assert_logits_close("the conversation in the other seat", &want, &m.prefill(&reply), GPU_LOGIT_TOL, false);
     eprintln!("EXECUTED: hip");
+}
+
+/// Two replies at once on the card, each against the same tokens alone: steps of both, prompts read in pieces beside a reply, a beginning
+/// taken from a conversation at work, and a third request that waits for a seat.
+#[test]
+fn two_conversations_decode_together() {
+    use super::room::{Feed, Room};
+    if selected_backends().is_some_and(|s| !s.iter().any(|n| n == "hip")) || !crate::backend::open(Some("hip"), 0).is_ok_and(|b| b.has_rope_pairs()) {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let g = open_tiny_gguf("together");
+    let _lock = env_lock();
+    crate::deepseek::mat::dev::free();
+    let _env = EnvGuard::new(&[("STRATA_DS_GPU", Some("1")), ("STRATA_DS_BACKEND", Some("hip")), ("STRATA_MUSE_DEV", Some("1")), ("STRATA_MUSE_CHUNK", Some("16"))]);
+    let mut m = MuseModel::new(&g).unwrap();
+    assert!(m.open_second());
+    // Replies longer than the window caches, which move at different times.
+    let steps = 200;
+    let sys = text(700, 30);
+    let prompts: Vec<Vec<u32>> = vec![[&sys[..], &text(40, 31)].concat(), [&sys[..], &text(75, 32)].concat(), text(3000, 33)];
+    let replies: Vec<Vec<u32>> = (0..3).map(|i| text(steps, 40 + i)).collect();
+    let alone: Vec<Vec<Vec<f32>>> = prompts.iter().zip(&replies).map(|(p, r)| {
+        m.reset();
+        let first = m.prefill(p);
+        std::iter::once(first).chain(r.iter().map(|&t| m.step(t))).collect()
+    }).collect();
+
+    // The steps themselves, with captured features for one of the two.
+    m.reset();
+    m.set_capture_layers(vec![0, 3]);
+    m.prefill(&prompts[0]);
+    m.take_pending_feats();
+    m.swap_seats();
+    m.prefill(&prompts[1]);
+    m.take_pending_feats();
+    m.mute = true;
+    for t in 0..steps {
+        let [b, a] = m.step_both(replies[1][t], replies[0][t]);
+        assert_logits_close(&format!("step {t}, first"), &alone[0][t + 1], &a, GPU_LOGIT_TOL, false);
+        assert_logits_close(&format!("step {t}, second"), &alone[1][t + 1], &b, GPU_LOGIT_TOL, false);
+    }
+    assert_eq!((m.feats(), m.toks.len()), (0, prompts[1].len() + steps));
+    m.swap_seats();
+    let both = m.take_pending_feats();
+    assert_eq!((both.len(), m.toks.len()), (steps, prompts[0].len() + steps));
+    m.reset();
+    m.prefill(&prompts[0]);
+    m.take_pending_feats();
+    for &t in &replies[0] { m.step(t); }
+    assert_feats_close("features", &m.take_pending_feats(), &both, GPU_FEAT_TOL);
+    m.set_capture_layers(vec![]);
+    m.reset();
+    m.swap_seats();
+    m.reset();
+
+    let room = Room::new(m, None, None, 2, 1 << 30);
+    let kept = Mutex::new(vec![0; 3]);
+    std::thread::scope(|s| {
+        for i in 0..3 {
+            let (room, prompts, replies, alone, kept) = (&room, &prompts, &replies, &alone, &kept);
+            s.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(150 * i as u64));
+                let ids = &prompts[i];
+                let (mut chair, mut f) = room.take_seat(ids, 0).unwrap();
+                let keep = f.begin(chair.i, ids, 0);
+                kept.lock().unwrap()[i] = keep;
+                let seq: Vec<(u32, Option<&[f32]>)> = ids.iter().map(|&t| (t, None)).collect();
+                let mark = f.m.mark_at(keep, Some(700), ids.len());
+                let mut at = keep;
+                let first = loop {
+                    let n = f.piece(chair.i, ids.len() - at);
+                    if at + n == ids.len() { break f.m.prefill_marked(&seq[at..], mark, |_| {}); }
+                    assert!(f.m.read_on(&seq[at..at + n], mark, |_| {}));
+                    at += n;
+                    f = room.pause(f, chair.i);
+                };
+                f.m.prompt_read();
+                f.reply(chair.i);
+                drop(f);
+                chair.start(false);
+                assert_logits_close(&format!("request {i}, prompt"), &alone[i][0], &first, GPU_LOGIT_TOL, false);
+                for (t, &tok) in replies[i].iter().enumerate() {
+                    let (_, _, l) = chair.feed(tok, 0, &[]);
+                    assert_logits_close(&format!("request {i}, step {t}"), &alone[i][t + 1], &l, GPU_LOGIT_TOL, false);
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                }
+            });
+        }
+    });
+    let kept = kept.into_inner().unwrap();
+    eprintln!("EXECUTED: hip, kept {kept:?}");
+    assert_eq!((kept[0], kept[1]), (0, sys.len() / 16 * 16), "the second request starts behind the system prompt of the first");
 }
