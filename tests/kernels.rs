@@ -2358,6 +2358,38 @@ fn gemv_partial_superblocks_and_q2_0() {
     }
 }
 
+/// The prompt GEMM of a BF16 or MXFP8 matrix over 300 positions (on Vulkan with cooperative matrices `gemm_h`, tiles
+/// of 256 x 128): a full and a partial tile of positions, 136 rows (a partial tile), MXFP8 blocks of 33 bytes at every
+/// offset in a word, BF16 rows of 320 values (K steps of 64 that are not a multiple of 128). f16 inputs as gemm_f.
+#[test]
+fn prompt_gemm_large_tiles_match_reference() {
+    let (rows, m) = (136, 300);
+    for (ty, cols) in [(GgmlType::MXFP8, 384), (GgmlType::BF16, 384), (GgmlType::BF16, 320)] {
+        let mut data = random_tensor(ty, rows, cols, 5);
+        // No E4M3 NaN codes (0x7F, 0xFF): the dequantizers read them as 0, and repacked BF16 holds none.
+        if ty == GgmlType::MXFP8 { for (i, b) in data.iter_mut().enumerate() { if i % 33 != 0 && *b & 0x7F == 0x7F { *b = 0; } } }
+        let t = Tensor { ty, cols, rows, data: &data, scale: 0.5 };
+        let x = xs(m * cols);
+        let mut wr = vec![0f32; cols];
+        for (bk, gpu) in common::backends() {
+            if !ty.gpu(bk) { continue; }
+            let gpu = &*gpu;
+            let mut want = vec![0f32; m * rows];
+            for r in 0..rows {
+                t.row(r, &mut wr);
+                for (i, xv) in x.chunks(cols).enumerate() {
+                    want[i * rows + r] = wr.iter().zip(xv).map(|(a, b)| f16_in(bk, *a / 0.5) * f16_in(bk, *b)).sum::<f32>() * 0.5;
+                }
+            }
+            let w = gpu.upload(&t).unwrap();
+            let (dx, dy) = (up(gpu, &x), gpu.zeros::<f32>(m * rows).unwrap());
+            gpu.gemm_dense(&w, m, dx.addr(), cols, dy.addr(), rows, 0).unwrap();
+            let e = rel_l2(&down::<f32>(gpu, &dy), &want);
+            assert!(e <= 1e-4, "{bk} {} cols {cols}: prompt GEMM rel err {e}", ty.name());
+        }
+    }
+}
+
 /// Q6_K rows of an odd number of super-blocks (768 columns: 630 bytes a row): every other row starts 2 bytes off a
 /// word, where the kernels shift the quants out of three aligned words. The model tensors of the other tests are all
 /// word-aligned. 6146 rows: enough for a dense launch to read several rows a warp, with a partial last block.

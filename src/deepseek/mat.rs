@@ -1178,37 +1178,52 @@ pub(crate) mod dev {
             Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
         }
         pub fn upload(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
-            self.upload_any(data, data, ty, rows, cols, scale, false)
+            self.upload_any(data, data, ty, rows, cols, scale, false, None)
         }
         /// `upload` of bytes on the heap (a load-time repack): the CPU paths read them after the upload, so they are
         /// never dropped like the pages of a mapped file. `src` is the mapped tensor they were made from: the copy is
         /// found again under it, so a second model of the same file shares it instead of uploading its own repack, and
         /// a heap address used again after a model is gone never finds that model's copy.
         pub fn upload_heap(&mut self, src: &[u8], data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
-            self.upload_any(src, data, ty, rows, cols, scale, true)
+            self.upload_any(src, data, ty, rows, cols, scale, true, None)
         }
         /// Like `upload`, but pins the tensor to GPU `d` while preserving `uploaded` deduplication and dense-chunk packing.
         pub fn upload_on_cached(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
-            self.upload_any_on(d, data, data, ty, rows, cols, scale, false)
+            self.upload_any_on(d, data, data, ty, rows, cols, scale, false, None)
         }
-        fn upload_any(&mut self, src: &[u8], data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
+        /// `upload`, or with `heap` `upload_heap`, of a matrix whose prompt products may take x in 8 bits: where the card has the kernels, an
+        /// MXFP8 one goes up as `GgmlType::MXFP8Tiles`, with `zeros` (its x is zero for many columns) as `GgmlType::MXFP8Cols`, and a Q8_0 or BF16
+        /// one as it is, with `GpuTensor::i8x`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn upload_f8x(&mut self, src: &[u8], data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool, zeros: bool) -> Option<u32> {
+            self.upload_any(src, data, ty, rows, cols, scale, heap, Some(zeros))
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn upload_any(&mut self, src: &[u8], data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool, tiles: Option<bool>) -> Option<u32> {
             let key = (src.as_ptr() as usize, src.len());
             if let Some(&id) = self.uploaded.get(&key) {
                 return Some(id);
             }
             let d = self.pick(data.len());
-            self.upload_any_on(d, src, data, ty, rows, cols, scale, heap)
+            self.upload_any_on(d, src, data, ty, rows, cols, scale, heap, tiles)
         }
         #[allow(clippy::too_many_arguments)]
-        fn upload_any_on(&mut self, d: usize, src: &[u8], data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
+        fn upload_any_on(&mut self, d: usize, src: &[u8], data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool, tiles: Option<bool>) -> Option<u32> {
             let key = (src.as_ptr() as usize, src.len());
             if let Some(&id) = self.uploaded.get(&key) {
                 return Some(id);
             }
-            let id = match self.upload_dense(d, data, ty, rows, cols, scale, heap) {
+            let by_col = tiles == Some(true) && crate::quant::mxfp8_cols_ok(rows, cols) && self.parts[d].be.mxfp8_cols_ok();
+            let i8x = (tiles.is_some() && matches!(ty, GgmlType::Q8_0 | GgmlType::BF16) && crate::quant::mxfp8_tiles_ok(rows, cols) && (by_col || cols <= 8192) && self.parts[d].be.mxfp8_tiles_ok()).then_some(by_col);
+            let tiles = (tiles.is_some() && ty == GgmlType::MXFP8 && crate::quant::mxfp8_tiles_ok(rows, cols) && (by_col || cols <= 8192) && self.parts[d].be.mxfp8_tiles_ok())
+                .then(|| { let mut t = crate::quant::mxfp8_tiles(data, rows, cols); if by_col { crate::quant::mxfp8_cols(&mut t, rows, cols); } t });
+            let (up, uty, uheap) = tiles.as_ref().map_or((data, ty, heap), |t| (&t[..], if by_col { GgmlType::MXFP8Cols } else { GgmlType::MXFP8Tiles }, true));
+            let id = match self.upload_dense(d, up, uty, rows, cols, scale, uheap) {
                 Some(id) => id,
-                None => self.upload_to(d, data, ty, rows, cols, scale, heap)?,
+                None => self.upload_to(d, up, uty, rows, cols, scale, uheap)?,
             };
+            if i8x.is_some() { self.parts[gpu_of(id)].ts[(id & (1 << SHIFT) - 1) as usize].i8x = i8x; }
+            if tiles.is_some() { if heap { crate::weights::cold_heap(data) } else { crate::weights::cold(data) } }
             self.uploaded.insert(key, id);
             Some(id)
         }
@@ -3467,9 +3482,10 @@ pub(crate) mod dev {
         }
 
         /// `nemo_gdp_chunk` queued on device rows, without an upload or a readback: the block input is `nt` rows of `n_in`
-        /// floats at `x`, the output `nt` rows of `o.rows` floats go to `y`. The intermediates live in `nemo_scratch`.
+        /// floats at `x`, the output `nt` rows of `o.rows` floats go to `y`. The intermediates live in `nemo_scratch`. `again`: the call before was
+        /// this layer on the chunk's tokens before these.
         #[allow(clippy::too_many_arguments)]
-        pub fn nemo_gdp_chunk_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, nt: usize, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>) -> Option<()> {
+        pub fn nemo_gdp_chunk_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, nt: usize, again: bool, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>) -> Option<()> {
             let p = self.parts.first()?;
             self.nemo_gdp_settle(g)?;
             let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
@@ -3488,7 +3504,7 @@ pub(crate) mod dev {
             let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
             p.be.adapters_after(&mut || outs.iter().zip(&ts).enumerate().try_for_each(|(i, ((yo, st), w))| {
                 // All six projections read the same normalized input.
-                let flags = if i == 0 { 0 } else { crate::backend::SAME_X };
+                let flags = if i == 0 { 0 } else { crate::backend::SAME_X } | if again { crate::backend::SAME_W } else { 0 };
                 if nt <= 4 { p.be.gemvn(w, x, n_in, *yo, *st, nt) } else { p.be.gemm_dense(w, nt, x, n_in, *yo, *st, flags) }
             })).ok()?;
             // The blocked scan takes a long chunk a few hundred tokens at a time (`nemo_gdp_wy_rows`): what the convolution writes for them and

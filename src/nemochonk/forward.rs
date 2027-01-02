@@ -383,6 +383,19 @@ static ON_HOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 #[doc(hidden)]
 pub fn leave_on_host(n: usize) { ON_HOST.store(n, std::sync::atomic::Ordering::Relaxed); }
 
+/// Whether the prompt products of dense matrix `name` run in 8-bit integers in fast mode: the shared experts, the dense FFN and
+/// the projections into the recurrent layers, 87 % of the dense work. The outputs of the recurrent layers and the attention
+/// with its indexer keep f16: for their share of the work they moved the output's probabilities the most, on two texts at 64K.
+fn f8x(g: &Gguf, name: &str) -> bool {
+    if !int8() { return false; }
+    let Some((layer, part)) = name.strip_prefix("blk.").and_then(|n| n.split_once('.')) else { return false };
+    match part {
+        "ffn_up_shexp.weight" | "ffn_down_shexp.weight" | "ffn_up.weight" | "ffn_down.weight" => true,
+        "attn_q.weight" | "attn_k.weight" | "attn_v.weight" | "attn_gate.weight" => g.tensors.contains_key(&format!("blk.{layer}.ssm_alpha.weight")),
+        _ => false,
+    }
+}
+
 /// `Mat::load`, but a weight whose GGUF shape has trailing 1-dims (`[3072, 24, 1, 1]`) goes to VRAM too.
 /// A weight type without kernels on the open backend (for example, F16 experts) is an error: the expert paths
 /// would hand it to the GPU anyway. A BF16 matrix on the FP8 grid (`repack_fp8`) is loaded as its MXFP8 repack, whose
@@ -412,6 +425,8 @@ fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs<'a>>) -> R
         let full = every > 0 && packs.borrow().dense.len() % every == 0;
         m.gpu = crate::deepseek::mat::dev::get().filter(|_| !full).and_then(|d| {
             let mut d = d.lock().unwrap();
+            // The down matrices read what a squared ReLU leaves: a quarter (dense FFN) to half of it is not zero.
+            if f8x(g, name) { return d.upload_f8x(src, m.data, m.ty, m.rows, m.cols, m.scale, heap, name.contains(".ffn_down")); }
             if heap { d.upload_heap(src, m.data, m.ty, m.rows, m.cols, m.scale) } else { d.upload(m.data, m.ty, m.rows, m.cols, m.scale) }
         });
         packs.borrow_mut().dense.push((name.to_string(), m));
@@ -656,15 +671,16 @@ fn pin_experts<'a>(exps: &[Mat<'a>]) -> Option<HostPins<'a>> {
     Some(pins)
 }
 
-/// Whether a prompt chunk multiplies its routed experts in 8-bit integers where the backend has the kernels, and scores the indexer's keys
-/// without what the rounding of the queries left. Fast mode, unless a test says otherwise (`force_int8`).
+/// Whether a prompt chunk multiplies in 8-bit integers where the backend has the kernels, the dense MXFP8 matrices and the routed experts,
+/// and scores the indexer's keys without what the rounding of the queries left. Fast mode, unless a test says otherwise (`force_int8`).
 pub fn int8() -> bool {
     match INT8.load(std::sync::atomic::Ordering::Relaxed) { 0 => fast(), x => x == 2 }
 }
 
 static INT8: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// For tests, which hold `int8` against the paths it stands in for: on or off whatever fast mode says, `None` to follow it again.
+/// For tests, which hold `int8` against the paths it stands in for: on or off whatever fast mode says, `None` to follow it again. The dense
+/// matrices of a model take it as they are loaded.
 #[doc(hidden)]
 pub fn force_int8(on: Option<bool>) { INT8.store(on.map_or(0, |x| 1 + x as u8), std::sync::atomic::Ordering::Relaxed) }
 
@@ -2125,7 +2141,7 @@ impl<'a> NemoModel<'a> {
                     (0..nt).step_by(tile).all(|start| {
                         let offset = (4 * start * n) as u64;
                         let ok = d.nemo_gdp_chunk_dev(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o,
-                            c.cur.addr() + offset, c.upd.addr() + offset, n, tile.min(nt - start), h, dk, dv, r, cfg.eps, cfg.decay_min).is_some();
+                            c.cur.addr() + offset, c.upd.addr() + offset, n, tile.min(nt - start), start > 0, h, dk, dv, r, cfg.eps, cfg.decay_min).is_some();
                         // Replaying the layer on the host after a successful tile would advance the state twice.
                         assert!(ok || start == 0, "nemochonk: recurrent tile failed after state update");
                         ok

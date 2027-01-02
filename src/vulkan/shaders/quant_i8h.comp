@@ -1,0 +1,26 @@
+#version 460
+// The rows of x for `gemm_i8d`: each 1024 values through the Hadamard matrix, then to int8, a row over the factor that brings its largest
+// |value| to 127, to s. The weights are turned the same way (dense_i8.comp), which leaves the products as they were. One workgroup a
+// row, a subgroup 1024 of its values: constant 6 is cols / 32. cols a multiple of 1024, at most 8192, xs of 4.
+layout(local_size_x_id = 6) in;
+#include "common.glsl"
+#include "hadamard.glsl"
+layout(push_constant) uniform P { F32 x; U32 q; F32 s; uint cols; uint xs; } p;
+shared float red[8];
+void main() {
+    uint r = gl_WorkGroupID.x, at = 1024 * gl_SubgroupID + 32 * gl_SubgroupInvocationID;
+    F32 x = F32(uint64_t(p.x) + 4 * (uint64_t(r) * p.xs + at));
+    vec4 v[8];
+    [[unroll]] for (uint i = 0; i < 8; i++) v[i] = vec4(x.v[4 * i], x.v[4 * i + 1], x.v[4 * i + 2], x.v[4 * i + 3]);
+    hadamard(v);
+    float m = 0.0;
+    [[unroll]] for (uint i = 0; i < 8; i++) m = max(m, top(v[i]));
+    m = subgroupMax(m);
+    if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = m;
+    barrier();
+    for (uint i = 0; i < gl_NumSubgroups; i++) m = max(m, red[i]);
+    if (at == 0) p.s.v[r] = m / 127.0;
+    float f = m > 0.0 ? 127.0 / m : 0.0;
+    U32 q = U32(uint64_t(p.q) + uint64_t(r) * p.cols + at);
+    [[unroll]] for (uint i = 0; i < 8; i++) q.v[i] = pack32(i8vec4(roundEven(v[i] * f)));
+}

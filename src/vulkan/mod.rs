@@ -3,7 +3,7 @@
 //! command buffer, which a host copy or `sync` submits and waits for. Every op ends with a full compute and transfer
 //! barrier, which also orders it before the work of later submissions.
 
-use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GemvInput, GpuTensor, HostSignal, SignalWaiter, SAME_X};
+use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GemvInput, GpuTensor, HostSignal, SignalWaiter, SAME_W, SAME_X};
 use crate::quant::GgmlType;
 use anyhow::{Context, anyhow, ensure};
 use ash::vk;
@@ -222,6 +222,12 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_down_tile", spv!("nemo_down_tile.spv")),
     ("gemm_h_bf16", spv!("gemm_h_bf16.spv")),
     ("gemm_h_mxfp8", spv!("gemm_h_mxfp8.spv")),
+    ("gemm_i8d", spv!("gemm_i8d.spv")),
+    ("gemm_i8d_col", spv!("gemm_i8d_col.spv")),
+    ("quant_i8h", spv!("quant_i8h.spv")),
+    ("dense_i8", spv!("dense_i8.spv")),
+    ("gemv_f8t", spv!("gemv_f8t.spv")),
+    ("gemv_f8c", spv!("gemv_f8c.spv")),
 ];
 
 /// Whether `attn_sel_cm` was refused once.
@@ -304,8 +310,16 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
 /// The device, a scratch buffer of XQ bytes for x quantized by `quant_xq` when an op does that itself, the IQ lookup
 /// tables (`iq_tables`), the growable q8 rows for `gemmi` prefill, a fixed q8 buffer for `<= TMAX` graphed forwards,
 /// the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use), the steps of the products with adapters, and
-/// the scratch of `nemo_select_one` (made at first use).
-pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<Option<Buf>>, crate::backend::AdapterSteps, std::sync::OnceLock<Buf>);
+/// the scratch of `nemo_select_one` and of `gemm_tiles` (each made at first use).
+pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<Option<Buf>>, crate::backend::AdapterSteps, std::sync::OnceLock<Buf>, std::sync::OnceLock<(Buf, Mutex<Vec<([u64; 4], usize)>>)>);
+
+/// The buffer of `Vk::gemm_tiles`: bytes for the int8 rows of x, then a scale for each of `I8D_ROWS` rows, then `I8D_W` bytes for
+/// weights: one matrix of any size, or the four of a recurrent layer of NemoChonk Nano, which its runs of a chunk share (`SAME_W`). Beside it the
+/// matrices there (address, rows, cols, by column) and where each starts.
+const I8D_X: usize = 32 << 20;
+const I8D_ROWS: usize = 16384;
+const I8D_W: usize = 55 << 20;
+const _: () = assert!(I8D_W >= crate::quant::MXFP8_TILES_MAX);
 
 /// Split-K scratch of a batched GEMM: ks * nd * rows floats, ks chosen so ks * workgroups <= SPLIT_WG (so it fits:
 /// rows <= 64 g0 and nd <= 64 g1). 224, 448 and 896 measured alike at 16 rows; 448 was best at 64.
@@ -647,6 +661,8 @@ struct State {
     /// The prefill position last read from a `step` buffer, and that buffer's address. A host copy into the buffer
     /// clears it, so a chunk reads it once, not once per layer.
     step_pos: Option<(u64, usize)>,
+    /// The rows `gemm_tiles`'s buffer holds in int8 (x, stride, rows, cols, the buffer), until anything may have changed x.
+    i8x: Option<[u64; 5]>,
 }
 
 /// Owner of one `Buf`: the buffer and its memory, freed on drop. `host`: its host address when it came from
@@ -1195,7 +1211,7 @@ impl Vk {
         let st = State { token: None, turn: None, pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, gemmi_r: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, batch_xq_used: false, #[cfg(test)] batch_xq_prebarriers: 0, beside: false, tpool, tcur: None,
             tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0, copy_bwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), hosts: BTreeMap::new(), err: Default::default(), moe_ind: Default::default(),
-            prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
+            prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None, i8x: None };
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
@@ -1238,6 +1254,7 @@ impl Vk {
             Buf::new(0, 0, ()),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
+            Default::default(),
             Default::default(),
             Default::default(),
             Default::default(),
@@ -1886,6 +1903,10 @@ impl Vk {
         let mut st = self.0.st();
         let p = self.0.pipeline(&mut st, name, spec)?;
         let cb = self.0.cb(&mut st)?;
+        if !name.starts_with("gemm_i8d") && name != "dense_i8" { st.i8x = None; }
+        // Its buffer may still be read by the GEMMs before.
+        let to_i8 = matches!(name, "quant_i8" | "quant_i8h" | "dense_i8");
+        if st.batch && to_i8 { self.0.barrier(cb, false); }
         let d = &self.0.dev;
         let writes_scratch = quant_xq_writes_scratch(name, &pc, self.1.addr());
         if st.batch && writes_scratch && st.batch_xq_used {
@@ -1902,7 +1923,7 @@ impl Vk {
                 d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32); } } }
             d.cmd_dispatch(cb, groups[0] as u32, groups[1] as u32, groups[2] as u32);
         }
-        if !st.batch || name == "quant_xq" { self.0.barrier(cb, false); }
+        if !st.batch || name == "quant_xq" || to_i8 { self.0.barrier(cb, false); }
         if st.batch && writes_scratch { st.batch_xq_used = true; }
         if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
             let label = match (name, spec.get(1).copied()) {
@@ -2176,6 +2197,45 @@ impl Vk {
         let args: [&dyn Arg; 9] = [&w.ptr, &x, &y, &(n as u32), &(xs as u32), &(ys as u32), &(rows as u32), &((cols / 64) as u32), &w.scale];
         self.run(name, &[], [rows.div_ceil(128), n.div_ceil(256), 1], &args)?;
         Ok(true)
+    }
+
+    /// An error in place of a GPU fault when the card has fewer bytes at `w` than its type and shape read.
+    fn whole(&self, w: &GpuTensor) -> anyhow::Result<()> { self.0.st().find(w.ptr, w.bytes()).map(|_| ()) }
+
+    /// `gemm_dense` of `GgmlType::MXFP8Tiles` or `MXFP8Cols`, or of Q8_0 or BF16 as one of them (`GpuTensor::i8x`), in int8: the weights turned into it on the card, since the decode reads them as
+    /// they are, x once for matrices in a row on the same x, then `gemm_i8d`. A matrix on the x of the one before (`SAME_X`) lies behind it where
+    /// there is room, else the buffer starts over; with `SAME_W` one that still lies there is not turned again.
+    fn gemm_tiles(&self, w: &GpuTensor, n: usize, x: u64, xs: usize, y: u64, ys: usize, act: i32) -> anyhow::Result<()> {
+        let (rows, cols, by_col) = (w.rows, w.cols, w.i8x.unwrap_or(w.ty == GgmlType::MXFP8Cols));
+        ensure!(xs % 4 == 0 && ys % 4 == 0 && y % 16 == 0 && crate::quant::mxfp8_tiles_ok(rows, cols) && (by_col || cols <= 8192), "gemm_i8d: {rows} x {cols}, strides {xs} and {ys}");
+        if self.8.get().is_none() { let _ = self.8.set((self.alloc(I8D_X + 4 * I8D_ROWS + I8D_W)?, Mutex::default())); }
+        let (buf, kept) = self.8.get().unwrap();
+        let (q, mut kept) = (buf.addr(), kept.lock().unwrap());
+        let (s, step) = (q + I8D_X as u64, (I8D_X / cols).min(I8D_ROWS) / 256 * 256);
+        let id = [w.ptr, rows as u64, cols as u64, by_col as u64];
+        let there = kept.iter().find(|k| act & SAME_W != 0 && k.0 == id).map(|k| k.1);
+        let at = there.unwrap_or_else(|| {
+            let end = kept.last().map_or(0, |(k, at)| at + (k[1] * (k[2] + 4)) as usize);
+            if act & SAME_X != 0 && end + rows * (cols + 4) <= I8D_W { end } else { kept.clear(); 0 }
+        });
+        let wq = q + (I8D_X + 4 * I8D_ROWS + at) as u64;
+        if there.is_none() {
+            let src = match w.ty { GgmlType::Q8_0 => 0, GgmlType::BF16 => 1, _ => 2 };
+            self.run("dense_i8", &[0, by_col as u32, src], [rows / 16, 1, 1], &[&w.ptr, &wq, &(rows as u32), &(cols as u32)])?;
+            kept.push((id, at));
+        }
+        for at in (0..n).step_by(step) {
+            let (nd, xa, ya) = ((n - at).min(step), x + 4 * (at * xs) as u64, y + 4 * (at * ys) as u64);
+            let key = Some([xa, xs as u64, nd as u64, cols as u64, q + by_col as u64]);
+            if self.0.st().i8x != key {
+                if by_col { self.run("quant_i8", &[], [nd, 1, 1], &[&xa, &q, &s, &0u64, &(cols as u32), &(xs as u32), &((cols / 4) as u32), &1u32])?; }
+                else { self.run("quant_i8h", &[0, 0, 0, 0, 0, 0, (cols / 32) as u32], [nd, 1, 1], &[&xa, &q, &s, &(cols as u32), &(xs as u32)])?; }
+            }
+            self.run(if by_col { "gemm_i8d_col" } else { "gemm_i8d" }, &[], [rows / 128, nd.div_ceil(256), 1], &[&wq, &q, &ya, &s, &(nd as u32), &(ys as u32), &(rows as u32), &((cols / 64) as u32), &w.scale])?;
+            let (xe, ye) = (xa + 4 * (nd * xs) as u64, ya + 4 * (nd * ys) as u64);
+            self.0.st().i8x = if ya < xe && xa < ye { None } else { key };
+        }
+        Ok(())
     }
 
     /// `gemm` over a tile list, or (tiles = 0) the dense matrix `wd` over positions 0 .. nd; as `gemm_raw` in
@@ -2492,6 +2552,7 @@ impl Backend for Vk {
             Default::default(),
             Default::default(),
             Default::default(),
+            Default::default(),
         );
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
         Ok(Box::new(v))
@@ -2554,6 +2615,7 @@ impl Backend for Vk {
         ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
         let mut st = self.0.st();
         if st.step_pos.is_some_and(|(a, _)| dst.addr() + off as u64 == a) { st.step_pos = None; }
+        st.i8x = None;
         // A small copy goes inline into the open command buffer, with no staging round trip and no wait: the next
         // submit (a graph replay or a flush) carries it.
         if !src.is_empty() && src.len() <= 65536 && src.len() % 4 == 0 && st.rec.is_none() && !st.beside {
@@ -2662,6 +2724,7 @@ impl Backend for Vk {
         ensure!(src_off + bytes <= src.len() && dst_off + bytes <= dst.len(), "dtod: {bytes} bytes out of range");
         if bytes == 0 { return Ok(()); }
         let mut st = self.0.st();
+        st.i8x = None;
         let (s, so) = st.find(src.addr() + src_off as u64, bytes)?;
         let (d, d_o) = st.find(dst.addr() + dst_off as u64, bytes)?;
         let cb = self.0.cb(&mut st)?;
@@ -3042,9 +3105,18 @@ impl Backend for Vk {
     fn gemm(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
         self.gemm_raw(ty, rows, cols, tiles, n_tiles, 0, 0, x, x_stride, n_x, xrow, y, y_stride, act, 1.0f32)
     }
-    fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+    fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, flags: i32) -> anyhow::Result<()> {
+        let act = flags & !SAME_W;
         if act & 3 == 1 && w.adapter.is_some() { return self.6.swiglu(self, w, n, x, x_stride, y, y_stride, act); }
-        if act != 0 || !self.gemm_h(w, n, x, x_stride, y, y_stride)? {
+        if matches!(w.ty, GgmlType::MXFP8Tiles | GgmlType::MXFP8Cols) {
+            self.whole(w)?;
+            ensure!(act & 3 == 0, "gemm_i8d: activation {act}");
+            self.gemm_tiles(w, n, x, x_stride, y, y_stride, flags)?;
+        // Fewer positions than a tile of gemm_i8d are not worth the conversion of W.
+        } else if w.i8x.is_some() && act & 3 == 0 && n >= 256 && w.ptr % 4 == 0 && x_stride % 4 == 0 && y_stride % 4 == 0 && y % 16 == 0 {
+            self.q8_mutex(n, w.cols).lock().unwrap().1 = None;  // y may overwrite quantized rows of x, as in gemm_raw
+            self.gemm_tiles(w, n, x, x_stride, y, y_stride, flags)?;
+        } else if act != 0 || !self.gemm_h(w, n, x, x_stride, y, y_stride)? {
             self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(128), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)?;
         }
         self.6.after(self, w, x, x_stride, y, y_stride, n)
@@ -3068,6 +3140,22 @@ impl Backend for Vk {
     }
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvn: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
+        if matches!(w.ty, GgmlType::MXFP8Tiles | GgmlType::MXFP8Cols) { self.whole(w)?; }
+        if w.ty == GgmlType::MXFP8Cols {
+            ensure!(crate::quant::mxfp8_cols_ok(w.rows, w.cols), "gemv_f8c: {} x {}", w.rows, w.cols);
+            // An input at a time: each has its own zeros.
+            for t in 0..nt as u64 {
+                self.run("gemv_f8c", &[], [w.rows / 128, 1, 1], &[&w.ptr, &(x + 4 * t * x_stride as u64), &(y + 4 * t * y_stride as u64), &(w.cols as u32), &(w.rows as u32), &w.scale])?;
+            }
+            return self.6.after(self, w, x, x_stride, y, y_stride, nt);
+        }
+        if w.ty == GgmlType::MXFP8Tiles {
+            // As gemv_f8 below: 16 rows, a tile, a workgroup.
+            let (wpb, r) = if w.rows >= 2048 { (8, 2) } else { (1, 1) };
+            let spec = [0, 0, 0, 0, 0, nt as u32, 32 * wpb as u32, r as u32];
+            self.run("gemv_f8t", &spec, [w.rows.div_ceil(wpb * r), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &(w.cols as u32), &(w.rows as u32), &w.scale])?;
+            return self.6.after(self, w, x, x_stride, y, y_stride, nt);
+        }
         let (nc, mut spec) = (self.projection_cols(w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
         if w.ty == GgmlType::MXFP8 && self.0.gfx11 && self.0.llama == 0 && crate::nemochonk::forward::fast() {
             // Keep the reordered sums on RDNA in fast mode. On NVIDIA they exceed the BF16 comparison tolerance.
@@ -3289,6 +3377,13 @@ impl Backend for Vk {
         for at in (0..n).step_by(STEP) { self.run("relu_sqr", &[], [(n - at).min(STEP).div_ceil(256), 1, 1], &[&(x + 4 * at as u64), &((n - at).min(STEP) as u32), &lim])?; }
         Ok(())
     }
+    fn mxfp8_tiles_ok(&self) -> bool {
+        self.0.coop_u8 && spv_smem::shared_bytes("gemm_i8d", &[], 0).is_ok_and(|b| b <= self.0.smem_limit)
+    }
+    fn mxfp8_cols_ok(&self) -> bool {
+        self.mxfp8_tiles_ok() && self.0.ballot && !self.0.wave64 && self.0.wg_max >= 1024
+            && ["gemv_f8c", "gemm_i8d_col"].iter().all(|k| spv_smem::shared_bytes(k, &[], 0).is_ok_and(|b| b <= self.0.smem_limit))
+    }
     // The `moe_f8` variant with tiles of 256 rows sets the shared memory asked of the device.
     fn moe_f8_ok(&self) -> bool {
         self.0.coop_f8 && spv_smem::shared_bytes("moe_f8_256", &[], 0).is_ok_and(|b| b <= self.0.smem_limit)
@@ -3331,7 +3426,7 @@ impl Backend for Vk {
     fn quant_i8(&self, x: u64, xs: usize, idx: u64, cols: usize, n: usize, q: u64, qs: usize, s: u64) -> anyhow::Result<()> {
         ensure!(cols % 4 == 0 && xs % 4 == 0 && qs % 4 == 0 && qs >= cols && n <= 65535, "quant_i8: {n} rows of {cols}");
         if n == 0 { return Ok(()); }
-        self.run("quant_i8", &[], [n, 1, 1], &[&x, &q, &s, &idx, &(cols as u32), &(xs as u32), &((qs / 4) as u32)])
+        self.run("quant_i8", &[], [n, 1, 1], &[&x, &q, &s, &idx, &(cols as u32), &(xs as u32), &((qs / 4) as u32), &0u32])
     }
     fn moe_i8_up(&self, tiles: u64, n_tiles: usize, big: bool, rows: usize, cols: usize, x: u64, xs: usize, s: u64, y: u64, ys: usize, e: u64, lim: f32) -> anyhow::Result<()> {
         ensure!(self.moe_i8_ok() && cols % 64 == 0 && xs % 16 == 0 && rows % 128 == 0 && ys % 16 == 0 && n_tiles <= 65535, "moe_i8_up: {rows} x {cols}, {n_tiles} tiles");

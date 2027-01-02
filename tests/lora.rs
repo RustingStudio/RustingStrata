@@ -144,6 +144,42 @@ fn products_add_the_adapter() {
     }
 }
 
+/// The MXFP8 matrices that Vulkan's fast mode stores as tiles or by column have GEMVs and a GEMM of their own, and so has
+/// the prompt's GEMM of a Q8_0 or BF16 matrix with `GpuTensor::i8x`.
+#[test]
+fn products_of_tiles_and_columns_add_the_adapter() {
+    let _gpu = common::gpu_lock();
+    let (rows, cols) = (256, 4096);
+    for (name, g) in backends() {
+        let g = &*g;
+        for (ty, i8x) in [(GgmlType::MXFP8Tiles, None), (GgmlType::MXFP8Cols, None), (GgmlType::Q8_0, Some(false)), (GgmlType::Q8_0, Some(true)), (GgmlType::BF16, Some(false)), (GgmlType::BF16, Some(true))] {
+            let by_col = i8x.unwrap_or(ty == GgmlType::MXFP8Cols);
+            if !(if by_col { g.mxfp8_cols_ok() } else { g.mxfp8_tiles_ok() }) { eprintln!("SKIP: {name} has no kernels for {ty:?}, i8x {i8x:?}"); continue; }
+            let data = if i8x.is_some() {
+                matrix(ty, rows, cols, 50)
+            } else {
+                let mut t = rusting_strata::quant::mxfp8_tiles(&matrix(GgmlType::MXFP8, rows, cols, 50), rows, cols);
+                if by_col { rusting_strata::quant::mxfp8_cols(&mut t, rows, cols); }
+                t
+            };
+            let f = Factors::new(5, rnd(5 * cols, 11, 3.0), rnd(rows * 5, 12, 2e-3)).unwrap();
+            let mut plain = g.upload(&Tensor { ty, cols, rows, data: &data, scale: 1.0 }).unwrap();
+            plain.i8x = i8x;
+            let w = plain.clone().with_adapter(Adapter::upload(g, &[(rows, cols, &f)]).unwrap().0.pop());
+            for n in [1, TMAX, 300] {
+                let xv = rnd(n * cols, 3, 1.0);
+                let x = up(g, &xv);
+                let out = |w: &GpuTensor| {
+                    let y = sevens(g, n, rows);
+                    if n <= TMAX { g.gemvn(w, x.addr(), cols, y.addr(), rows, n).unwrap() } else { g.gemm_dense(w, n, x.addr(), cols, y.addr(), rows, 0).unwrap() }
+                    down::<f32>(g, &y)
+                };
+                check(&format!("{name} {ty:?}, i8x {i8x:?}: {n} rows"), 1.0, &f, rows, &xv, cols, cols, &out(&w), &out(&plain), rows);
+            }
+        }
+    }
+}
+
 /// In a batch and in `adapters_after` the steps come behind all the products: two matrices share A and x, and the A of the first also
 /// has another input, which needs its own A x. A recorded graph replays them.
 #[test]

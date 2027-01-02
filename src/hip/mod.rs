@@ -10,7 +10,7 @@
 //! against the CPU reference (`cargo test --release hip`). Everything not yet ported returns an error naming the op,
 //! so a run says exactly which kernel is missing instead of computing silently wrong numbers.
 
-use crate::backend::{ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, GEMM_BM, HostSignal, MOE_GATE_X, SAME_X, SignalWaiter};
+use crate::backend::{ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, GEMM_BM, HostSignal, MOE_GATE_X, SAME_W, SAME_X, SignalWaiter};
 use crate::cuda::{AMAX_PARTS, TOPK_MAX_K, TOPK_MAX_ROWS, TOPK_PARTS, FA_BK, attn_prefill_smem_bk, dyn_shmem_need, kname, rpw_from, gemv_block_from, tuned};
 use crate::quant::GgmlType;
 use anyhow::{Context, bail};
@@ -2162,7 +2162,7 @@ impl Backend for Gpu {
         if act & 3 == 1 && w.adapter.is_some() { return self.adapters.swiglu(self, w, n, x, x_stride, y, y_stride, act); }
         let (rows, cols) = (w.rows, w.cols);
         let weight_ok = rows.checked_mul(cols).and_then(|v| v.checked_mul(2)).is_some_and(|b| b <= BLAS_W_BYTES);
-        let act_ok = (act & 3) <= 2 && act & !(3 | SAME_X) == 0;
+        let act_ok = (act & 3) <= 2 && act & !(3 | SAME_X | SAME_W) == 0;
         let take = *DENSE_ON && !DENSE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) && !DENSE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed)
             && self.blas.is_some() && n >= DENSE_MIN && act_ok && weight_ok && !(self.int8_gemm(w.ty) && cols % 128 == 0)
             && w.ty.block_elems() >= 32 && cols % 8 == 0 && rows % 4 == 0 && x_stride % 4 == 0 && y_stride % 4 == 0

@@ -1,0 +1,59 @@
+#version 460
+// gemv_f8t of one input for `GgmlType::MXFP8Cols` weights, reading only the columns whose x is not zero (after a squared ReLU half of
+// them or more are): chunks of 256 rows, in each the columns one after another, 256 bytes a column; the float scale a row behind them.
+// Fewer rows a column would not save as much, the card's cache fetches lines of 256 bytes. rows a multiple of 256, cols of 4096 (a list of 128 columns is four runs).
+// A lane takes 4 rows, so a warp works on one column with all its lanes. The bits are gemv_f8t's: there lane l has the runs of 32
+// columns l, l + 32, ... and adds the products of every 4 columns in the order 1 0 2 3, then the lanes' sums are added in the
+// butterfly. Here warp w is that lane w; it lists the columns to read in shared memory, 128 at a time.
+layout(local_size_x = 1024) in;
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(push_constant) uniform P { uint64_t w; F32 x; F32 y; uint cols; uint rows; float sc; } p;
+const uint C = 256, SEG = 128, LOADS = 16;
+shared uint list[NWARPS * SEG];
+shared float listx[NWARPS * SEG];  // the columns' x; the rows' sums follow here
+
+void main() {
+    uint lane = LANE, w = WARP, row0 = gl_WorkGroupID.x * 128u;
+    uint64_t cb = p.w + uint64_t(row0 / C * C) * p.cols + uint64_t(row0 % C + 4u * lane);
+    vec4 acc = vec4(0.0);
+    for (uint run = w; run < p.cols >> 5; run += 128u) {
+        // This lane's 4 columns of the next four runs.
+        uint col = (run + 32u * (lane >> 3)) * 32u + 4u * (lane & 7u);
+        vec4 x = V4(uint64_t(p.x) + 4u * col).v[0];
+        uvec4 z = uvec4(notEqual(x, vec4(0.0)));
+        uint cnt = z.x + z.y + z.z + z.w, at = w * SEG + subgroupExclusiveAdd(cnt), n = subgroupAdd(cnt);
+        [[unroll]] for (uint i = 0; i < 4; i++) {
+            uint o = i < 2u ? 1u - i : i;
+            if (x[o] != 0.0) { list[at] = col + o; listx[at++] = x[o]; }
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        for (uint b = 0u; b < n; b += LOADS) {
+            // Past the end the last one again with an x of zero: a load under a condition is waited for where its paths meet.
+            uint a = w * SEG + min(b + lane, n - 1u), lc = list[a] * C, u[LOADS];
+            float lx = b + lane < n ? listx[a] : 0.0;
+            [[unroll]] for (uint i = 0; i < LOADS; i++) u[i] = U32(cb + uint64_t(subgroupBroadcast(lc, i))).v[0];
+            [[unroll]] for (uint i = 0; i < LOADS; i++) {
+                // Four E4M3 as halves times 2^-8, bytes 0 2 and 1 3; `quant::mxfp8_tiles` leaves no 0x7F.
+                uint c = u[i];
+                float xv = subgroupBroadcast(lx, i);
+                vec2 e = unpackHalf2x16(((c << 7) & 0x3F803F80u) | ((c << 8) & 0x80008000u)), f = unpackHalf2x16(((c >> 1) & 0x3F803F80u) | (c & 0x80008000u));
+                acc.x = fma(e.x, xv, acc.x); acc.y = fma(f.x, xv, acc.y); acc.z = fma(e.y, xv, acc.z); acc.w = fma(f.y, xv, acc.w);
+            }
+        }
+    }
+    barrier();
+    [[unroll]] for (uint r = 0; r < 4; r++) listx[w * SEG + lane * 4u + r] = acc[r];
+    barrier();
+    if (w != 0u) return;
+    F32 ws = F32(p.w + uint64_t(p.rows) * p.cols);
+    [[unroll]] for (uint r = 0; r < 4; r++) {
+        uint o = lane * 4u + r;
+        float v[NWARPS];
+        [[unroll]] for (uint i = 0; i < NWARPS; i++) v[i] = listx[i * SEG + o];
+        [[unroll]] for (uint n = NWARPS / 2; n > 0; n >>= 1) [[unroll]] for (uint i = 0; i < n; i++) v[i] += v[i + n];
+        p.y.v[row0 + o] = v[0] * (256.0 * p.sc * ws.v[row0 + o]);
+    }
+}

@@ -66,12 +66,15 @@ pub struct GpuTensor {
     pub scale: f32,
     /// LoRA factors whose step every product with this matrix adds (`Backend::adapter_steps`).
     pub adapter: Option<std::sync::Arc<Adapter>>,
+    /// A Q8_0 or BF16 matrix whose prompt products run in int8 with one factor a row, like those of a `GgmlType::MXFP8Tiles` (false) or
+    /// `MXFP8Cols` (true) one. It stays in VRAM as the file has it. None for MXFP8 too: its type says which.
+    pub i8x: Option<bool>,
     _buf: Buf,
 }
 
 impl GpuTensor {
     /// `rows` x `cols` of `ty` stored in `buf` from its start.
-    pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, adapter: None, _buf: buf } }
+    pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, adapter: None, i8x: None, _buf: buf } }
     pub fn with_scale(mut self, scale: f32) -> GpuTensor { self.scale = scale; self }
     pub fn with_adapter(mut self, adapter: Option<std::sync::Arc<Adapter>>) -> GpuTensor { self.adapter = adapter; self }
     /// The buffer that holds the tensor.
@@ -169,6 +172,9 @@ pub const SAME_X: i32 = 4;
 pub const BATCHED: i32 = 8;
 /// Cache a MoE layer's gate/up input separately from the staged down projections on CUDA.
 pub const MOE_GATE_X: i32 = 16;
+/// `gemm_dense` `act` flag: W is unchanged since an earlier call on it in the same sequence of launches, so a backend that turned its weights into
+/// another format for that call may still use them.
+pub const SAME_W: i32 = 32;
 
 /// Runs of `pos` (M-RoPE positions, one a token) in which each section stays or moves by one a token: (first token,
 /// tokens, whether section s moves). One row of an image grid is one run.
@@ -1124,6 +1130,11 @@ pub trait Backend: Send {
     fn nemo_down_cols(&self, _rows: usize, _cols: usize, _tab: u64, _ids: u64, _slots: u64, _k: usize, _nt: usize, _x: u64, _s: u64, _y: u64) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_down_cols not implemented", self.name())
     }
+    /// Whether `gemm_dense` and `gemvn` take `GgmlType::MXFP8Tiles`. `gemm_dense` multiplies in 8-bit integers, both factors rounded,
+    /// and does so for Q8_0 and BF16 with `GpuTensor::i8x` too.
+    fn mxfp8_tiles_ok(&self) -> bool { false }
+    /// The same for `GgmlType::MXFP8Cols`: `gemvn` does not read the columns whose x is zero, `gemm_dense` takes an x without a value below 0.
+    fn mxfp8_cols_ok(&self) -> bool { false }
     /// DeepSeek-V4.1 query (or de-roped output) rows for `mla_attn`: x rows (hd, `xs` apart) times `scale` into y rows
     /// (`ow` wide, `ys` apart), the last `n_rot` dims rotated in adjacent pairs by `cs` (cos, sin a pair; `inverse`
     /// de-ropes); dims hd..ow are zero but `sink + row % nh`, which is 1 (`sink` 0: none).

@@ -1,0 +1,48 @@
+#version 460
+// gemv_f8 of `GgmlType::MXFP8Tiles` weights (layout: gemm_i8d.comp): y[t * ys + row] = sc * W[row] . x[t * xs ..] for t < nt
+// (constant 5). Subgroup g takes rows R g .. R g + R - 1 (R constant 7), lane l the runs of 32 columns l, l + 32, ...: two
+// pieces of 16 bytes a row, 256 apart. E4M3 0x7F / 0xFF read as 0, as deq8 has it.
+layout(local_size_x_id = 6) in;
+#include "common.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer UV4 { uvec4 v[]; };
+layout(push_constant) uniform P { uint64_t w; F32 x; F32 y; uint xs; uint ys; uint cols; uint rows; float sc; } p;
+layout(constant_id = 5) const uint NT = 1;
+layout(constant_id = 7) const uint R = 2;
+
+// Four E4M3 of u (bytes 0 to 3) as f16 times 2^-8, times x.
+float dot4(uint u, vec4 xv) {
+    uint t = u & 0x7F7F7F7Fu, bad = (t + 0x01010101u) & 0x80808080u;
+    t ^= bad - (bad >> 7);  // 0x7F -> 0
+    vec2 a = unpackHalf2x16(((t << 7) & 0x3F803F80u) | ((u << 8) & 0x80008000u));  // bytes 0 and 2
+    vec2 b = unpackHalf2x16(((t >> 1) & 0x3F803F80u) | (u & 0x80008000u));         // bytes 1 and 3
+    return a.x * xv.x + b.x * xv.y + a.y * xv.z + b.y * xv.w;
+}
+
+void main() {
+    uint lane = LANE, row0 = (gl_WorkGroupID.x * NWARPS + WARP) * R;
+    if (row0 >= p.rows) return;
+    uint nb = p.cols >> 5;
+    F32 ws = F32(p.w + uint64_t(p.rows) * p.cols);
+    float acc[R][NT];
+    [[unroll]] for (uint r = 0; r < R; r++) [[unroll]] for (uint t = 0; t < NT; t++) acc[r][t] = 0.0;
+    for (uint b = lane; b < nb; b += 32) {
+        uvec4 wd[R][2];
+        [[unroll]] for (uint r = 0; r < R; r++) {
+            uint row = min(row0 + r, p.rows - 1);
+            UV4 q = UV4(p.w + uint64_t(row & ~15u) * p.cols + 512 * b + 16 * (row & 15));
+            wd[r][0] = q.v[0]; wd[r][1] = q.v[16];
+        }
+        [[unroll]] for (uint t = 0; t < NT; t++) {
+            F32 xp = F32(uint64_t(p.x) + 4 * uint64_t(t * p.xs + 32 * b));
+            [[unroll]] for (uint k = 0; k < 8; k++) {
+                vec4 xv = vec4(xp.v[4 * k], xp.v[4 * k + 1], xp.v[4 * k + 2], xp.v[4 * k + 3]);
+                [[unroll]] for (uint r = 0; r < R; r++) acc[r][t] += dot4(wd[r][k >> 2][k & 3], xv);
+            }
+        }
+    }
+    [[unroll]] for (uint r = 0; r < R; r++) [[unroll]] for (uint t = 0; t < NT; t++) {
+        float a = warp_sum(acc[r][t]);
+        if (lane == 0 && row0 + r < p.rows) p.y.v[t * p.ys + row0 + r] = a * (256.0 * p.sc * ws.v[row0 + r]);
+    }
+}

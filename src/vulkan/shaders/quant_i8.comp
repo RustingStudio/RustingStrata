@@ -1,10 +1,11 @@
 #version 460
-// Rows of floats to 8-bit integers for `moe_i8_up`: output row r (at q + qs r words) from input row idx[r]
-// (idx 0: r) at x + xs idx[r] values, `cols` of them, rounded to nearest even after a scale that brings the largest |value| to 127;
-// s[r] gets the factor that undoes it. One workgroup a row; cols and xs multiples of 4.
+// Rows of floats to 8-bit integers for `moe_i8_up` and `gemm_i8d_col`: output row r (at q + qs r words) from input row idx[r]
+// (idx 0: r) at x + xs idx[r] values, `cols` of them, rounded to nearest even after a scale that brings the largest |value| to the
+// type's end; s[r] gets the factor that undoes it. mode 0: int8, 1: uint8, for rows without a value below 0. One workgroup a row; cols
+// and xs multiples of 4.
 layout(local_size_x = 256) in;
 #include "common.glsl"
-layout(push_constant) uniform P { F32 x; U32 q; F32 s; I32 idx; uint cols; uint xs; uint qs; } p;
+layout(push_constant) uniform P { F32 x; U32 q; F32 s; I32 idx; uint cols; uint xs; uint qs; uint mode; } p;
 shared float red[32];
 
 vec4 at4(uint o) { return vec4(p.x.v[o], p.x.v[o + 1], p.x.v[o + 2], p.x.v[o + 3]); }
@@ -20,7 +21,10 @@ void main() {
     barrier();
     m = 0.0;
     for (uint i = 0; i < gl_NumSubgroups; i++) m = max(m, red[i]);
-    float f = m > 0.0 ? 127.0 / m : 0.0;
-    if (tid == 0) p.s.v[r] = m / 127.0;
-    for (uint c = tid; c < p.cols / 4; c += 256) p.q.v[r * p.qs + c] = pack32(i8vec4(roundEven(at4(xo + 4 * c) * f)));
+    float end = p.mode == 1 ? 255.0 : 127.0, f = m > 0.0 ? end / m : 0.0;
+    if (tid == 0) p.s.v[r] = m / end;
+    for (uint c = tid; c < p.cols / 4; c += 256) {
+        vec4 v = roundEven(at4(xo + 4 * c) * f);
+        p.q.v[r * p.qs + c] = p.mode == 1 ? pack32(u8vec4(max(v, vec4(0.0)))) : pack32(i8vec4(v));
+    }
 }
